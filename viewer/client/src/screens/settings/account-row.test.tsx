@@ -177,6 +177,19 @@ describe('the words', () => {
       'acct-bare',
     );
   });
+
+  it('says where an account stands when it cannot simply take work — the shared standing’s words (steady-console phase 27, #545)', () => {
+    expect(accountChoiceWords({ ...WORK, loginState: 'signed-out' }, 'default')).toBe(
+      'work (work@example.com), Max, 5-hour 42 %, Signed out',
+    );
+    expect(
+      accountChoiceWords({ ...WORK, notUsed: { at: '2026-12-14T10:00:00Z', by: 'operator' } }, 'default'),
+    ).toBe('work (work@example.com), Max, 5-hour 42 %, Not used');
+    // A login nobody read is never "signed out" (Rule 1).
+    expect(accountChoiceWords({ ...WORK, authState: 'unknown' }, 'default')).toBe(
+      'work (work@example.com), Max, 5-hour 42 %',
+    );
+  });
 });
 
 describe('the choice', () => {

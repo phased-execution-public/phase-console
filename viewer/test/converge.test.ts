@@ -453,11 +453,24 @@ test('accountsStamp: a breaker clearance is evidence to the healer, and a meter 
       evidenceFingerprint(halted, board, [], null, null, NOW, retired),
       evidenceFingerprint(halted, board, [], null, null, NOW, cleared),
     );
-    const before = planConvergence(facts({ runs: [halted], accountsStamp: retired }));
+    // Since steady-console phase 5 (N-1) a run HALTED credential-refused is a
+    // person's press whatever the stamp says — the planner skips it, naming
+    // the press. The latch's point stands for a run the healer may still
+    // climb: a park on the wall that is not the run's press-only halt.
+    for (const stamp of [retired, cleared]) {
+      const skipped = planConvergence(facts({ runs: [halted], accountsStamp: stamp }));
+      assert.deepEqual(kinds(skipped), ['skip']);
+      assert.match(skipWhy(skipped as never), /credential-refused — a person's press relaunches it/);
+    }
+    const parked = run(
+      { status: 'parked', stoppedBy: 'system', halt: { at: '', reason: 'nothing left to run on its own — phase 2 is parked', phase: 2 } },
+      [{ phase: 2, status: 'parked', cause: { kind: 'credential-refused', reason: 'the API refused the run\'s credential', at: '' } as never }],
+    );
+    const before = planConvergence(facts({ runs: [parked], accountsStamp: retired }));
     assert.equal(before.actions[0].kind, 'heal');
     const print = before.actions[0].kind === 'heal' ? before.actions[0].fingerprint : '';
-    assert.match(skipWhy(planConvergence(facts({ runs: [halted], lastNoop: print, accountsStamp: retired }))), /nothing has changed/);
-    const after = planConvergence(facts({ runs: [halted], lastNoop: print, accountsStamp: cleared }));
+    assert.match(skipWhy(planConvergence(facts({ runs: [parked], lastNoop: print, accountsStamp: retired }))), /nothing has changed/);
+    const after = planConvergence(facts({ runs: [parked], lastNoop: print, accountsStamp: cleared }));
     assert.equal(after.actions[0].kind, 'heal', 'a clearance re-asks the healer');
   } finally {
     accounts.stop();
@@ -1092,7 +1105,7 @@ test('service: a lock-cap park on a stopped run re-arms and the run relaunches o
  * Presence (Phase 5): a session's claim is debris the moment its session ends
  * ------------------------------------------------------------------ */
 
-const { endedSessionLocks } = await import('../server/converge.ts');
+import { endedSessionLocks } from '../server/converge.ts';
 
 test('planner: a lock naming a session the registry shows ENDED is released — a person\'s or a foreign run\'s — and a live run\'s own claim is not', () => {
   const r = run({ status: 'halted', halt: { at: '', reason: 'x' } }, [{ phase: 2, status: 'failed' }]);
@@ -1150,7 +1163,7 @@ test('executor: a session\'s debris (runId null) is released as its owner and jo
  * The view a reader gets
  * ------------------------------------------------------------------ */
 
-const { convergeView: convergeViewFn } = await import('../server/converge.ts');
+import { convergeView as convergeViewFn } from '../server/converge.ts';
 
 test('convergeView flattens a report: every action with its outcome, the relaunch phase by phase, the heal by its answer', () => {
   const relaunch = { kind: 'relaunch', runId: 'r1', reboard: [{ phase: 12, situation: 'never-started', rung: 'reboard-fresh', brief: 'fresh' }], rearm: [5], why: ['phase 12 never started', 'phase 5 lock gone'] } as const;
@@ -1307,7 +1320,7 @@ test('RCV-11: a run halt() stopped and relaunched gives a why that never says th
   assert.ok(!/while this run was working/.test(r4.why.join(' ')));
 });
 
-test('ACC-5.1 (RCV-3): a run halted failure-streak is relaunched by no trigger but button — every automatic trigger falls through to the healer', () => {
+test('ACC-5.1 (RCV-3, N-1): a run halted failure-streak is relaunched by no trigger but button — every automatic trigger skips it, naming the press; the healer is not handed it', () => {
   // The audit's shape: the streak halted the run, phase 2 is ready and never
   // boarded, killed lanes from a restart sit beside it — three relaunch doors,
   // each of which used to answer the halt and zero the counter on the way in.
@@ -1319,7 +1332,11 @@ test('ACC-5.1 (RCV-3): a run halted failure-streak is relaunched by no trigger b
   for (const trigger of ['timer', 'boot', 'change', 'halt'] as const) {
     const plan = planConvergence(facts({ runs: [spent()], board: { 1: 'stuck', 2: 'ready', 3: 'waiting' }, trigger }));
     assert.ok(!kinds(plan).includes('relaunch'), `${trigger}: no relaunch — got ${kinds(plan).join(',')}`);
-    assert.ok(kinds(plan).includes('heal'), `${trigger}: the phases' own ladders still climb — got ${kinds(plan).join(',')}`);
+    // Steady-console phase 5 (N-1): the phases' ladders no longer climb under
+    // a press-only halt — every rung they climbed re-boarded into the halt.
+    assert.ok(!kinds(plan).includes('heal'), `${trigger}: the healer is not handed a press-only halt — got ${kinds(plan).join(',')}`);
+    const skip = plan.actions.find((a) => a.kind === 'skip') as { pressOnly?: { kind: string } } | undefined;
+    assert.equal(skip?.pressOnly?.kind, 'failure-streak', `${trigger}: the skip names the halt only a press lifts`);
   }
   // …a restart's killed lanes included: that was the door the measured reset came through.
   const killed = spent({ status: 'halted' });
@@ -1337,7 +1354,7 @@ test('ACC-5.1 (RCV-3): a run halted failure-streak is relaunched by no trigger b
   }, [{ phase: 1, status: 'parked', cause: { kind: 'credential-refused', class: 'org-policy', reason: 'organization policy blocks this credential', at: '' } }]);
   const byClock = planConvergence(facts({ runs: [refused], board: { 1: 'ready', 2: 'ready', 3: 'waiting' } }));
   assert.ok(!kinds(byClock).includes('relaunch'), `credential-refused by timer: ${kinds(byClock).join(',')}`);
-  assert.ok(kinds(byClock).includes('heal'));
+  assert.ok(!kinds(byClock).includes('heal'), `credential-refused by timer is not healed: ${kinds(byClock).join(',')}`);
   const byPress = planConvergence(facts({ runs: [refused], board: { 1: 'ready', 2: 'ready', 3: 'waiting' }, trigger: 'button' }));
   assert.ok(kinds(byPress).includes('relaunch'), `credential-refused by button: ${kinds(byPress).join(',')}`);
   assert.deepEqual([...PRESS_ONLY_HALT_KINDS], ['failure-streak', 'credential-refused', 'identity-changed']);
@@ -1763,7 +1780,7 @@ test('executor: an errand that already stands is not rewritten, journalled or an
  * zero-touch-console phase 5: one wait predicate, one gate, one counter
  * ------------------------------------------------------------------ */
 
-const { waitClockVerdict, automaticResumeGate } = await import('../server/converge.ts');
+import { waitClockVerdict, automaticResumeGate } from '../server/converge.ts';
 
 /** A run a restart left sleeping on a wait clock that went by `lateMs` ago. */
 function overdue(lateMs: number, over: Partial<RunState> = {}): RunState {
@@ -1953,6 +1970,87 @@ test('WAI-6: an overdue park is announced ONCE — on the inbox row\'s own condi
   }
 });
 
+test('#500: a park whose phase is queued for admission is not announced overdue — the entry IS the resume; without one it still is', async () => {
+  const { root, cleanup } = scratch();
+  try {
+    gitInit(root);
+    const announced: { title: string; phase?: number }[] = [];
+    const capture = (svc: InstanceType<typeof Service>) => {
+      (svc as never as { announce: (c: string, m: { title: string }, ctx: { phase?: number }) => null }).announce =
+        (_category, message, ctx) => { announced.push({ title: message.title, phase: ctx.phase }); return null; };
+    };
+    const svc = service(root, { allowRun: false }, capture);
+    try {
+      await settle(svc);
+      const past = new Date(Date.now() - 15 * 60_000).toISOString();
+      const state = newRun({ slug: 'alpha', root });
+      state.status = 'paused';
+      state.stoppedBy = 'system';
+      state.waitUntil = past;
+      state.waitReason = 'external';
+      const record = phaseRecord(state, 1);
+      record.status = 'waiting';
+      record.parkedUntil = past;
+      record.declared = { status: 'waiting-external', reason: 'the image build', at: past };
+      saveRun(state);
+
+      // The phase was resumed and queues behind the usage brake: a live entry for it, of its own run.
+      const scheduler = svc.scheduler as unknown as { snapshot: () => { entries: unknown[] } };
+      const real = scheduler.snapshot.bind(scheduler);
+      const entry = { id: 'q-1', slug: 'alpha', phase: 1, runId: state.id, since: Date.now(), waitingOn: [] };
+      scheduler.snapshot = () => { const snap = real(); return { ...snap, entries: [...snap.entries, entry] }; };
+      await svc.convergeNow('alpha', 'timer');
+      assert.deepEqual(announced.filter((m) => /park is overdue/.test(m.title)), [], 'queued for admission: nothing to announce');
+      assert.equal(loadRun(root, 'alpha', state.id, null)!.phases[1].parkOverdueAnnouncedFor, undefined, 'and nothing stamped');
+
+      // Another run's entry for the same phase does not speak for this one; with no entry of its own it is overdue.
+      scheduler.snapshot = () => { const snap = real(); return { ...snap, entries: [...snap.entries, { ...entry, runId: 'run-other' }] }; };
+      await svc.convergeNow('alpha', 'timer');
+      assert.deepEqual(announced.filter((m) => /park is overdue/.test(m.title)).map((m) => m.phase), [1]);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test('N-36: a waiting run whose failure streak is spent is a person\'s — twelve converge passes past its clock propose no relaunch: no start asked, no run.start, no run.relaunch-refused', async () => {
+  const { root, cleanup } = scratch();
+  try {
+    gitInit(root);
+    handoff(root, 1, 'schema', 'complete');
+    const past = new Date(Date.now() - 30 * 60_000).toISOString();
+    const state = newRun({ slug: 'alpha', root, autoRecover: true });
+    state.status = 'paused';
+    state.stoppedBy = 'system';
+    state.waitReason = 'external';
+    state.waitUntil = past;
+    state.consecutiveFailures = 2;
+    state.maxConsecutiveFailures = 2;
+    phaseRecord(state, 1).status = 'done';
+    const two = phaseRecord(state, 2);
+    two.status = 'waiting';
+    two.parkedUntil = past;
+    saveRun(state);
+    const started: unknown[] = [];
+    const svc = service(root, {}, (s) => {
+      (s as never as { startRun: (slug: string, o: unknown) => Promise<unknown> }).startRun = async (slug, o) => { started.push({ slug, o }); return null; };
+    });
+    try {
+      await settle(svc);
+      for (let pass = 0; pass < 12; pass++) await svc.convergeNow('alpha', 'timer');
+      assert.deepEqual(started, [], 'no pass proposed a relaunch (the wait clock and the healer alike)');
+      const events = journalEvents(root, state.id);
+      assert.equal(events.filter((e) => e.event === 'run.start').length, 0);
+      assert.equal(events.filter((e) => e.event === 'run.relaunch-refused').length, 0, 'nothing was even asked of the runner');
+      const stored = loadRun(root, 'alpha', state.id, null)!;
+      assert.equal(stored.consecutiveFailures, 2, 'the streak stands for the person who presses');
+      assert.equal(stored.phases['2'].status, 'waiting');
+    } finally { await svc.close(); }
+  } finally { cleanup(); }
+});
+
 // ── S5-a — a live lane's lock read `ended` between its own attempts ──────────
 // Two consoles on one root. Console B sees a lock owned `autopilot/<runId>`
 // belonging to console A's run. `lockPresenceFor` demoted such a lock to
@@ -1964,7 +2062,7 @@ test('WAI-6: an overdue park is announced ONCE — on the inbox row\'s own condi
 //
 // The fact that settles it is on disk: A's run file. If that run is in flight,
 // somebody is holding this lock, whoever's console it is.
-const { lockHeldByLiveRun } = await import('../server/converge.ts');
+import { lockHeldByLiveRun } from '../server/converge.ts';
 
 test('S5-a: a lock owned by a FOREIGN run that is in flight is held', () => {
   const foreign = run({ status: 'running' });

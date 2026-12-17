@@ -142,7 +142,7 @@ drain_cli() {
 #!/bin/bash
 echo "\$*" >> "$M/cli"
 case "\$*" in
-  "fleet hold --by gates") [ -n "\${HOLD_FAIL:-}" ] && { echo "the machine is already held" >&2; exit 1; }; echo held ;;
+  "fleet hold --by gates"*) [ -n "\${HOLD_FAIL:-}" ] && { echo "the machine is already held" >&2; exit 1; }; echo held ;;
   "fleet release") echo released ;;
   "fleet instances --json")
     n=\$(cat "$M/lanes"); [ "\${LANES_STUCK:-}" = 1 ] || { [ "\$n" -gt 0 ] && echo \$((n - 1)) > "$M/lanes"; }
@@ -157,14 +157,57 @@ drain() { run env GATES_CONSOLE_CLI="$CLI" GATES_DRAIN_POLL_S=1 GATES_DRAIN_CAP_
   drain_cli 2
   drain
   [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
-  assert_contains "$output" "gate.drain held by=gates lanes=2 waited=2s capped=false"
-  [ "$(head -n 1 "$M/cli")" = "fleet hold --by gates" ]
+  assert_contains "$output" "lanes=2 waited=2s capped=false"
+  [ "$(head -n 1 "$M/cli" | cut -c1-21)" = "fleet hold --by gates" ]
   [ "$(tail -n 1 "$M/cli")" = "fleet release" ]
   # The hold came before any stage ran.
   [ -f "$M/ran" ]
   run node -e 'const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
     console.log(j.drained, j.drain.capped, j.drain.waited_s, j.drain.lanes_at_start)' "$COMMON/phase-console-gates-ok.json"
   [ "$output" = "true false 2 2" ]
+}
+
+# steady-console phase 21 (#434): the hold names its owner, its ceiling and the gated repository.
+@test "gates-record: --drain names the owner, the ceiling and the repository, and the marker keeps them" {
+  drain_cli 0
+  run env GATES_CONSOLE_CLI="$CLI" GATES_DRAIN_POLL_S=1 GATES_HOLD_MAX_S=600 TMPDIR="$BATS_TEST_TMPDIR/tmp" "$SYS_BASH" "$R/scripts/gates.sh" --drain --drain-owner demo:3
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  hold="$(head -n 1 "$M/cli")"
+  assert_contains "$hold" "fleet hold --by gates --owner demo:3 --until 20"
+  assert_contains "$hold" " --repo $(cd "$R" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+  refute_contains "$hold" "--scope-only"
+  assert_contains "$output" "gate.drain held by=gates owner=demo:3 until=20"
+  assert_contains "$output" "scope=machine"
+  run node -e 'const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).drain;
+    const ahead = (Date.parse(j.until) - Date.now()) / 1000;
+    console.log(j.owner, j.scope, ahead > 500 && ahead <= 600)' "$COMMON/phase-console-gates-ok.json"
+  [ "$output" = "demo:3 machine true" ]
+  [ "$(tail -n 1 "$M/cli")" = "fleet release" ]
+}
+
+@test "gates-record: --drain takes its owner from PE_SLUG and PE_PHASE when --drain-owner is absent" {
+  drain_cli 0
+  run env PE_SLUG=steady-console PE_PHASE=30 GATES_CONSOLE_CLI="$CLI" GATES_DRAIN_POLL_S=1 TMPDIR="$BATS_TEST_TMPDIR/tmp" "$SYS_BASH" "$R/scripts/gates.sh" --drain
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_contains "$(head -n 1 "$M/cli")" "--owner steady-console:30 "
+}
+
+@test "gates-record: --drain=scope adds --scope-only, and the release still runs" {
+  drain_cli 0
+  run env GATES_CONSOLE_CLI="$CLI" GATES_DRAIN_POLL_S=1 TMPDIR="$BATS_TEST_TMPDIR/tmp" "$SYS_BASH" "$R/scripts/gates.sh" --drain=scope --drain-owner demo:3
+  [ "$status" -eq 0 ] || { echo "$output" >&2; return 1; }
+  assert_contains "$(head -n 1 "$M/cli")" "--scope-only"
+  assert_contains "$output" "scope=repo"
+  [ "$(tail -n 1 "$M/cli")" = "fleet release" ]
+}
+
+@test "gates-record: --drain-owner without <slug>:<phase> is refused, and usage names both flags" {
+  run "$SYS_BASH" "$R/scripts/gates.sh" --drain-owner nonsense
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "--drain-owner takes <slug>:<phase>"
+  run "$SYS_BASH" "$R/scripts/gates.sh" --help
+  assert_contains "$output" "--drain=scope"
+  assert_contains "$output" "--drain-owner"
 }
 
 @test "gates-record: --drain runs anyway at the cap, and says so" {

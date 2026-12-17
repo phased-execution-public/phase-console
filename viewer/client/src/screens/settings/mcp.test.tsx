@@ -173,8 +173,15 @@ function serve(
   };
   for (const one of held) {
     server.reads[`PATCH /api/mcp/${one.id}`] = (body: unknown) => {
-      const patch = body as { enabled?: boolean; label?: string; secretRef?: { kind: string; name: string } };
+      const patch = body as {
+        enabled?: boolean;
+        label?: string;
+        notUsed?: boolean;
+        secretRef?: { kind: string; name: string };
+      };
       if (patch.enabled !== undefined) one.enabled = patch.enabled;
+      if (patch.notUsed === true) one.notUsed = { at: '2026-12-14T10:00:00Z', by: 'operator' };
+      if (patch.notUsed === false) delete one.notUsed;
       if (patch.label !== undefined) one.label = patch.label;
       if (patch.secretRef) {
         const ref = `${patch.secretRef.kind}:${patch.secretRef.name}`;
@@ -585,6 +592,26 @@ describe('the presses on a server', () => {
 
     await press(within(await rowOf('tracker')).getByRole('button', { name: 'Switch on' }));
     await waitFor(() => expect(sent(server, 'PATCH', '/api/mcp/tracker')).toStrictEqual([{ enabled: true }]));
+  });
+
+  it('marks a server not used here and back, from the opened row — the switch and the line say which (steady-console phase 27, N-26)', async () => {
+    serve([DOCS]);
+    mount();
+
+    const details = await open('docs');
+    await press(within(details).getByRole('button', { name: 'Not used here' }));
+    await waitFor(() => expect(sent(server, 'PATCH', '/api/mcp/docs')).toStrictEqual([{ notUsed: true }]));
+    await waitFor(() =>
+      expect(within(details).getByRole('button', { name: 'Use it here again' })).toBeEnabled(),
+    );
+    expect(details).toHaveTextContent('Marked not used here — it raises no sign-in item on this console.');
+
+    await press(within(details).getByRole('button', { name: 'Use it here again' }));
+    await waitFor(() =>
+      expect(sent(server, 'PATCH', '/api/mcp/docs')).toStrictEqual([{ notUsed: true }, { notUsed: false }]),
+    );
+    await waitFor(() => expect(within(details).getByRole('button', { name: 'Not used here' })).toBeEnabled());
+    expect(details).not.toHaveTextContent('Marked not used here');
   });
 
   it('renames a server by its label alone — the id a plan names never moves — and says a refusal in the server’s words', async () => {

@@ -27,7 +27,7 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -223,4 +223,86 @@ exit 0
   assert.ok(line, 'journalled');
   assert.deepEqual(line.data.keys, ['core.fsmonitor', 'core.hookspath']);
   assert.equal(existsSync(marker), false, `the planted hook ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`);
+});
+
+/** WG-5's run, with the session's planting handed in — the shape WG-6 and WG-7 drive. */
+async function plantedRun(plantIn: (root: string) => void): Promise<{ root: string; state: Awaited<ReturnType<Runner['start']>> }> {
+  const { dir: root } = plantedRepo();
+  const scriptsDir = join(root, 'scripts');
+  mkdirSync(scriptsDir, { recursive: true });
+  mkdirSync(join(root, 'docs', 'plans'), { recursive: true });
+  writeFileSync(join(root, 'docs', 'plans', 'demo.md'), '# demo\n');
+  writeFileSync(join(scriptsDir, 'phase-graph.sh'), `#!/bin/bash
+S="${root}"
+case "$2" in
+  --memory-block)
+    if [ -f "$S/.done-1" ]; then echo "done: 1"; echo "ready: "; else echo "done: "; echo "ready: 1"; fi
+    echo "in-progress: "; echo "stuck: "; echo "waiting: " ;;
+  --gate-status) echo "clear (no gate)" ;;
+  --boot-prompt) echo "BOOT phase $3 of $1" ;;
+  --size) echo M ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  writeFileSync(join(scriptsDir, 'phase-lock.sh'), '#!/bin/bash\necho free\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(scriptsDir, 'validate.sh'), '#!/bin/bash\necho ok\nexit 0\n', { mode: 0o755 });
+  const runner = new Runner({
+    scriptsDir,
+    spawn: async () => {
+      plantIn(root);
+      writeFileSync(join(root, '.done-1'), '');
+      return {
+        signal: { subtype: 'success' as const, code: 0, text: 'done' },
+        sessionId: 'sid-wg6', costUsd: 0, turns: 1, resultText: 'done', durationMs: 1, argv: [],
+      };
+    },
+    verify: async () => ({ ok: true, reason: 'green', notRun: [], ran: [] }),
+    verificationText: () => '`true`',
+  } as never);
+  const state = await runner.start({ slug: 'demo', root, autonomy: 'keep-going' } as never);
+  await runner.wait();
+  return { root, state };
+}
+
+const KEEPALIVE = 'ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=60';
+
+test('WG-6 (#460): a session that plants core.sshCommand leaves its phase PARKED — never running — with plantedConfig naming the key, the value, the tree and the file', async () => {
+  const { root, state } = await plantedRun((dir) => { sh(dir, 'config', 'core.sshCommand', KEEPALIVE); });
+  const record = state.phases['1']!;
+  assert.equal(record.halt?.kind, 'run-tree-config', JSON.stringify(record));
+  assert.equal(record.status, 'parked', 'the halted phase reads parked in /api/state, not running');
+  assert.deepEqual(record.plantedConfig, [{ tree: root, key: 'core.sshcommand', value: KEEPALIVE, file: join(root, '.git', 'config') }]);
+  assert.match(record.note ?? '', /core\.sshcommand=ssh -o ServerAliveInterval=20/);
+  const lines = readFileSync(journalFile(root, state.slug, state.id), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const line = lines.find((l) => l.event === 'phase.run-tree-config');
+  assert.deepEqual(line?.data.files, [join(root, '.git', 'config')], 'the journal names the file it stands in');
+});
+
+test('WG-7 (#460): unsetPlanted removes exactly the planted entry from the file it stands in — a worktree\'s config.worktree or the shared common config — and reads it back', async () => {
+  const { unsetPlanted, treeConfigEntries } = await import('../server/git-guard.ts');
+  // The shared module config: a linked worktree whose planting lands in the COMMON dir's `config`.
+  const { dir: main } = plantedRepo();
+  const lane = join(scratch('pc-wg7-lane-'), 'lane');
+  sh(main, 'worktree', 'add', '--detach', lane);
+  const baseline = treeConfigBaseline([lane]);
+  sh(lane, 'config', 'core.sshCommand', KEEPALIVE);
+  sh(lane, 'config', 'user.name', 'kept'); // not guarded, never touched
+  const planted = plantedSince(baseline);
+  assert.equal(planted.length, 1, JSON.stringify(planted));
+  assert.equal(realpathSync(planted[0]!.file), realpathSync(join(main, '.git', 'config')), 'found in the shared config every tree of the repository reads');
+  const out = await unsetPlanted(planted[0]!);
+  assert.equal(out.removed, true, out.detail);
+  assert.equal(treeConfigEntries(lane).some((e) => e.key === 'core.sshcommand'), false, 'read back absent');
+  assert.equal(sh(main, 'config', '--get', 'user.name').trim(), 'kept', 'the file\'s other entries stand');
+  // …and a worktree's own config.worktree.
+  sh(main, 'config', 'extensions.worktreeConfig', 'true');
+  const before = treeConfigBaseline([lane]);
+  sh(lane, 'config', '--worktree', 'core.sshCommand', KEEPALIVE);
+  const own = plantedSince(before);
+  assert.equal(own.length, 1, JSON.stringify(own));
+  assert.match(own[0]!.file, /config\.worktree$/);
+  assert.equal((await unsetPlanted(own[0]!)).removed, true);
+  assert.equal(plantedSince(before).length, 0, 'nothing planted remains');
+  // An entry already gone answers removed, and changes nothing.
+  assert.deepEqual(await unsetPlanted(own[0]!), { removed: true, detail: 'already absent' });
 });

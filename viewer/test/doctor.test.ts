@@ -154,6 +154,23 @@ test('the per-row verdicts: hooks, unit, CLI floor, environment, console', () =>
   assert.deepEqual(stale.warnings, ['server code is stale — restart the console']);
 });
 
+test('the console row names the booted revision and the served client apart, and says plainly when they differ (N-42, N-43, N-51)', async () => {
+  const A = '1a2b3c4d5e6f'.padEnd(40, '0');
+  const B = '9f8e7d6c5b4a'.padEnd(40, '0');
+  const same = consoleVerdict({ healthy: true, bootRev: A, servedRev: A }, 4130);
+  assert.equal(same.status, 'ok');
+  assert.match(same.reason, /booted 1a2b3c4d5e6f, serves client 1a2b3c4d5e6f/);
+  assert.doesNotMatch(same.reason, /two revisions/);
+  const apart = consoleVerdict({ healthy: true, bootRev: A, servedRev: B }, 4130);
+  assert.match(apart.reason, /booted 1a2b3c4d5e6f, serves client 9f8e7d6c5b4a/);
+  assert.match(apart.reason, /two revisions: a build or a checkout moved one without the other/);
+  assert.match(consoleVerdict({ healthy: true, bootRev: null, servedRev: B }, 4130).reason, /booted an unknown revision/);
+  // The in-process dep names both, off the same two readers the state route uses.
+  const { bootRev, primeBootRev } = await import('../server/config.ts');
+  primeBootRev();
+  assert.equal(typeof bootRev() === 'string' || bootRev() === null, true);
+});
+
 
 test('the offline report says so, and formatDoctor prints warnings under their row', async () => {
   const report = await doctorReport(deps({
@@ -219,12 +236,12 @@ test('SKILL-1 — the row names each config dir’s copy and its commit; one at 
   try {
     const here = pluginDir(root, '.claude', CONSOLE_REV);
     const behind = pluginDir(root, '.claude-a', OLDER_REV);
-    const same = await doctorReport(deps({ skillCopy: () => skillCopyReport({ configDirs: [here], consoleRev: CONSOLE_REV }) }));
+    const same = await doctorReport(deps({ skillCopy: () => skillCopyReport({ configDirs: [here], consoleRev: CONSOLE_REV, copyRoot: null }) }));
     const ok = same.rows.find((r) => r.id === 'skill')!;
     assert.equal(ok.status, 'ok');
     assert.ok(ok.reason.includes(here) && ok.reason.includes(CONSOLE_REV.slice(0, 12)), ok.reason);
 
-    const drifted = await doctorReport(deps({ skillCopy: () => skillCopyReport({ configDirs: [here, behind], consoleRev: CONSOLE_REV }) }));
+    const drifted = await doctorReport(deps({ skillCopy: () => skillCopyReport({ configDirs: [here, behind], consoleRev: CONSOLE_REV, copyRoot: null }) }));
     const row = drifted.rows.find((r) => r.id === 'skill')!;
     assert.equal(row.status, 'fail');
     assert.equal(row.blocking, false);

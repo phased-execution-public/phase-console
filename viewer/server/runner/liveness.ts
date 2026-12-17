@@ -29,6 +29,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 
 import {
   LOCAL_JOB_GRACE_MS, STALL_DEFAULTS, STALL_LOCAL_JOB_MS, STALL_SIGNALS, WAIT_CHAIN_GAP_MS, type SilenceKind,
@@ -40,6 +41,7 @@ import type { StreamEvent } from './spawn.ts';
 import { contextStage, type TokenCounters } from './usage.ts';
 import { isStatusCapable, newPollLoop, observeCall, type PollLoopState } from '../../shared/poll-loop.js';
 import { cmdRefProblem } from '../watch-refs.ts';
+import { pidAlive } from '../pid.ts';
 import {
   KIND_META, REDACTED, SUSPECT_OPEN_WORDS, SUSPECT_WAIT_WORDS, isOpenableUrl, redactSecrets,
   type HumanStepKind, type HumanStepWhere,
@@ -618,6 +620,7 @@ function joinChain(signals: LaneSignals, summary: string, at: number, env: Verif
   if (live) {
     live.calls += 1;
     live.lastAt = at;
+    delete live.movedOnAt;
     if (waits) live.summary = summary;
     return key;
   }
@@ -633,10 +636,57 @@ function joinChain(signals: LaneSignals, summary: string, at: number, env: Verif
  * different one fired 2 min 20 s into a sanctioned own-job wait, on a call
  * that had returned (control-tower phase 111, #206).
  */
-function chainLive(signals: Pick<LaneSignals, 'openTools'>, chain: WaitChain, at: number): boolean {
+function chainLive(signals: Pick<LaneSignals, 'openTools'>, chain: WaitChain, at: number, detector = false): boolean {
   if (signals.openTools.some((tool) => tool.chain === chain.key)) return true;
   if (signals.openTools.some((tool) => tool.chain && tool.chain !== chain.key)) return false;
+  // The session moved on since the chain's last call (#523) — for the
+  // detector only; a later slice of the same wait still continues it.
+  if (detector && chain.movedOnAt !== undefined && chain.movedOnAt >= chain.lastAt) return false;
   return at - chain.lastAt <= WAIT_CHAIN_GAP_MS;
+}
+
+/**
+ * What a wait's command lands on, read from its text and never run
+ * (steady-console phase 15, #523): a sentinel FILE — `[ -f <absolute path> ]`,
+ * `[ -e … ]`, `test -f|-e …` — which lands when it exists (when it is gone, for
+ * a `while` or a negated probe), or a literal PID — `kill -0 <pid>` — which
+ * lands when the process is gone. Null for anything else: a variable, a
+ * relative path, a URL, a `$!` — the console judges only what it can read.
+ */
+export type Landing = { kind: 'file'; path: string; present: boolean } | { kind: 'pid'; pid: number };
+
+const LANDING_FILE = /(?:\[\[? +|\btest +)-[fe] +(["']?)(\/[^\s"';&|)\]]+)\1(?: +\]\]?)?/;
+const LANDING_PID = /\bkill +-0 +([0-9]{2,7})(?![0-9])(?: +[0-9]?>[^\s;]*)*/;
+const LANDING_ANY = /(?:\[\[? +|\btest +)-[a-z] |\bkill +-0\b/g;
+
+export function landingOf(summary: string): Landing | null {
+  const folded = foldWhitespace(summary);
+  // ONE probe, or nothing: `[ -f a ] && [ -f b ]` lands on both, never on the first.
+  if ((folded.match(LANDING_ANY) ?? []).length !== 1) return null;
+  // Inside a loop, its condition is the probe alone (a negation and
+  // redirections aside): `until [ -f x ] && grep -q y z` waits on more.
+  const loop = /\b(until|while) +(.+?) *; *do\b/.exec(folded);
+  let negated = false;
+  if (loop) {
+    const condition = loop[2]!.replace(/^! +/, (bang) => { negated = Boolean(bang); return ''; });
+    const only = new RegExp(`^(?:${LANDING_FILE.source}|${LANDING_PID.source})$`);
+    if (!only.test(condition.trim())) return null;
+  }
+  const waitsWhile = loop?.[1] === 'while';
+  const file = LANDING_FILE.exec(folded);
+  if (file) return { kind: 'file', path: file[2]!, present: waitsWhile === negated };
+  const pid = LANDING_PID.exec(folded);
+  // `until kill -0 N` waits for a process to APPEAR — nothing a pid can say.
+  if (pid && (!loop || waitsWhile !== negated)) return { kind: 'pid', pid: Number(pid[1]) };
+  return null;
+}
+
+/** Has this wait's landing condition already come true? Read, never run — see `landingOf`. */
+export function waitLanded(summary: string, probe: { exists(path: string): boolean; alive(pid: number): boolean } = { exists: existsSync, alive: (pid) => pidAlive(pid) }): boolean {
+  const landing = landingOf(summary);
+  if (!landing) return false;
+  if (landing.kind === 'file') return probe.exists(landing.path) === landing.present;
+  return !probe.alive(landing.pid);
 }
 
 /**
@@ -1869,6 +1919,16 @@ export type WaitChain = {
    * on a chain from before; read as `waitScope` of its summary then.
    */
   scope?: WaitScope;
+  /**
+   * When the session MOVED ON from the chain (steady-console phase 15, #523): a
+   * top-level call after the chain's last one ended that neither continues it
+   * nor waits — a Read, an edit, an unrelated Bash. Read by the detector alone
+   * (`chainLive`'s `detector`): the wait is over for the watchdog. A later
+   * slice of the same wait inside `WAIT_CHAIN_GAP_MS` still continues the chain
+   * with its `since` and `calls` (`joinChain` ignores this), so a `date`
+   * between two polls cannot dodge the 45-minute rung.
+   */
+  movedOnAt?: number;
 };
 
 /**
@@ -2092,6 +2152,13 @@ export type LaneSignals = {
   retryBurstSince?: number;
   /** The category the newest retry named (`rate_limit`, `overloaded`, …). */
   lastRetryCategory?: string;
+  /**
+   * The HTTP status behind the newest retry: `null` when the CLI said no
+   * response arrived at all — an outage, which the retry-storm park reports to
+   * the connectivity probe (steady-console phase 10, #530). Absent when the
+   * CLI did not say.
+   */
+  lastRetryStatus?: number | null;
   lastToolUseAt?: number;
   turnsSinceLastTool: number;
   /** Insertion-ordered, so index 0 is the oldest unanswered call. */
@@ -2126,6 +2193,15 @@ export type LaneSignals = {
    * reported as a failure.
    */
   frozen: boolean;
+  /**
+   * The person cards open on this lane (steady-console phase 15, N-37) — a tool
+   * approval, a relayed question inside its window, a verification card: the
+   * oldest one's raise and the soonest one's expiry (epoch ms), and how many.
+   * Written by the runner on every evaluation (`personCardsOn`). While set the
+   * watchdog stands down — every signal but `stalemate` and `retrying` — and
+   * the lane's silence reads `awaiting-person`.
+   */
+  awaitingPerson?: { sinceMs: number; untilMs: number; cards: number };
   /** The episode in progress, so a transition can be told from a repeat. */
   stall: StallState | null;
   /**
@@ -2140,6 +2216,12 @@ export type LaneSignals = {
    * (a commit, a declared outcome) ends it.
    */
   waitDenied?: { since: number; lastAt: number; command: string; matched: string; scope: WaitScope; count: number };
+  /**
+   * The last evaluation (its `now`, ms) that found a wait whose landing
+   * condition already held and so judged it over (steady-console phase 15,
+   * #523) — how the clear says `reason: landed`. In memory only.
+   */
+  landedAt?: number;
   /**
    * The pids this session announced itself — printed by a Bash call whose
    * command read `$!` — newest last, at most `OWN_PIDS_KEPT`. What lets
@@ -2239,6 +2321,10 @@ export type BackgroundTask = {
   /** A background agent's newest words, and when (control-tower phase 109, #188) — what a killed one was last doing. */
   lastText?: string;
   lastAt?: number;
+  /** The starting call's one-line summary — for a background `Bash`, its command (steady-console phase 15, N-12). */
+  summary?: string;
+  /** The task is itself a WAIT — a `Monitor`, or a background `Bash` whose command the wait vocabulary matches — not work (N-12). */
+  wait?: true;
 };
 
 /** How much of a background agent's newest words a lane keeps (#188). */
@@ -2420,6 +2506,18 @@ export function isProductiveEvent(event: StreamEvent): boolean {
 }
 
 /**
+ * Does this event end a `silent` episode (steady-console phase 23, N-14)? The
+ * silent clock is the PRODUCTIVE one, so the lane's first productive event is
+ * the episode's end — a retry or a usage window is not the session speaking.
+ * Said at the event rather than at the next tick: the record carried a silent
+ * episode past the lane's own output, and a person read "silent for 8 h" on a
+ * lane that was working.
+ */
+export function endsSilentEpisode(stall: StallState | null | undefined, event: StreamEvent): boolean {
+  return stall?.signal === 'silent' && isProductiveEvent(event);
+}
+
+/**
  * Did the session say something DURABLE about where the phase stands — a commit,
  * or an outcome declared through `phase-outcome.sh`?
  *
@@ -2455,6 +2553,7 @@ export function applyEvent(signals: LaneSignals, event: StreamEvent, at: number,
       signals.retriesSinceProgress += 1;
       signals.retryBurstSince ??= at;
       if (event.category) signals.lastRetryCategory = event.category;
+      if (event.errorStatus !== undefined) signals.lastRetryStatus = event.errorStatus;
     }
     return;
   }
@@ -2468,6 +2567,7 @@ export function applyEvent(signals: LaneSignals, event: StreamEvent, at: number,
   signals.retriesSinceProgress = 0;
   delete signals.retryBurstSince;
   delete signals.lastRetryCategory;
+  delete signals.lastRetryStatus;
 
   // The stall reading's evidence (control-tower phase 44): every OUTPUT of the
   // lane's own conversation — its words, or a call of its own answering — is
@@ -2503,6 +2603,13 @@ export function applyEvent(signals: LaneSignals, event: StreamEvent, at: number,
         // 10-minute slices is judged as the one wait it is (#67).
         const chain = event.name === EXTERNAL_WAIT_TOOL && event.summary
           ? joinChain(signals, event.summary, at, env) : undefined;
+        // A call that neither continues a chain nor waits: the session moved
+        // on from every chain whose call has ended (#523) — for the detector.
+        if (!chain && !(event.name === EXTERNAL_WAIT_TOOL && event.summary && env && externalWaitMatch(env, event.summary))) {
+          for (const one of signals.waitChains ?? []) {
+            if (!signals.openTools.some((tool) => tool.chain === one.key)) one.movedOnAt = at;
+          }
+        }
         if (event.name === EXTERNAL_WAIT_TOOL && event.summary) {
           const ports = servedPorts(event.summary);
           if (ports.length) signals.ownPorts = [...new Set([...(signals.ownPorts ?? []), ...ports])].slice(-OWN_PIDS_KEPT);
@@ -2590,6 +2697,9 @@ export function applyEvent(signals: LaneSignals, event: StreamEvent, at: number,
       }
       if (i >= 0) tasks.splice(i, 1);
       if (event.op === 'started') {
+        // A poll or a monitor in the background is a wait, not the session's
+        // work (N-12): told apart by the starting call's own command.
+        const waits = event.tool === 'Monitor' || Boolean(event.summary && env && externalWaitMatch(env, event.summary));
         tasks.push({
           id: event.taskId, since: at,
           ...(event.taskType ? { taskType: event.taskType } : {}),
@@ -2597,6 +2707,8 @@ export function applyEvent(signals: LaneSignals, event: StreamEvent, at: number,
           ...(event.description ? { description: event.description } : {}),
           ...(event.ownedBySubagent ? { ownedBySubagent: true } : {}),
           ...(event.toolUseId ? { toolUseId: event.toolUseId } : {}),
+          ...(event.summary ? { summary: event.summary } : {}),
+          ...(waits ? { wait: true as const } : {}),
         });
         if (tasks.length > MAX_OPEN_TOOLS) tasks.shift();
       }
@@ -2650,6 +2762,25 @@ export function wakesTheSession(task: Pick<BackgroundTask, 'taskType' | 'tool' |
  */
 export function ownBackgroundWork(signals: Pick<LaneSignals, 'backgroundTasks'>): BackgroundTask[] {
   return (signals.backgroundTasks ?? []).filter((task) => !task.ownedBySubagent);
+}
+
+/**
+ * The session's own WORK still alive (steady-console phase 15, N-12) — what
+ * the local budget never ends: an open `local_agent`, an open background
+ * `local_bash` that is not itself a wait, and a pid the session announced
+ * (`ownPids`) that `pidAlive` still finds. A `Monitor` and a background poll
+ * are waits, not work, and keep nothing; a subagent's task is its own. While
+ * this is non-empty the wait's second rung keeps the session (`phase.own-work-
+ * kept`) instead of checkpointing it — zarekar P5's checkpoint ended the
+ * session's own QA agent 45 minutes into a wait on its sentinel.
+ */
+export function ownLiveWork(
+  signals: Pick<LaneSignals, 'backgroundTasks' | 'ownPids'>, pidAlive: (pid: number) => boolean,
+): { tasks: BackgroundTask[]; pids: number[] } {
+  const tasks = ownBackgroundWork(signals).filter((task) => task.taskType === 'local_agent'
+    || (task.taskType === 'local_bash' && task.tool !== 'Monitor' && !task.wait));
+  const pids = [...new Set(signals.ownPids ?? [])].filter((pid) => Number.isInteger(pid) && pid > 1 && pidAlive(pid));
+  return { tasks, pids };
 }
 
 /**
@@ -2734,6 +2865,12 @@ export function externalWaitTool(
     // evidence a person reads on the card. A single poll that continues a
     // chain is judged by the chain's newest wait.
     const matched = externalWaitMatch(env, tool.summary) ?? (chain ? externalWaitMatch(env, chain.summary) : null);
+    // Its condition already holds (#523): the loop ends on its next probe, so
+    // the wait is over — never a park in the seconds before it notices.
+    if (matched && (waitLanded(tool.summary) || (chain && waitLanded(chain.summary)))) {
+      signals.landedAt = at;
+      continue;
+    }
     if (matched) {
       return {
         tool, matched, since, scope: chain?.scope ?? waitScope(chain?.summary ?? tool.summary, { ownPids: signals.ownPids }),
@@ -2745,8 +2882,12 @@ export function externalWaitTool(
   // 10 minutes is waiting in the seconds between them too, and letting the
   // episode lapse there is what made every slice a new card.
   for (const chain of signals.waitChains ?? []) {
-    if (!chainLive(signals, chain, at) || at - chain.since < thresholdMs) continue;
+    if (!chainLive(signals, chain, at, true) || at - chain.since < thresholdMs) continue;
     const matched = externalWaitMatch(env, chain.summary);
+    if (matched && waitLanded(chain.summary)) {
+      signals.landedAt = at;
+      continue;
+    }
     if (matched) {
       return { tool: null, matched, since: chain.since, chain, scope: chain.scope ?? waitScope(chain.summary, { ownPids: signals.ownPids }) };
     }
@@ -2880,6 +3021,14 @@ export function evaluateStall(
     };
   }
 
+  // A person's card is open on the lane (steady-console phase 15, N-37): a
+  // tool approval, a relayed question inside its window, a verification card.
+  // The session is held on a person by construction — as a freeze or a
+  // §Verification holds it — so nothing below is evidence: no `external-wait`
+  // park, no silent nudge or recycle, no spin or loop card. A stalemate and a
+  // retry storm are about the session's own record, and stand.
+  if (signals.awaitingPerson) return null;
+
   // Before `silent`, and on a SHORTER clock, because this is the same silence
   // with its cause visible in the command itself. A lane inside `gh run watch`
   // is not working and is not broken — it is waiting, which has a remedy
@@ -2943,7 +3092,12 @@ export function evaluateStall(
   const awaitingOwnWork = signals.openTools.length === 0
     && quietFor < thresholds.stallLocalJobMs
     && awaitingBackground(signals).length > 0;
-  if (quietFor >= thresholds.stallSilentMs && !awaitingOwnWork) {
+  // A wait that landed THIS tick (#523) — its condition already holds, so its
+  // open call returns on the loop's next probe — is the session about to
+  // speak: its card clears `landed` rather than turning into silence. One tick
+  // only: a call still open at the next one reads silent, as any other.
+  const justLanded = signals.landedAt === now && signals.stall?.signal === 'external-wait';
+  if (quietFor >= thresholds.stallSilentMs && !awaitingOwnWork && !justLanded) {
     const open = signals.openTools[0];
     // WHAT it is quiet inside (#138): the open call's own command, else the
     // last one it ran — a person reads the command, not the tool's name.
@@ -3010,6 +3164,10 @@ export function evaluateStall(
  */
 export function silenceOf(signals: LaneSignals, thresholds: StallThresholds = stallThresholds()): LaneSilence | undefined {
   if (signals.verifying || signals.frozen) return undefined;
+  // Held on a person's card (N-37): its clock is the oldest card's raise, its
+  // threshold the soonest card's expiry — never the silent watchdog's.
+  const person = signals.awaitingPerson;
+  if (person) return { kind: 'awaiting-person', sinceMs: person.sinceMs, thresholdMs: Math.max(0, person.untilMs - person.sinceMs) };
   const ownJob = (sinceMs: number): LaneSilence => ({
     kind: 'own-job', sinceMs, thresholdMs: thresholds.stallLocalJobMs,
     graceMs: localNudgeAfterMs(thresholds.stallExternalWaitMs),

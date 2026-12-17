@@ -89,9 +89,14 @@ export const DECISION_ENDINGS = Object.freeze(
   /** @type {const} */ (['cleared', 'accepted', 'dismissed', 'extended', 'released']),
 );
 
-/** Every word a ledger row's `outcome` may hold. */
+/**
+ * Every word a ledger row's `outcome` may hold. `reopened` (steady-console
+ * phase 23, N-38) is an outcome row that is no ending: a cause that cleared
+ * held again within `SUPERVISOR_CAPS.rootCauseMs`, so its decision stands
+ * again — silently, the same decision.
+ */
 export const DECISION_OUTCOMES = Object.freeze(
-  /** @type {const} */ ([...SUPERVISOR_OUTCOMES, 'refused', ...DECISION_ENDINGS]),
+  /** @type {const} */ ([...SUPERVISOR_OUTCOMES, 'refused', 'reopened', ...DECISION_ENDINGS]),
 );
 
 /**
@@ -349,11 +354,15 @@ export const REMEDIES = Object.freeze([
   }),
   remedy('machine-load', {
     category: 'machine',
-    evidence: 'the machine’s 5-minute load average is 1.5 × its cores or more',
+    evidence:
+      'the machine is over its load line and the load is not this console’s — its own process trees are under the guard’s limit, so the guard holds nothing (load.foreign)',
     remedy: 'hold the run’s new admissions until the load falls — live lanes carry on',
     verb: 'hold',
-    // Reversible — Release undoes it — so pressed (turn-by-turn phase 6).
-    autonomy: 'press',
+    // A suggestion, never pressed (steady-console phase 21, N-11): the guard
+    // already holds when this console's own work is the load, and a hold for
+    // load somebody else made is a person's call. A hold that IS placed is
+    // still released by the supervisor when the load settles (#381).
+    autonomy: 'suggest',
     cap: { perHour: 1 },
   }),
   remedy('streak-near-max', {
@@ -726,8 +735,10 @@ export const CHAT_TOOLS = Object.freeze([
     summary: 'every plan this console holds',
   }),
   tool('boards', 'read', {
-    method: 'detail',
-    route: 'GET /api/plans/:slug',
+    // The board route itself (steady-console phase 6, N-59): the plan's detail
+    // no longer waits for the engine's board text.
+    method: 'boardText',
+    route: 'GET /api/plans/:slug/board',
     args: [SLUG],
     untrusted: true,
     summary: 'a plan’s live board: done, ready, waiting',
@@ -972,6 +983,12 @@ export const CHAT_TOOLS = Object.freeze([
       PHASE,
       arg('note', 'string', false, 'the evidence the approval rests on'),
       arg('continueRun', 'boolean', false, 'continue the run once the gate is clear'),
+      arg(
+        'delegation',
+        'string',
+        false,
+        'a manual gate: the id of a live grant that names `supervisor` as its delegate',
+      ),
     ],
     summary: 'approve a phase’s gate',
   }),
@@ -984,6 +1001,12 @@ export const CHAT_TOOLS = Object.freeze([
       arg('id', 'string', true, 'the card’s id'),
       arg('decision', 'string', true, 'the answer', ['allow', 'deny']),
       arg('reason', 'string', false, 'why'),
+      arg(
+        'delegation',
+        'string',
+        false,
+        'the id of a live grant that names `supervisor` and covers this card’s kind',
+      ),
     ],
     summary: 'answer a permission card',
   }),

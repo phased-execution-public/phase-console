@@ -119,6 +119,16 @@ export type LadderOptions = {
    * it, and a real group probe of a made-up pid would ask about a stranger's.
    */
   groupAlive?: (pid: number) => boolean;
+  /**
+   * More process GROUPS to end with this one (steady-console phase 18, #480):
+   * each gets every rung the pid's own group gets — the wake, the interrupt
+   * when there is one, SIGTERM, SIGKILL — and counts as alive while anything
+   * is left in it. A §Verification line's dev server that called `setsid`
+   * sits in a group of its own, which a signal to the line's group never
+   * reached: the cut line left its port held. Its pids are the caller's to
+   * name (read once, before the first signal); this only signals them.
+   */
+  also?: readonly number[];
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
 };
@@ -238,7 +248,14 @@ export async function killLadder(pid: number, options: LadderOptions = {}): Prom
   // `gone` there, and the ladder signalled nobody while tamagui P4's Metro
   // held a §Verification open for 50 minutes.
   const group = options.groupAlive ?? (options.alive ? () => false : (id: number) => groupState(id) === 'alive');
-  const alive = (id: number): boolean => leader(id) || group(id);
+  const alone = (id: number): boolean => leader(id) || group(id);
+  // The other groups (#480): never pid 0/1, never the pid's own group twice.
+  const others = [...new Set(options.also ?? [])].filter((id) => Number.isInteger(id) && id > 1 && id !== pid);
+  const alive = (id: number): boolean => alone(id) || others.some((other) => { forgetPid(other); return alone(other); });
+  const sendAll = (signal: NodeJS.Signals): void => {
+    send(pid, signal);
+    for (const other of others) send(other, signal);
+  };
   const sleep = options.sleep ?? wait;
   const now = options.now ?? Date.now;
   const grace = options.killAfterMs ?? DEFAULT_KILL_AFTER_MS;
@@ -250,7 +267,7 @@ export async function killLadder(pid: number, options: LadderOptions = {}): Prom
   }
 
   // The line this whole module exists for.
-  if (options.wake !== false) send(pid, 'SIGCONT');
+  if (options.wake !== false) sendAll('SIGCONT');
 
   try {
     if (options.interrupt !== false) {
@@ -259,16 +276,18 @@ export async function killLadder(pid: number, options: LadderOptions = {}): Prom
       const askedAt = interruptedAt(pid, now());
       if (askedAt === undefined) {
         interruptOnce(pid, { signal: send, interruptSignal: options.interruptSignal, wake: false, now });
+        for (const other of others) send(other, 'SIGINT');
       }
       const remaining = askedAt === undefined ? interruptGrace : Math.max(0, interruptGrace - (now() - askedAt));
       if (await goneWithin(pid, remaining, alive, sleep)) return 'interrupted';
     }
 
-    send(pid, options.term ?? 'SIGTERM');
+    sendAll(options.term ?? 'SIGTERM');
     if (await goneWithin(pid, grace, alive, sleep)) return 'exited';
 
-    send(pid, 'SIGKILL');
+    sendAll('SIGKILL');
     forgetPid(pid);
+    for (const other of others) forgetPid(other);
     return 'killed';
   } finally {
     // The process is over, one way or the other; its pid may be reused.

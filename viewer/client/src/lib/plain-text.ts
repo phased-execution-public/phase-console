@@ -20,3 +20,13 @@
 export function plainText(markdown: string | undefined): string {
   return (markdown ?? '').replace(/[*`_]/g, '').replace(/\s+/g, ' ').trim();
 }
+
+/**
+ * A note's length as every layer counts it (steady-console phase 26, #568):
+ * Unicode code points — `gate-approve.sh` counts the same, and so does the
+ * route (`noteChars` in `server/analysis/gates.ts`), so the card's count and
+ * the refusal agree to the character.
+ */
+export function noteChars(text: string): number {
+  return Array.from(text).length;
+}

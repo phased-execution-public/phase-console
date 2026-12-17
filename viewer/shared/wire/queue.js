@@ -40,6 +40,7 @@
  * @property {string | null} [policy]
  * @property {string} [slug]
  * @property {number} [loadFactor]
+ * @property {'suggest' | 'never'} [capacityPause] - what the supervisor does about load this console did not make (steady-console phase 21)
  * @property {string} [reason]
  */
 

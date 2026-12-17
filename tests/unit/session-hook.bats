@@ -14,6 +14,7 @@ setup() {
   mkdir -p "$STUB"
   # Nothing inherited from the session this suite may itself be running in.
   unset PE_SESSION_ID PE_OWNER PE_SCOPE PE_SESSION_KIND PHASE_CONSOLE_URL PHASE_CONSOLE_HOOK_OFF PHASE_CONSOLE_PROBE CLAUDE_CODE_SESSION_ID
+  unset PE_READ_ONLY
   # The process and the login the running session reports are ITS facts; a
   # case about either sets its own.
   unset CLAUDE_PID CLAUDE_CONFIG_DIR CLAUDE_PLUGIN_ROOT PE_PLUGIN_HOOKS
@@ -277,7 +278,7 @@ EOS
   assert_contains "$(cat "$f")" '"owner_how":"candidate"'
   # The node stub records every call: `owner` was asked, and no `sessions ingest` drain followed.
   assert_contains "$(cat "$STUB/node.log")" 'owner --cwd'
-  ! grep -q 'sessions ingest' "$STUB/node.log"
+  ! grep -q 'sessions ingest' "$STUB/node.log" || false
 }
 
 @test "hook: malformed payloads never fail the session — no session_id, unknown event, garbage, empty" {
@@ -523,6 +524,31 @@ STUB
   assert_contains "$body" '"span":""'
 }
 
+# ---- read_only (steady-console phase 8, #459) --------------------------------
+#
+# The spawn door sets PE_READ_ONLY=1 for a session whose tools cannot write
+# (the console's own chat and evaluator) and '' for every other; the hook says
+# which, so the registry keeps the session listed and its scope holds nothing.
+
+@test "hook (#459): PE_READ_ONLY=1 says read_only true in the body, a JSON boolean" {
+  export PHASE_CONSOLE_URL="http://127.0.0.1:4999"
+  PE_READ_ONLY=1 run bash -c "printf '%s' '$(payload SessionStart)' | '$SYS_BASH' '$PE_SCRIPTS/session-hook.sh'"
+  [ "$status" -eq 0 ]
+  assert_contains "$(cat "$STUB/curl.body")" '"read_only":true'
+}
+
+@test "hook (#459): an empty or absent PE_READ_ONLY says read_only false — a person's terminal is never read-only" {
+  export PHASE_CONSOLE_URL="http://127.0.0.1:4999"
+  PE_READ_ONLY= run bash -c "printf '%s' '$(payload Stop)' | '$SYS_BASH' '$PE_SCRIPTS/session-hook.sh'"
+  [ "$status" -eq 0 ]
+  assert_contains "$(cat "$STUB/curl.body")" '"read_only":false'
+  run bash -c "printf '%s' '$(payload SessionStart)' | '$SYS_BASH' '$PE_SCRIPTS/session-hook.sh'"
+  [ "$status" -eq 0 ]
+  assert_contains "$(cat "$STUB/curl.body")" '"read_only":false'
+  PE_READ_ONLY=yes run bash -c "printf '%s' '$(payload SessionStart)' | '$SYS_BASH' '$PE_SCRIPTS/session-hook.sh'"
+  assert_contains "$(cat "$STUB/curl.body")" '"read_only":false'
+}
+
 # ---- the messaging socket (5.1.0) --------------------------------------------
 #
 # The hook is the ONLY way the console can learn either value: the socket path
@@ -758,4 +784,17 @@ context_of() {
   f="$(inbox_files "$BATS_TEST_TMPDIR/sd/sessions/inbox")"
   [[ "$(cat "$f")" != *resume_cost* ]]
   node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"
+}
+
+@test "hook: the session's terminal rides the record, and a session with none sends an empty one (N-25)" {
+  cat > "$STUB/ps" <<'STUB'
+#!/bin/bash
+printf '%s\n' "${PS_STUB_TTY:-ttys003}"
+STUB
+  chmod +x "$STUB/ps"
+  CLAUDE_PID=4711 run bash -c "printf '%s' '$(payload SessionStart ',"source":"startup"')' | '$SYS_BASH' '$PE_SCRIPTS/session-hook.sh'"
+  [ "$status" -eq 0 ]
+  assert_contains "$(cat "$STUB/curl.body")" '"tty":"ttys003",'
+  PS_STUB_TTY='??' CLAUDE_PID=4711 run bash -c "printf '%s' '$(payload SessionStart ',"source":"startup"')' | '$SYS_BASH' '$PE_SCRIPTS/session-hook.sh'"
+  assert_contains "$(cat "$STUB/curl.body")" '"tty":"",'
 }

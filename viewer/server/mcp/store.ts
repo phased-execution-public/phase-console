@@ -128,6 +128,12 @@ export type McpServerMeta = {
    * letting a phase discover it at the wall.
    */
   interactiveTools?: string[];
+  /**
+   * A person's *Not used here* (steady-console phase 27, N-26): this console raises no sign-in item
+   * for the server while it stands, and the stale pass closes one already open. The server stays
+   * registered and switched as it was — attaching it is `enabled`'s business, not this mark's.
+   */
+  notUsed?: { at: string; by: string };
 };
 
 /**

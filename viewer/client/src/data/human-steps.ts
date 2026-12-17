@@ -47,6 +47,8 @@ export const humanStepsApi = {
   humanStepCheck: (id: string, note?: string) => post<StepVerbAnswer>(at(id, 'check'), note ? { note } : {}),
   humanStepSnooze: (id: string, minutes?: number) =>
     post<StepVerbAnswer>(at(id, 'snooze'), minutes ? { minutes } : {}),
+  /** *Hold until…* — the same verb with a watch ref (or a GitHub link); `null` is *Take it back now* (steady-console phase 25, N-27). */
+  humanStepHold: (id: string, until: string | null) => post<StepVerbAnswer>(at(id, 'snooze'), { until }),
   /** *I can't do this* — through Your turn's fenced verb (EI-7), which settles a ledger item as its step's own `cannot`. */
   humanStepCannot: (id: string, reason: string) =>
     post<StepVerbAnswer>(`/api/turn/${q(id)}/cannot`, { reason }),

@@ -43,6 +43,12 @@ notes_handoff() {
     cat
     printf '\n## Outstanding / blockers\n\nnone\n'
   } > "$f"
+  # The engine orders a handoff's notes by when the file was last written — its
+  # last commit, else its mtime (#661) — and this fixture is no repository: the
+  # file is dated the day it says, so the order a test reads is the one it wrote.
+  case "$completed" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) TZ=UTC touch -t "$(printf '%s' "$completed" | tr -d -)0000" "$f" ;;
+  esac
 }
 
 # The two ledgers live where phase-outcome.sh and phase-msg.sh put them, and
@@ -275,6 +281,56 @@ EOF
   # been read by now, and the trailer says so rather than pretending.
   assert_contains "$output" "note number 20"
   refute_contains "$output" "note number 8	"
+}
+
+# A handoff for phase <N> of the 36-phase `big` plan, finished on <completed>,
+# with one note for phase 17 that names its writer.
+big_handoff() {  # big_handoff <N> <completed>
+  local pad; pad="$(printf '%02d' "$1")"
+  printf -- '---\nplan: docs/plans/big.md\nphase: %s\ntitle: step\nstatus: complete\ncompleted: %s\n---\n\n## Notes for later phases\n\n- **Phase 17:** from phase %s\n' \
+    "$1" "$2" "$1" > "$DOCS_ROOT/docs/handoffs/big/phase-$pad-step.md"
+}
+
+@test "--notes: past NOTES_MAX the oldest notes by COMMIT time are dropped, whatever their phase numbers (#661)" {
+  setup_docs lint-f17-spans big
+  git -C "$DOCS_ROOT" init -q
+  # Fourteen handoffs finished on ONE day, phases 3–16, committed in this
+  # order: 16 and 15 first, then 3 through 14. A day cannot order them, so the
+  # bound used to keep the highest phase NUMBERS and drop phases 3 and 4.
+  local p h=0
+  for p in 16 15 3 4 5 6 7 8 9 10 11 12 13 14; do
+    big_handoff "$p" 2026-01-10
+    h=$((h + 1))
+    git -C "$DOCS_ROOT" add -A
+    GIT_AUTHOR_DATE="2026-01-10T$(printf '%02d' "$h"):00:00Z" GIT_COMMITTER_DATE="2026-01-10T$(printf '%02d' "$h"):00:00Z" \
+      git -C "$DOCS_ROOT" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m "phase $p"
+  done
+  NOTES_MAX=12 run pg big --notes 17
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | grep -c .)" -eq 13 ]
+  assert_contains "$output" "2 older notes"
+  refute_contains "$output" "from phase 16"
+  refute_contains "$output" "from phase 15"
+  # Kept: 3 … 14, printed oldest to newest — in the order they were committed.
+  [ "$(printf '%s\n' "$output" | note_texts | head -1)" = "from phase 3" ]
+  [ "$(printf '%s\n' "$output" | note_texts | sed -n 12p)" = "from phase 14" ]
+  # What each prints as `at` is still the day its handoff says.
+  [ "$(printf '%s\n' "$output" | awk -F'\t' 'NR == 1 { print $4 }')" = "2026-01-10" ]
+}
+
+@test "--notes: a handoff never committed is read by its mtime (#661)" {
+  notes_handoff 2 left complete 2026-01-04 <<'EOF'
+- **Phase 4:** written in the afternoon.
+EOF
+  notes_handoff 3 right complete 2026-01-04 <<'EOF'
+- **Phase 4:** written in the morning.
+EOF
+  TZ=UTC touch -t 202601041500 "$DOCS_ROOT/docs/handoffs/diamond/phase-02-left.md"
+  TZ=UTC touch -t 202601040900 "$DOCS_ROOT/docs/handoffs/diamond/phase-03-right.md"
+  NOTES_MAX=1 run pg diamond --notes 4
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | note_texts | head -1)" = "written in the afternoon." ]
+  assert_contains "$output" "1 older notes"
 }
 
 # ---------------------------------------------------------------------------

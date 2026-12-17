@@ -184,12 +184,44 @@ function folded(command: string | undefined): string {
   return (command ?? '').replace(/[`'"]/g, '').replace(/\s+/g, ' ').trim();
 }
 
+/** A word that names a tool: `mcp__<server>[__<tool>]`, or a built-in's name (`WebFetch`). */
+const TOOL_WORD_RE = /^(?:mcp__[\w-]+|[A-Z][A-Za-z]+)$/;
+
+/**
+ * The tools a declared command names, when it names tools rather than a
+ * shell command (#558): `mcp__chrome-devtools__list_pages; mcp__obs__service_health`
+ * — split at `;`, `,` and spaces, each word a tool's name.
+ */
+function namedTools(command: string): string[] {
+  return command.split(/[;,\s]+/).filter((word) => TOOL_WORD_RE.test(word));
+}
+
+/**
+ * Does this name — a declared rule, or a tool a declared command lists — name
+ * the tool this wall stopped (#558)? An MCP tool's wall by the tool's full name
+ * or its server's rule (`mcp__<server>`, the wall's own `rule`); a built-in
+ * tool's wall only when it keeps no command, since its command is what names
+ * it (`--rule Bash` never cites an unrelated `git push`). Never a guard.
+ */
+function namesTool(name: string, wall: RecordedWall): boolean {
+  if (wall.wall === 'guard') return false;
+  const server = mcpServerOf(wall.tool);
+  if (server) return name === wall.tool || name === `mcp__${server}`;
+  return !wall.command && name === wall.tool;
+}
+
 /**
  * The wall a `blocked --needs permission` declaration cites, among the walls
- * recorded for ITS lane — newest first: the rule it names, else the command it
- * names (one containing the other: a session quotes what it ran, the record
- * keeps 400 characters), else, when it names neither, the newest wall. A
- * guard is never cited by a bare declaration: it is policy, not a permission.
+ * recorded for ITS lane — newest first: the rule it names (the wall's rule,
+ * or the tool it stopped: `mcp__<server>` or `mcp__<server>__<tool>`), else the
+ * command it names (one containing the other: a session quotes what it ran,
+ * the record keeps 400 characters — or, for a tool called with no command, the
+ * tools it lists), else, when it names neither, the newest wall. A guard is
+ * never cited by a bare declaration: it is policy, not a permission.
+ *
+ * An MCP tool's wall keeps no command when its call had no input (#558, run
+ * `137bc9dad2f3`): the declaration's `--command "mcp__chrome-devtools__list_pages;
+ * mcp__obs__service_health"` names the tools, and is held to the walls' tools.
  */
 export function citedWall(
   walls: readonly RecordedWall[] | undefined, declared: { rule?: string | null; command?: string | null },
@@ -198,7 +230,7 @@ export function citedWall(
   const rule = declared.rule?.trim();
   const command = folded(declared.command ?? undefined);
   if (rule) {
-    const hit = newestFirst.find((wall) => wall.rule === rule);
+    const hit = newestFirst.find((wall) => wall.rule === rule) ?? newestFirst.find((wall) => namesTool(rule, wall));
     if (hit) return hit;
   }
   if (command) {
@@ -207,6 +239,9 @@ export function citedWall(
       return Boolean(kept) && (kept === command || kept.includes(command) || command.includes(kept));
     });
     if (hit) return hit;
+    const tools = namedTools(command);
+    const named = tools.length ? newestFirst.find((wall) => tools.some((tool) => namesTool(tool, wall))) : undefined;
+    if (named) return named;
   }
   if (!rule && !command) return newestFirst.find((wall) => wall.wall !== 'guard') ?? newestFirst[0] ?? null;
   return null;

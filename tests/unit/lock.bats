@@ -174,7 +174,7 @@ setup() {
   setup_docs linear linear
   pe_lock linear claim 1 --owner sessionA
   f="$DOCS_ROOT/docs/handoffs/linear/.locks/phase-01.lock"
-  ! grep -q '^session=' "$f"
+  ! grep -q '^session=' "$f" || false
   run pe_lock linear status 1
   refute_contains "$output" "session:"
 }
@@ -210,7 +210,7 @@ setup() {
   # A refresh that names a NEW session replaces it.
   pe_lock linear claim 1 --owner sessionA --scope repoA --session s2
   grep -q '^session=s2$' "$f"
-  ! grep -q '^session=s1$' "$f"
+  ! grep -q '^session=s1$' "$f" || false
 }
 
 @test "lock: a takeover writes the taker's session, never the previous holder's" {
@@ -220,7 +220,7 @@ setup() {
   expire_lock linear 1
   run pe_lock linear claim 1 --owner sessionB
   [ "$status" -eq 0 ]
-  ! grep -q '^session=' "$f"
+  ! grep -q '^session=' "$f" || false
 }
 
 # --- engine-13 / xcut-7: the two fields that were never validated -------------
@@ -382,7 +382,7 @@ setup() {
   unset PE_TRACE_ID PE_SPAN_ID
   run pe_lock linear claim 1 --owner sessionA
   [ "$status" -eq 0 ]
-  ! grep -q '^trace=' "$DOCS_ROOT/docs/handoffs/linear/.locks/phase-01.lock"
+  ! grep -q '^trace=' "$DOCS_ROOT/docs/handoffs/linear/.locks/phase-01.lock" || false
   # And `pid=` must STILL be the last line: it is the one that always prints,
   # which is what keeps the group's exit status from being a failing `[ -n … ]`.
   [ "$(tail -1 "$DOCS_ROOT/docs/handoffs/linear/.locks/phase-01.lock" | cut -d= -f1)" = pid ]
@@ -430,7 +430,7 @@ lockrel() { printf 'docs/handoffs/linear/.locks/phase-%02d.lock' "$1"; }
   [ "$status" -eq 0 ]
   # Nothing committed, nothing pulled: HEAD never moved and no retry was tried.
   [ "$(git -C "$DOCS_ROOT" rev-parse HEAD)" = "$head0" ]
-  ! printf '%s' "$output" | grep -q "git sync retry"
+  ! printf '%s' "$output" | grep -q "git sync retry" || false
 }
 
 @test "lock: without PE_LOCK_MIRROR a hand session's --git still commits (and tries to push)" {
@@ -466,7 +466,7 @@ lockrel() { printf 'docs/handoffs/linear/.locks/phase-%02d.lock' "$1"; }
   [ "$status" -eq 0 ]
   assert_contains "$output" "phase 1: mirrored (release)"
   [ "$(git -C "$DOCS_ROOT" log -1 --format=%s)" = "phase-lock: release phase 1 (linear) by autopilot/r1" ]
-  ! git -C "$DOCS_ROOT" ls-files --error-unmatch "$(lockrel 1)" 2>/dev/null
+  ! git -C "$DOCS_ROOT" ls-files --error-unmatch "$(lockrel 1)" 2>/dev/null || false
   run pe_lock linear mirror 1
   [ "$status" -eq 0 ]
   assert_contains "$output" "phase 1: nothing to mirror"
@@ -478,7 +478,7 @@ lockrel() { printf 'docs/handoffs/linear/.locks/phase-%02d.lock' "$1"; }
   run env PE_GIT_RETRIES=1 PE_GIT_RETRY_DELAY=0 DOCS_ROOT="$DOCS_ROOT" /bin/bash \
     "$PE_SCRIPTS/phase-lock.sh" linear mirror 1
   [ "$status" -eq 0 ]
-  ! printf '%s' "$output" | grep -q "UNPUBLISHED\|retry\|could not refresh"
+  ! printf '%s' "$output" | grep -q "UNPUBLISHED\|retry\|could not refresh" || false
   [ "$(git -C "$DOCS_ROOT" rev-list --count HEAD)" -eq 2 ]
 }
 
@@ -502,6 +502,67 @@ lockrel() { printf 'docs/handoffs/linear/.locks/phase-%02d.lock' "$1"; }
   [ "$(git -C "$DOCS_ROOT" rev-list --count HEAD)" -eq 1 ]
   # Somebody else's section is theirs to remove.
   [ -d "$DOCS_ROOT/.git/pe-root-section" ]
+}
+
+# ---------------------------------------------------------------------------
+# steady-console phase 22 (N-52): `mirror-file` — the console commits the two
+# other work-state files it WRITES (gate-status.md, landing.md) the way
+# `mirror` commits a lock: that path alone, never pulled, never pushed.
+# ---------------------------------------------------------------------------
+
+@test "lock: mirror-file commits gate-status.md ALONE — a file somebody else staged stays staged" {
+  git_docs
+  printf '| Phase | Approved |\n| 2 | yes |\n' > "$DOCS_ROOT/docs/handoffs/linear/gate-status.md"
+  echo foreign > "$DOCS_ROOT/notes.md"
+  git -C "$DOCS_ROOT" add notes.md
+  run pe_lock linear mirror-file gate-status.md
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "docs/handoffs/linear/gate-status.md: mirrored at"
+  [ "$(git -C "$DOCS_ROOT" log -1 --format=%s)" = "phase-console: gate-status.md (linear), written by the console" ]
+  [ "$(git -C "$DOCS_ROOT" show --name-only --format= HEAD)" = "docs/handoffs/linear/gate-status.md" ]
+  git -C "$DOCS_ROOT" diff --cached --name-only | grep -qx notes.md
+  [ -z "$(git -C "$DOCS_ROOT" status --porcelain -- docs/handoffs/linear/gate-status.md)" ]
+}
+
+@test "lock: mirror-file commits landing.md, never pulls or pushes, and a second call has nothing to do" {
+  git_docs
+  printf '| Phase | Repo | State |\n| 1 | - | landed |\n' > "$DOCS_ROOT/docs/handoffs/linear/landing.md"
+  run env PE_GIT_RETRIES=1 PE_GIT_RETRY_DELAY=0 DOCS_ROOT="$DOCS_ROOT" /bin/bash \
+    "$PE_SCRIPTS/phase-lock.sh" linear mirror-file landing.md
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "docs/handoffs/linear/landing.md: mirrored at"
+  ! printf '%s' "$output" | grep -q "UNPUBLISHED\|retry\|could not refresh" || false
+  [ "$(git -C "$DOCS_ROOT" rev-list --count HEAD)" -eq 2 ]
+  run pe_lock linear mirror-file landing.md
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "nothing to mirror"
+}
+
+@test "lock: mirror-file refuses any other path with exit 2 and commits nothing" {
+  git_docs
+  echo x > "$DOCS_ROOT/docs/handoffs/linear/notes.md"
+  head0="$(git -C "$DOCS_ROOT" rev-parse HEAD)"
+  for bad in notes.md ../gate-status.md docs/handoffs/linear/gate-status.md .locks/phase-01.lock "" ; do
+    run pe_lock linear mirror-file "$bad"
+    [ "$status" -eq 2 ]
+  done
+  run pe_lock linear mirror-file
+  [ "$status" -eq 2 ]
+  run pe_lock ../linear mirror-file gate-status.md
+  [ "$status" -eq 2 ]
+  [ "$(git -C "$DOCS_ROOT" rev-parse HEAD)" = "$head0" ]
+}
+
+@test "lock: a held critical section makes mirror-file say UNMIRRORED and keep the file on disk" {
+  git_docs
+  printf 'gate\n' > "$DOCS_ROOT/docs/handoffs/linear/gate-status.md"
+  mkdir "$DOCS_ROOT/.git/pe-root-section"
+  date +%s > "$DOCS_ROOT/.git/pe-root-section/at"
+  PE_ROOT_SECTION_WAIT=1 run pe_lock linear mirror-file gate-status.md
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "UNMIRRORED: docs/handoffs/linear/gate-status.md"
+  [ -f "$DOCS_ROOT/docs/handoffs/linear/gate-status.md" ]
+  [ "$(git -C "$DOCS_ROOT" rev-list --count HEAD)" -eq 1 ]
 }
 
 @test "lock: a stale critical section is broken and the mirror lands; its own section never outlives it" {
@@ -540,4 +601,39 @@ lockrel() { printf 'docs/handoffs/linear/.locks/phase-%02d.lock' "$1"; }
   [ "$status" -eq 0 ]
   assert_contains "$output" "UNMIRRORED: phase 1"
   [ -d "$DOCS_ROOT/.git/pe-root-section" ]
+}
+
+# ── #437: --help answers with the usage, not a bash expansion error ───────────
+# `phase-lock.sh --help` printed "line 78: 2: usage: …" — the ${2:?} guard
+# fired on the missing second word. -h/--help, ahead of every guard, print the
+# header's usage block, flags included; no argument prints it on stderr, exit 2.
+@test "lock: --help and -h print the usage block with every flag named and exit 0 (#437)" {
+  setup_docs linear linear
+  for flag in --help -h; do
+    status=0
+    pe_lock "$flag" >"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err" || status=$?
+    [ "$status" -eq 0 ]
+    out="$(cat "$BATS_TEST_TMPDIR/out")"
+    [ ! -s "$BATS_TEST_TMPDIR/err" ]
+    for word in claim release status list conflicts mirror \
+                --owner --lease --scope --session --branch --worktree --here --git --force; do
+      assert_contains "$out" "$word"
+    done
+    assert_contains "$out" "phase-lock.sh <slug> claim"
+    refute_contains "$out" "line "
+  done
+  [ ! -d "$DOCS_ROOT/docs/handoffs/linear/.locks" ]
+}
+
+@test "lock: no argument prints the usage on stderr and exits 2 (#437)" {
+  setup_docs linear linear
+  status=0
+  pe_lock >"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err" || status=$?
+  [ "$status" -eq 2 ]
+  [ ! -s "$BATS_TEST_TMPDIR/out" ]
+  assert_contains "$(cat "$BATS_TEST_TMPDIR/err")" "phase-lock.sh <slug> claim"
+  status=0
+  pe_lock linear >"$BATS_TEST_TMPDIR/out" 2>"$BATS_TEST_TMPDIR/err" || status=$?
+  [ "$status" -eq 2 ]
+  assert_contains "$(cat "$BATS_TEST_TMPDIR/err")" "phase-lock.sh <slug> claim"
 }

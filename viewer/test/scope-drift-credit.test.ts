@@ -81,6 +81,25 @@ test('SD-2: a write inside the declared scope is the phase\'s own — its handof
   }, printed), 'declared');
 });
 
+test('SD-2 (#538): the plan\'s own memory folder is its own document; another plan\'s memory is that plan\'s; another plan\'s lock beside them is still drift', () => {
+  const printed = ctx({ slug: 'feature-wave-1', sessionCommits: ['f754dde', '460f849', 'a2fda7b'], onLaneBranch: true });
+  assert.equal(creditCommit({
+    sha: 'f754dde', subject: 'docs(feature-wave-1): phase 10 handoff and memory',
+    paths: [
+      'docs/handoffs/feature-wave-1/phase-10-x.md', 'docs/handoffs/feature-wave-1/INDEX.md',
+      'docs/memory/feature-wave-1/MEMORY.md', 'docs/memory/feature-wave-1/index.md', 'docs/memory/feature-wave-1/page.md',
+    ],
+  }, printed), 'declared');
+  assert.equal(creditCommit({
+    sha: '460f849', subject: 'docs(atlases-v2): memory',
+    paths: ['docs/memory/atlases-v2/index.md', 'docs/memory/atlases-v2/MEMORY.md'],
+  }, printed), 'other-plan');
+  assert.equal(creditCommit({
+    sha: 'a2fda7b', subject: 'docs(feature-wave-1): phase 16 handoff',
+    paths: ['docs/handoffs/feature-wave-1/phase-16-x.md', 'docs/memory/feature-wave-1/index.md', 'docs/handoffs/atlases-v2/.locks/phase-10.lock'],
+  }, printed), 'credited', 'a swept deletion of another plan\'s lock is a real out-of-scope write');
+});
+
 test('SD-2: a commit neither on the lane\'s branch nor printed by its session is not the phase\'s', () => {
   const audit: DriftCommit = {
     sha: 'ee708a2', subject: 'docs(audits): commit the autopilot-week audit of 2026-09-23',

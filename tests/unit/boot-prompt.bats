@@ -93,3 +93,64 @@ note_for_phase_2() {
   assert_contains "$(pg decisions --brief 2)" "$line"
   refute_contains "$(pg decisions --boot-prompt 1)" 'Call the Skill tool'
 }
+
+@test "next-phase-prompt: each ready phase's scope is read once, never once per pair (#708)" {
+  # Three phases ready at once: the pair loop used to ask the engine once per
+  # PAIR — six --repos calls — where the scopes can be read once each (#708).
+  setup_docs diamond three
+  cat > "$DOCS_ROOT/docs/plans/three.md" <<'PLANEOF'
+---
+slug: three
+created: 2026-01-01
+status: active
+phases: 4
+handoffs: docs/handoffs/three/
+memory: project_three
+---
+
+# Three
+
+## Phase graph
+
+| Phase | Title | Depends on | Parallel-safe with | Repos | Exit criteria |
+|------:|-------|-----------|--------------------|-------|---------------|
+| 1 | Root | — | — | r | builds |
+| 2 | Left | 1 | 3, 4 | r | builds |
+| 3 | Mid | 1 | 2, 4 | r | builds |
+| 4 | Right | 1 | 2, 3 | r | builds |
+
+## Phases
+
+### Phase 1 — Root
+- **Verification:**
+  - `true`
+
+### Phase 2 — Left
+- **Verification:**
+  - `true`
+
+### Phase 3 — Mid
+- **Verification:**
+  - `true`
+
+### Phase 4 — Right
+- **Verification:**
+  - `true`
+PLANEOF
+  write_handoff three 1 root complete
+  local copy="$BATS_TEST_TMPDIR/scripts"
+  mkdir -p "$copy"
+  cp "$PE_SCRIPTS"/*.sh "$copy"/
+  cp "$PE_SCRIPTS"/*.env "$copy"/ 2>/dev/null || true
+  cat > "$copy/phase-graph.sh" <<EOF
+#!/usr/bin/env bash
+if [ "\$2" = "--repos" ]; then echo "repos \$3" >> "$BATS_TEST_TMPDIR/repos.log"; fi
+exec "$SYS_BASH" "$PE_SCRIPTS/phase-graph.sh" "\$@"
+EOF
+  chmod +x "$copy/phase-graph.sh"
+  run env DOCS_ROOT="$DOCS_ROOT" "$SYS_BASH" "$copy/next-phase-prompt.sh" three 1
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "2∩3"
+  count="$(grep -c '^repos ' "$BATS_TEST_TMPDIR/repos.log" || true)"
+  [ "$count" = "3" ]
+}

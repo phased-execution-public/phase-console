@@ -136,12 +136,13 @@ import {
   CHAT_CONFIRM_MODES, CHAT_CONTEXT_KINDS, CHAT_EVENTS, CHAT_STATES,
   REMEDY_CLASSES, SUPERVISOR_CATEGORIES, SUPERVISOR_EVENTS, SUPERVISOR_OUTCOMES, SUPERVISOR_POLICIES, SUPERVISOR_SITUATIONS,
 } from '../shared/supervisor-model.js';
+import { ACCOUNT_DOORS, ACCOUNT_GROUPS, ACCOUNT_ITEM_CAUSES, ACCOUNT_STANDINGS } from '../shared/account-standing.js';
 import { INTERVAL_REGISTERS } from '../shared/interval-format.js';
 import { PHASE_CLOCK_FIELDS } from '../shared/phase-clocks.js';
 import { SILENCE_KINDS } from '../shared/attention-model.js';
 import { LOCK_EVENT_KINDS, LOCK_FILTERS, LOCK_HOLDER_KINDS } from '../shared/lock-model.js';
 import { RESUME_AT_BOOT_MODES } from '../shared/automation-model.js';
-import { SCHEDULING_POLICIES } from '../shared/orchestration-model.js';
+import { CAPACITY_PAUSES, SCHEDULING_POLICIES } from '../shared/orchestration-model.js';
 import { EFFORT_LEVELS } from '../shared/run-settings.js';
 import { MESSAGING_WORDS } from '../shared/message-model.js';
 import { AUTOPILOT_LOADS, AUTOSTART_WORDS, DENSITIES, PALETTES, PREF_META, PROFILE_META, THEMES } from '../shared/prefs-model.js';
@@ -526,6 +527,7 @@ test('the settings schema takes each key\'s words from their owner — the same 
     ['mcpPolicy', MCP_POLICIES],
     ['autopilotLoads', AUTOPILOT_LOADS],
     ['schedulingPolicy', SCHEDULING_POLICIES],
+    ['capacityPause', CAPACITY_PAUSES],
     ['resumeAtBoot', RESUME_AT_BOOT_MODES],
     ['checkEffort', EFFORT_LEVELS],
   ]);
@@ -1037,6 +1039,13 @@ const VOCABULARIES: {
   { name: 'themes', members: THEMES, owner: 'shared/prefs-model.js' },
   { name: 'densities', members: DENSITIES, owner: 'shared/prefs-model.js' },
   { name: 'palettes', members: PALETTES, owner: 'shared/prefs-model.js' },
+  /* An account's one word, its group and its door (steady-console phase 27, #545):
+   * the launch pickers, the account rows, the inbox and the pool read them from
+   * their owner, so no surface judges an account by a subset of the facts again. */
+  { name: 'account standings', members: ACCOUNT_STANDINGS, owner: 'shared/account-standing.js' },
+  { name: 'account groups', members: ACCOUNT_GROUPS, owner: 'shared/account-standing.js' },
+  { name: 'account doors', members: Object.keys(ACCOUNT_DOORS), owner: 'shared/account-standing.js' },
+  { name: 'account item causes', members: ACCOUNT_ITEM_CAUSES, owner: 'shared/account-standing.js' },
 ];
 
 /** Every source file the scan covers — tests excluded; they may say anything. */

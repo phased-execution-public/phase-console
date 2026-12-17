@@ -35,6 +35,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
@@ -161,7 +162,7 @@ function stillUnstamped(svc: Svc, sessionId: string): void {
 function declarePartial(root: string, sessionId: string): string {
   const env = { ...process.env, DOCS_ROOT: root, PE_SESSION_ID: sessionId };
   delete (env as Record<string, unknown>).PE_OUTCOME_FILE;
-  execFileSync('/bin/bash', [join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'partial', '--reason', 'context'],
+  execFileSync(vettedBash(), [join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'partial', '--reason', 'context'],
     { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const inbox = dirname(inboxOutcomeFile(root, 'alpha', 2));
   const landed = readdirSync(inbox).filter((name) => inboxOutcomePhase(name) === 2);

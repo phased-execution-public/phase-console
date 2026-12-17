@@ -166,13 +166,27 @@ test('UD-1: the shared helper lists a live run\'s undriven phases and none of a 
   }
 });
 
-test('UD-1: GET /api/runs carries the state — per phase, and as the run\'s undriven list', async () => {
+test('UD-1: GET /api/runs carries the state — per phase on the whole record, and as the run\'s undriven list on every row', async () => {
   const runner = tick();
   const state = fleet();
   runner.install(state, [5]);
   runner.mark(board(WORDS), [2, 8]);
-  const service = { root: null, store: { list: () => [] }, allRuns: async () => [state] };
-  const { status, body } = await call(service, '/api/runs');
+  const { slimRun } = await import('../server/runs-projection.ts');
+  const slimRows = [slimRun(state, [])];
+  const service = {
+    root: null, store: { list: () => [] }, allRuns: async () => [state], runLiveness: () => [],
+    // `GET /api/runs`' memo (steady-console phase 43): a stub names no
+    // revision, so the route builds — the service's own projection of the run.
+    runsEtag: () => null,
+    runsEntity: async () => ({ etag: '"ud"', body: Buffer.from(JSON.stringify(slimRows)), packed: {}, rev: '', value: slimRows }),
+  };
+  // The slim row (the bare read since steady-console phase 7, N-15) carries the
+  // run's undriven list — the home's card reads it there.
+  const slim = await call(service, '/api/runs');
+  assert.equal(slim.status, 200, JSON.stringify(slim.body).slice(0, 300));
+  assert.deepEqual(slim.body[0].undriven.map((row: { phase: number }) => row.phase), [1, 6]);
+  // The per-phase stamps are the whole record's, one plan at a time.
+  const { status, body } = await call(service, `/api/runs?view=full&slug=${encodeURIComponent(state.slug)}`);
   assert.equal(status, 200, JSON.stringify(body).slice(0, 300));
   assert.equal(body[0].phases['1'].undriven.board, 'in-progress');
   assert.deepEqual(body[0].undriven.map((row: { phase: number }) => row.phase), [1, 6]);

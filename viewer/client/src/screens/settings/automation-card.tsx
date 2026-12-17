@@ -262,6 +262,7 @@ function CheckGroup() {
   const effort = useSetting<string>('checkEffort');
   const runsAs = typeof model.value === 'string' && model.value ? model.value : CHECK_MODEL;
   const thinks = typeof effort.value === 'string' && effort.value ? effort.value : CHECK_EFFORT;
+  const router = useSetting<string>('ciRouter');
   return (
     <SettingsGroup id="automation-check" title="The check">
       <BoolSetting
@@ -295,6 +296,33 @@ function CheckGroup() {
         min={1}
         max={20}
         hint="When one item is sent back this many times, the owner is told once and shown every attempt side by side, with three ways out: rewrite the guide, I can’t, or accept it anyway (shipped: 3)."
+      />
+      <BoolSetting
+        pref="ciVerdicts"
+        label="Take CI’s verdict"
+        hint={
+          <>
+            A verification line the plan ends with <code># ci: &lt;check&gt;</code> takes the verdict of that
+            check once it has concluded on the phase’s exact head commit, instead of running here; a line
+            waiting for a heavy seat stops waiting when it lands. A red from CI is the phase’s own. The
+            console never pushes to get one. Off (shipped), every line runs here.
+          </>
+        }
+      />
+      <TextSetting
+        pref="ciRouter"
+        label="CI router"
+        mono
+        placeholder="every marked line"
+        hint={
+          <>
+            A read-only command run once per marked line, with <code>PE_CI_CHECK</code>,{' '}
+            <code>PE_CI_COMMAND</code>, <code>PE_CI_SHA</code> and <code>PE_CI_REPO</code> set: exit 0 takes
+            CI’s verdict, anything else runs the line here. Empty takes it for every marked line.
+          </>
+        }
+        value={typeof router.value === 'string' ? router.value : ''}
+        onChange={(next) => router.save((next ?? '').trim())}
       />
     </SettingsGroup>
   );

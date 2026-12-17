@@ -11,7 +11,7 @@ import { isPluginKind } from '../../shared/plugin-sets.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
 
-import { HookPayloadError, HookRateError, PhaseClaimedError, RecoveryBusyError, type Service } from '../service.ts';
+import { HookPayloadError, HookRateError, PhaseClaimedError, RecoveryBusyError, type PageAnswer, type PageHeld, type Service } from '../service.ts';
 import { GIT_STRATEGY_ACKS, GitStrategyRefusal, PreludeRefusal } from '../prelude.ts';
 import { AGENT_INTENTS, RELAY_MODES, SETTING_VERBS, type RelayMode } from '../../shared/run-settings.js';
 import { withPhaseClocks } from '../../shared/phase-clocks.js';
@@ -20,16 +20,17 @@ import { parseLockFilter } from '../locks.ts';
 import { DECISION_KEYS } from '../../shared/decisions-model.js';
 import type { AccountRequirement, PressAnswer } from '../runner/state.ts';
 import type {
-  BootHoldView, LockRows, PhaseActivity, PhaseAttempts, PreludeAnswer, RulingList, RunDetail, RunJournal, RunLedger,
-  RunProofs, RunScopes, RunTimeline, RunTranscript, RunVerifications, TriggerList,
+  BootHoldView, LaneUnkeepAnswer, LockRows, PhaseActivity, PhaseAttempts, PreludeAnswer, RulingList, RunDetail, RunJournal,
+  RunLedger, RunProofs, RunScopes, RunTimeline, RunTranscript, RunVerifications, TriggerList,
 } from '../../shared/wire/runs.js';
-import { classify as classifyAccess, hostnameOf, isLoopbackHost } from './access.ts';
+import { classify as classifyAccess, hostnameOf, isLoopbackHost, originRefusal } from './access.ts';
 import { isLoopbackRequest } from './loopback.ts';
 import { ACTOR_LABEL_MAX, actorOfRequest } from './actor.ts';
 import {
-  SSE_MAX_RUN_ID_CHARS, SSE_MAX_STREAMS, createSseWriter, dropSseConnection, registerSseConnection, replayCursorOf,
-  sseConnection, streamsOfParam,
+  SSE_MAX_RUN_ID_CHARS, SSE_MAX_STREAMS, SSE_REPLAY_MAX_BYTES, SSE_RETRY_MS, createSseWriter, dropSseConnection,
+  registerSseConnection, replayCursorOf, sseConnection, streamsOfParam,
 } from './sse.ts';
+import { compactReplay, replayBytes } from './wire-frames.ts';
 import { PolicyRuleError } from '../runner/approvals.ts';
 import { POLICY_ADVISORY_KINDS } from '../../shared/ops-vocab.js';
 import { isAgentDoor, pressActor, pressDoorOf } from '../actor.ts';
@@ -65,6 +66,7 @@ import {
 import { PUSH_ACTION_TTL_MS, readActionToken } from '../push/actions.ts';
 import { MODEL_FALLBACK as MODELS } from '../runner/errors.ts';
 import { isKnownModel } from '../runner/models.ts';
+import { PLAN_MAX_BYTES } from '../runner/plan-approval.ts';
 import { transcriptQuery } from '../runner/transcript.ts';
 import { activityQuery } from '../sessions/scope-inference.ts';
 import { planWrite, runWrite, openInEditor, WriteError, type WriteRequest } from '../writes.ts';
@@ -85,15 +87,16 @@ import { isRunId, isSlug, parseDebugQuery } from '../debug/index.ts';
 import { ReportQueryError } from '../analysis/report-view.ts';
 import type { DebugEntry } from '../debug/sources.ts';
 import { compress, etagMatches, sendBody, sendSettled } from '../http/compress.ts';
+import { admitPageRead, PAGE_REV_HEADER } from '../http/page-reads.ts';
 import { LANE_VERBS, QUEUE_VERBS, RUN_PRIORITIES, type RunPriority } from '../../shared/orchestration-model.js';
 import {
   AUTONOMY_MODES, SWITCH_WHEN, ULTRA_REVIEW_MODES, undrivenPhases, type SwitchWhen, type UltraReviewMode,
 } from '../../shared/run-lifecycle.js';
 import { PLAN_INCLUDES, STATE_INCLUDES, parseInclude } from '../../shared/projection.js';
 import type {
-  GateApprovalOutcome, GateRead, HandoffDetail, IsolationPreflight, LandingComposeOutcome, LandingView, LintRead,
-  PhaseNotes, PhaseReview, PlanDetail, PlanList, PlanWork, QaModeAnswer, QaReportView, QaWaiveOutcome,
-  ReviewOutcome, SendBackOutcome, SessionPlanRead, VerifyPreflight,
+  DelegationList, DelegationOutcome, GateApprovalOutcome, GateRead, HandoffDetail, IsolationPreflight, LandingComposeOutcome, LandingView, LintRead,
+  PhaseNotes, PhaseReview, PlanDetail, PlanList, PlanVisibilityOutcome, PlanWork, QaModeAnswer, QaReportView,
+  QaWaiveOutcome, ReviewOutcome, SendBackOutcome, SessionPlanRead, VerifyPreflight,
 } from '../../shared/wire/plans.js';
 import type {
   BootResumeAnswer, ConsoleState as WireConsoleState, EventsSubscribeAnswer, PrefsSchemaAnswer,
@@ -104,10 +107,10 @@ import type {
   ShutdownReadiness as WireShutdownReadiness, SkillInfoList, StartCeilingCounters, StrayConsoles,
   TailscaleStatus as WireTailscaleStatus,
 } from '../../shared/wire/system.js';
-import type { PolicyAdvisoryAck, PolicyView as WirePolicyView } from '../../shared/wire/policy.js';
+import type { PolicyAdvisoryAck, PolicyEdited as WirePolicyEdited, PolicyView as WirePolicyView } from '../../shared/wire/policy.js';
 import type {
   DebugIndex as WireDebugIndex, DebugLevelState, DebugRuns, DoctorReport as WireDoctorReport,
-  HealthSeriesView as WireHealthSeriesView, RetentionReport as WireRetentionReport,
+  HealthSeriesView as WireHealthSeriesView, RetentionReport as WireRetentionReport, PrunedTrees as WirePrunedTrees,
 } from '../../shared/wire/debug.js';
 import type {
   RepoBranches, RepoCheckouts, RepoDiff, RepoGraph, RepoSettles, RepoTargets,
@@ -144,7 +147,13 @@ import type {
 import type { QueueActAnswer, QueuePolicyAnswer } from '../../shared/wire/queue.js';
 import { withLiveErrands } from '../watch-refs.ts';
 
-export type ApiContext = { service: Service };
+/**
+ * `limitPageReads`: the listening server's word that its requests came over
+ * the network, so a page's reads meet their client's bucket (steady-console
+ * phase 43, #652 item 6). An in-process caller — a replay, a test's stand-in
+ * request — leaves it unset and is never limited.
+ */
+export type ApiContext = { service: Service; limitPageReads?: boolean };
 
 /**
  * How often a follow-tail looks for new rows, and how many it may send per
@@ -180,6 +189,36 @@ const DEBUG_TAIL_ROWS = 200;
 function cacheControl(res: ServerResponse, status: number): string {
   const req = (res as ServerResponse & { req?: IncomingMessage }).req;
   return status === 200 && req?.method === 'GET' ? 'private, no-cache' : 'no-store';
+}
+
+/**
+ * A page answer (steady-console phase 43, #652 item 4): a conditional GET
+ * whose validator the console holds for the inputs as they stand is answered
+ * `304` before anything is built; else the memoised body, packed once per
+ * coding. Either way `x-phase-console-rev` names the page revision the answer
+ * stands at — what the stream's `inbox` and `turn` frames are compared with.
+ */
+async function sendPage(
+  req: IncomingMessage, res: ServerResponse, held: PageHeld | null, answer: () => Promise<PageAnswer>,
+): Promise<void> {
+  const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8', 'cache-control': cacheControl(res, 200) };
+  if (held && etagMatches(req.headers['if-none-match'], held.etag)) {
+    if (held.rev) headers[PAGE_REV_HEADER] = held.rev;
+    await sendBody(res, 200, Buffer.alloc(0), headers, { revalidate: true, etag: held.etag });
+    return;
+  }
+  const built = await answer();
+  if (built.rev) headers[PAGE_REV_HEADER] = built.rev;
+  await sendBody(res, 200, built.body, headers, {
+    revalidate: true,
+    etag: built.etag,
+    packed: (encoding) => (built.packed[encoding] ??= compress(built.body, encoding)),
+  });
+}
+
+/** A page answer whose value is the route's wire shape — the parameter is the check (WP-4). */
+function wireAnswer<W>(answer: PageAnswer<W>): PageAnswer {
+  return answer;
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -301,20 +340,23 @@ function sendFile(res: ServerResponse, file: string, name: string): void {
  */
 const BODIES = new WeakMap<object, Promise<Record<string, unknown>>>();
 
-function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+/** The default body cap — every route's, unless it names one. */
+export const BODY_MAX_DEFAULT = 256 * 1024;
+
+function readBody(req: IncomingMessage, max = BODY_MAX_DEFAULT): Promise<Record<string, unknown>> {
   const held = BODIES.get(req);
   if (held) return held;
-  const pending = readBodyOnce(req);
+  const pending = readBodyOnce(req, max);
   BODIES.set(req, pending);
   return pending;
 }
 
-async function readBodyOnce(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readBodyOnce(req: IncomingMessage, max: number): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > 256 * 1024) throw new Error('request body too large');
+    if (size > max) throw new Error('request body too large');
     chunks.push(chunk as Buffer);
   }
   if (!chunks.length) return {};
@@ -353,6 +395,8 @@ function guardWrite(req: IncomingMessage, service: Service): string | null {
  * `--allow-run` spawns agent sessions that edit a repository unattended, so it
  * is a separate flag and a separate guard rather than a wider reading of one.
  */
+
+
 
 
 function guardRun(req: IncomingMessage, service: Service): string | null {
@@ -463,17 +507,24 @@ function guardCsrf(req: IncomingMessage): string | null {
   return guardMutation(req, null);
 }
 
+/**
+ * The `--remote` hosts of the console a request reached, registered at the
+ * API's one door (`routeApi`) so every write guard holds an Origin to the
+ * console's own names without each guard taking the service (DX-001). A
+ * request that never passed that door is judged against the loopback names
+ * alone: fail-closed for a remote page, unchanged for this machine.
+ */
+const ANSWERED_HOSTS = new WeakMap<IncomingMessage, readonly string[]>();
+
+/**
+ * The console header, then the Origin — held to the names this console answers
+ * to, and to the Host it was sent to (`originRefusal`). Never the request's own
+ * Host alone: a DNS-rebinding page writes that itself (DX-001).
+ */
 function guardMutation(req: IncomingMessage, disabled: string | null): string | null {
   if (disabled) return disabled;
   if (req.headers['x-phase-console'] !== '1') return 'Missing console header.';
-  const origin = req.headers.origin;
-  if (origin) {
-    const host = req.headers.host ?? '';
-    try {
-      if (new URL(origin).host !== host) return 'Cross-origin write refused.';
-    } catch { return 'Bad origin.'; }
-  }
-  return null;
+  return originRefusal(req, ANSWERED_HOSTS.get(req) ?? []);
 }
 
 /**
@@ -908,18 +959,34 @@ async function doorCheck(
   if (pressed.self) {
     return agent ? refuse(authorityRefusal(reading, pressed, { mode: OWNER_DOOR_MODES[0], manifest: false }) ?? pressed.summary) : false;
   }
-  const mode = ownerDoorMode();
-  if (mode === OWNER_DOOR_MODES[0]) {
-    if (!agent) return false;
-    const refusal = authorityRefusal(reading, pressed, { mode, manifest: service.manifestNamesPress?.(reading, pressed, path) === true });
-    return refusal ? refuse(refusal) : false;
+  // A row no agent's door ever presses (steady-console phase 26): a
+  // delegation's grant and the evaluator turned off — refused in every mode,
+  // under any manifest or delegation, and never written down as a request a
+  // later confirmation could turn into the act.
+  if (pressed.agentsRefused && agent) {
+    return refuse(authorityRefusal(reading, pressed, { mode: OWNER_DOOR_MODES[0], manifest: false })
+      ?? `${pressed.summary.split(' — ')[0]} is a person's to press: the ${reading.door} door never presses it.`);
   }
+  const mode = ownerDoorMode();
+  if (mode === OWNER_DOOR_MODES[0] && !agent) return false;
   let body: Record<string, unknown>;
   try {
     body = await readBody(req);
   } catch {
     json(res, 413, { error: 'That body is over 256 KB.' });
     return true;
+  }
+  // A press that names a delegation (steady-console phase 26, #564, N-23) is
+  // carried as a manifest's is — a gate's approval or a card's answer, through
+  // a door a delegate presses from — and the route's service then reads the
+  // grant live and refuses what it does not carry. A lane never acts as one.
+  const carried = typeof service.delegationCarries === 'function' ? service.delegationCarries(reading, pressed, body) : 'none';
+  if (typeof carried === 'object') return refuse(carried.refusal);
+  if (mode === OWNER_DOOR_MODES[0]) {
+    const refusal = authorityRefusal(reading, pressed, {
+      mode, manifest: carried === 'carry' || service.manifestNamesPress?.(reading, pressed, path) === true,
+    });
+    return refusal ? refuse(refusal) : false;
   }
   const authority = agent || typeof service.pressAuthorityOf !== 'function'
     ? pressed.authority
@@ -930,8 +997,8 @@ async function doorCheck(
   // cell or a capability through a paired device is refused here, with why.
   const priced = typeof service.pressRiskFor === 'function' ? service.pressRiskFor(reading, pressed, path, body) : null;
   if (priced?.refusal) return refuse(priced.refusal);
-  const risk = priced?.risk ?? pressRiskOf(authority);
-  const manifest = service.manifestNamesPress?.(reading, pressed, path) === true;
+  const risk = priced?.risk ?? pressed.risk ?? pressRiskOf(authority);
+  const manifest = carried === 'carry' || service.manifestNamesPress?.(reading, pressed, path) === true;
   const verdict = doorMay(reading.door, authority, { risk, mode, manifest });
   if (verdict === 'refuse') {
     return refuse(authorityRefusal(reading, pressed, { mode, manifest }) ?? `the ${reading.door} door presses nothing`);
@@ -1036,6 +1103,21 @@ async function routeApi(
   const { service } = ctx;
   const path = url.pathname;
   if (!path.startsWith('/api/') && path !== '/events' && !path.startsWith('/hooks/') && !path.startsWith('/otel/')) return false;
+  // The names this console answers to, for the write guards' Origin rule.
+  ANSWERED_HOSTS.set(req, service?.flags?.remoteHosts ?? []);
+
+  // A hook call is one request (steady-console phase 9, #536): its answer
+  // closes the socket, so no socket a hook used is ever reused — the CLI
+  // cannot write a later call onto one this server closed (`read ECONNRESET`,
+  // and `onFailure: "block"` refusing the call over it). `index.ts` says the
+  // same for an answer made before this router.
+  if (path.startsWith('/hooks/')) { try { res.setHeader('connection', 'close'); } catch { /* already sent */ } }
+
+  // A page's read passes its client's bucket before anything is read or built
+  // (steady-console phase 43, #652 item 6): past it, `429` with `Retry-After`.
+  // Hooks, POSTs, the stream, the CLI and scripts never meet a bucket; only
+  // the listening server (`index.ts`) asks for one.
+  if (ctx.limitPageReads && !admitPageRead(req, res, path)) return true;
 
   /* ---------------- the approval hook ---------------- */
   if (path === '/hooks/pre-tool-use') {
@@ -1060,7 +1142,9 @@ async function routeApi(
     // run happens to be current. One runner makes those the same; a pool does
     // not, and threading the id now is what keeps that change to one place.
     const hookRunId = service.approvals.runIdFor(req.headers.authorization);
-    json(res, 200, await service.decideToolUse(await readBody(req), hookRunId));
+    const hookInput = await readBody(req);
+    let decided = await service.decideToolUse(hookInput, hookRunId);
+    json(res, 200, decided);
     return true;
   }
 
@@ -1266,26 +1350,45 @@ async function routeApi(
     // comma-separated few, and the subscribe route changes them later.
     writer.subscribeMany(streamsOfParam(url.searchParams.get('stream')));
 
+    // The reconnect delay, first (steady-console phase 7, N-58): one number
+    // for every browser, so a console restart is not met by every tab at once.
+    send(`retry: ${SSE_RETRY_MS}\n\n`);
+
     // Replay anything the client missed while reconnecting. Browsers resend the
     // last id automatically, so a dropped connection costs no events — which
     // matters once a run is streaming phase progress through here. A page that
     // reopens the stream itself cannot set that header, and says it as `?last=`.
+    // The log holds each event's WIRE form, and a replay carries only the
+    // newest run frame per run (N-58): an older one is superseded already.
     const lastSeen = replayCursorOf(req.headers['last-event-id'], url.searchParams.get('last'));
-    const missed = lastSeen === null ? [] : service.eventsSince(lastSeen);
+    const missed: { id: number; event: string; data: unknown }[] = [];
+    for (const item of lastSeen === null ? [] : compactReplay(service.eventsSince(lastSeen))) {
+      missed.push(item);
+    }
+    // A replay that would not fit is not written (N-58): it would pass the
+    // writer's cap, retire this client, and the browser's reconnect would ask
+    // for the same replay again — the "Reconnecting" loop. One `reset` instead,
+    // at the cursor, which the page answers by refetching everything; its id
+    // moves the browser's `Last-Event-ID` past what it will never be sent.
+    const replayed = replayBytes(missed, writer.streams);
+    const reset = replayed > SSE_REPLAY_MAX_BYTES;
+    const cursor = service.eventCursor;
+    if (reset) log.info('sse.replay-reset', { events: missed.length, bytes: replayed, cursor, from: lastSeen });
 
     send(`event: hello\ndata: ${JSON.stringify({
       generation: service.generation,
-      cursor: service.eventCursor,
-      replayed: missed.length,
+      cursor,
+      replayed: reset ? 0 : missed.length,
       connection,
     })}\n\n`);
-    for (const item of missed) {
-      writer.event(item.event, item.data, item.id);
-    }
+    if (reset) writer.event('reset', { cursor }, cursor);
+    else for (const item of missed) writer.event(item.event, item.data, item.id);
 
-    off = service.onEvent((event, data, id) => {
+    off = service.onEvent((event, data, id, wire) => {
       if (closed) return;
-      writer.event(event, data, id);
+      // The wire form (N-58) — a run frame's summary, never its record. A
+      // service that hands no wire form (a test's) is written as it emitted.
+      writer.event(event, wire === undefined ? data : wire, id);
     });
     ping = setInterval(() => send(': ping\n\n'), 25_000);
     // The client may already have gone during the replay above, in which case
@@ -1447,7 +1550,7 @@ async function routeApi(
     // this instance, with its presence and the plan+phase it works. Reading it
     // needs no flag — seeing who is in your repository is display.
     if (head === 'sessions' && rest[0] === 'registry' && req.method === 'GET') {
-      json(res, 200, { sessions: service.sessionViews() } satisfies SessionRegistryView);
+      json(res, 200, { sessions: service.registryViews() } satisfies SessionRegistryView);
       return true;
     }
 
@@ -1825,7 +1928,10 @@ async function routeApi(
     // one item — what it asks, its guide, its attempts, why it is a person's.
     if (head === 'turn') {
       if (req.method === 'GET' && rest.length === 0) {
-        json(res, 200, (await service.turnAnswer({ seen: url.searchParams.get('seen') })) satisfies WireTurnAnswer);
+        // The page's read: answered from the last build when a rebuild is slow
+        // (#681), and with a 304 from the turn's inputs before any build (#652).
+        const seen = url.searchParams.get('seen');
+        await sendPage(req, res, service.turnEtag(seen), async () => wireAnswer<WireTurnAnswer>(await service.turnEntity(seen, { soon: true })));
         return true;
       }
       if (req.method === 'GET' && rest.length === 1) {
@@ -2496,7 +2602,7 @@ async function routeApi(
     if (head === 'mcp') {
       if (req.method === 'GET' && rest.length === 0) {
         json(res, 200, {
-          servers: await service.listMcp(),
+          servers: await service.readMcp(),
           allowMcp: service.flags.allowMcp,
           // What one attached server costs every turn, `scripts/mcp.env` (measured-console phase 27, D8).
           contextTokens: service.mcpSizing.surcharge,
@@ -2649,7 +2755,8 @@ async function routeApi(
             ...(name ? { name } : {}),
             // The person's answer to the machine-login warning (phase 13, #131).
             ...(body.confirm !== undefined ? { confirm: body.confirm } : {}),
-          }) satisfies AccountLoginStart);
+            // Who pressed: the licence for the one check a finished sign-in may run (#541).
+          }, actorOfRequest(req, service.flags, body)) satisfies AccountLoginStart);
         } catch (error) {
           json(res, 400, { error: (error as Error).message });
         }
@@ -2713,6 +2820,51 @@ async function routeApi(
           const view = await service.clearRetiredAccount(id, actorOfRequest(req, service.flags, body));
           if (!view) { json(res, 404, { error: 'No such account.' }); return true; }
           json(res, 200, { account: view });
+        } catch (error) {
+          json(res, 400, { error: (error as Error).message });
+        }
+        return true;
+      }
+      // Sign a PROFILE out (steady-console phase 27, #548): the CLI's own
+      // `claude auth logout` under the profile's config dir — the console never
+      // edits the CLI's store — and the registration stays whole. The machine
+      // login and a token answer 400, a live session paying on it 409 naming the
+      // runs, a CLI with no `auth logout` 501. Registration-class, like the
+      // clearance: it ends a login every future run could have spent.
+      if (req.method === 'POST' && rest.length === 2 && rest[1] === 'sign-out') {
+        const refusal = guardAccounts(req, service);
+        if (refusal) { json(res, 403, { error: refusal }); return true; }
+        const id = rest[0] ?? '';
+        if (!ACCOUNT_ID_RE.test(id)) { json(res, 400, { error: 'Not an account id.' }); return true; }
+        const body = await readBody(req);
+        try {
+          const out = await service.signOutAccount(id, actorOfRequest(req, service.flags, body));
+          if (!out.ok) {
+            json(res, out.status, { error: out.error, ...(out.runs?.length ? { runs: out.runs } : {}) });
+            return true;
+          }
+          json(res, 200, { account: out.account } satisfies AccountAnswer);
+        } catch (error) {
+          json(res, 400, { error: (error as Error).message });
+        }
+        return true;
+      }
+      // *Not used here* (steady-console phase 27, N-26): `{notUsed: boolean}` sets
+      // or clears a person's mark — the account leaves every pool and raises no
+      // Your turn item while it stands; the login and the registration stay as
+      // they are. The machine login may be marked too.
+      if (req.method === 'POST' && rest.length === 2 && rest[1] === 'not-used') {
+        const refusal = guardAccounts(req, service);
+        if (refusal) { json(res, 403, { error: refusal }); return true; }
+        const id = rest[0] ?? '';
+        if (!ACCOUNT_ID_RE.test(id)) { json(res, 400, { error: 'Not an account id.' }); return true; }
+        const body = await readBody(req);
+        const on = (body as { notUsed?: unknown } | null)?.notUsed;
+        if (typeof on !== 'boolean') { json(res, 400, { error: 'notUsed must be true or false.' }); return true; }
+        try {
+          const account = await service.markAccountNotUsed(id, on, actorOfRequest(req, service.flags, body));
+          if (!account) { json(res, 404, { error: `No account ${id}.` }); return true; }
+          json(res, 200, { account } satisfies AccountAnswer);
         } catch (error) {
           json(res, 400, { error: (error as Error).message });
         }
@@ -2875,6 +3027,21 @@ async function routeApi(
       if (req.method === 'POST') {
         const refusal = guardWrite(req, service);
         if (refusal) { json(res, 403, { error: refusal }); return true; }
+        // The edit reads its body and nothing else (N-18): `?slug=<plan>` on a
+        // POST was never read, so the plan's edit fell to the machine's file
+        // and answered 200. A parameter the route does not read is refused,
+        // naming where it belongs, before anything is written.
+        const ignored = [...new Set(url.searchParams.keys())];
+        if (ignored.length) {
+          json(res, 400, {
+            error: `POST /api/policy reads its body, not its query — ${ignored.map((key) => `?${key}=`).join(', ')} `
+              + 'was not read and nothing was written. Send the edit as a body: '
+              + '{"scope": "plan", "slug": "<plan>", "add": {"allow": ["<rule>"]}} — '
+              + 'or "scope": "global" for every plan on this console.',
+            ignored,
+          });
+          return true;
+        }
         const body = await readBody(req);
 
         // `add`/`remove` is the editor's shape and may widen — deliberately,
@@ -2928,7 +3095,7 @@ async function routeApi(
               ...(restore.deny.length || restore.ask.length || restore.allow.length ? { restore } : {}),
               ...(set ? { set } : {}),
               by: actorOfRequest(req, service.flags, body).by,
-            }));
+            }) satisfies WirePolicyEdited);
           } catch (error) {
             // A rule that would parse and never match is refused with the
             // rules named (phase 12, TRS-12), not written and shown as enforced.
@@ -2948,10 +3115,19 @@ async function routeApi(
           });
           return true;
         }
-        json(res, 200, service.addPolicy({
-          deny: Array.isArray(body.deny) ? body.deny.filter((v): v is string => typeof v === 'string') : [],
-          ask: Array.isArray(body.ask) ? body.ask.filter((v): v is string => typeof v === 'string') : [],
-        }));
+        try {
+          json(res, 200, service.addPolicy({
+            deny: Array.isArray(body.deny) ? body.deny.filter((v): v is string => typeof v === 'string') : [],
+            ask: Array.isArray(body.ask) ? body.ask.filter((v): v is string => typeof v === 'string') : [],
+          }));
+        } catch (error) {
+          // The old shape writes through the same editor, so it refuses the same rules (#559).
+          if (error instanceof PolicyRuleError) {
+            json(res, 400, { error: error.message, rules: error.rules });
+            return true;
+          }
+          throw error;
+        }
         return true;
       }
     }
@@ -3087,6 +3263,19 @@ async function routeApi(
      */
     if (head === 'debug' && rest[0] === 'retention' && req.method === 'GET') {
       json(res, 200, service.retentionNow() satisfies WireRetentionReport);
+      return true;
+    }
+
+    /*
+     * `POST /api/retention/prune-trees`: the one Prune press of the Your-turn item that lists the
+     * kept finished run trees (steady-console phase 7, N-61, #639). It removes a checkout from disk,
+     * so `--allow-writes` and the console header gate it; it never forces, and the answer names every
+     * tree it held and why.
+     */
+    if (head === 'retention' && rest[0] === 'prune-trees' && req.method === 'POST') {
+      const refused = guardWrite(req, service);
+      if (refused) { json(res, 403, { error: refused }); return true; }
+      json(res, 200, (await service.pruneKeptTrees()) satisfies WirePrunedTrees);
       return true;
     }
 
@@ -3253,6 +3442,8 @@ async function routeApi(
           if (res.writableEnded || res.destroyed) { stop(); return; }
           writer.send(chunk);
         };
+        // Every stream opens with the reconnect delay (N-58), as `/events` does.
+        send(`retry: ${SSE_RETRY_MS}\n\n`);
 
         // The newest row already on screen. Everything strictly newer than
         // this is news; everything at or before it the client already has.
@@ -3345,20 +3536,14 @@ async function routeApi(
       // Reads are unguarded like the rest of the read API.
       if (req.method === 'GET') {
         const all = url.searchParams.get('all') === '1';
-        const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': cacheControl(res, 200) };
         // A 304 decided from the inbox's input revisions, before any body is
         // built or hashed (#75) — the tabs that ask on every beat are answered
-        // for the cost of comparing two strings.
+        // for the cost of comparing two strings. The page's read: answered
+        // from the last build when a rebuild is slow (#681).
         const held = service.inboxEtag(all);
-        if (held && etagMatches(req.headers['if-none-match'], held)) {
-          await sendBody(res, 200, Buffer.alloc(0), headers, { revalidate: true, etag: held });
-          return true;
-        }
-        const entity = await service.attentionEntity(all);
-        await sendBody(res, 200, entity.body, headers, {
-          revalidate: true,
-          etag: entity.etag,
-          packed: (encoding) => (entity.packed[encoding] ??= compress(entity.body, encoding)),
+        await sendPage(req, res, held ? { etag: held, rev: service.pageRevs().inbox } : null, async () => {
+          const entity = await service.attentionEntity(all, { soon: true });
+          return { ...entity, rev: entity.rev ?? '', value: null };
         });
         return true;
       }
@@ -3382,25 +3567,43 @@ async function routeApi(
         // where one refuses is not a failed call, and it is not a clean one
         // either; the caller has to be able to see which. The 1000 cap is the
         // notification inbox's, and is here for the same reason.
+        // An item's option bound to the ack (turn-by-turn phase 5): `answer`
+        // names it, and its settled record moves the item to Done. A person's
+        // answer only: a session's or the supervisor's ack marks the row seen
+        // and moves nothing off a person's page.
+        const door = stampedDoor(req) ?? transportDoor(req, service.flags ?? {});
+        const answer = typeof body.answer === 'string' && body.answer ? body.answer.slice(0, 80) : '';
+        // One answer to many (steady-console phase 46, #659): every open
+        // conflict card of a run, of a pair class, or both — one build, one
+        // write, a settled record per card.
+        const run = typeof body.run === 'string' ? body.run.slice(0, 128) : '';
+        const pairClass = typeof body.pairClass === 'string' ? body.pairClass.slice(0, 512) : '';
+        if (!Array.isArray(body.ids) && (run || pairClass)) {
+          const answered = await service.answerInboxMany(
+            { ...(run ? { run } : {}), ...(pairClass ? { pairClass } : {}) }, answer || 'leave', by, { settle: !isAgentDoor(door.door) },
+          );
+          json(res, 200, answered satisfies BulkAckResult);
+          return true;
+        }
         if (Array.isArray(body.ids)) {
           const ids = body.ids
             .filter((v: unknown): v is string => typeof v === 'string' && v.length > 0)
             .slice(0, 1000)
             .map((v: string) => v.slice(0, 256));
           if (!ids.length) { json(res, 400, { error: 'pass {"ids": ["<inbox item id>", …]}' }); return true; }
+          if (answer) {
+            const answered = await service.answerInboxMany({ ids }, answer, by, { settle: !isAgentDoor(door.door) });
+            json(res, 200, answered satisfies BulkAckResult);
+            return true;
+          }
           const results = service.ackInboxMany(ids, by);
           json(res, 200, { results, acked: results.filter((r) => r.ok).length } satisfies BulkAckResult);
           return true;
         }
 
         const id = typeof body.id === 'string' ? body.id.slice(0, 256) : '';
-        if (!id) { json(res, 400, { error: 'pass {"id": "<inbox item id>"}' }); return true; }
+        if (!id) { json(res, 400, { error: 'pass {"id": "<inbox item id>"}, {"ids": […]}, or {"run": "<slug>"} / {"pairClass": "<a × b>"}' }); return true; }
         const ok = service.ackInbox(id, by);
-        // An item's option bound to the ack (turn-by-turn phase 5): `answer`
-        // names it, and its settled record moves the item to Done. A person's
-        // answer only: a session's or the supervisor's ack marks the row seen
-        // and moves nothing off a person's page.
-        const door = stampedDoor(req) ?? transportDoor(req, service.flags ?? {});
         if (ok && typeof body.answer === 'string' && body.answer && !isAgentDoor(door.door)) {
           await service.settleAnsweredRow(id, body.answer.slice(0, 80), by);
         }
@@ -3457,8 +3660,22 @@ async function routeApi(
     }
 
     /* ---------------- portfolio ---------------- */
-    if (head === 'plans' && rest.length === 0) { json(res, 200, (await service.summaries()) satisfies PlanList); return true; }
+    // `?hidden=1` brings the plans this console hides too, each marked `hidden: true`
+    // (steady-console phase 7, N-33, #611); without it they are left out.
+    // A 304 from the roster's inputs before any build, and never a wait on a
+    // board past `INBOX_SOON_MS` (steady-console phase 43, #652 item 4, #684).
+    if (head === 'plans' && rest.length === 0) {
+      const withHidden = url.searchParams.get('hidden') === '1';
+      await sendPage(req, res, service.plansEtag(withHidden), async () => wireAnswer<PlanList>(await service.plansEntity(withHidden)));
+      return true;
+    }
     if (head === 'stats') { json(res, 200, (await service.portfolio()) satisfies WirePortfolio); return true; }
+    // Every plan's gate delegations, as the engine reads them now (steady-console
+    // phase 26, #564) — Settings ▸ Permissions' Delegations group.
+    if (head === 'delegations' && rest.length === 0 && req.method === 'GET') {
+      json(res, 200, (await service.gateDelegations()) satisfies DelegationList);
+      return true;
+    }
 
     if (head === 'search') {
       json(res, 200, service.searchAll(url.searchParams.get('q') ?? '') satisfies WireSearchResult);
@@ -3708,6 +3925,32 @@ async function routeApi(
         return true;
       }
 
+      // A delegation of the plan's manual gates (steady-console phase 26, #564):
+      // granted through a person's door only — the door check already refused
+      // an agent's door and asked the owner's fresh touch on a console with a
+      // key — and ended from any. A grant is immutable (wider or longer is a NEW
+      // grant), so no route edits one.
+      // gated: POST /api/plans/:slug/delegations
+      // gated: POST /api/plans/:slug/delegations/:id/revoke
+      if (sub === 'delegations' && req.method === 'POST' && (!arg || (rest[3] === 'revoke' && rest.length === 4))) {
+        const refusal = guardWrite(req, service);
+        if (refusal) { json(res, 403, { error: refusal }); return true; }
+        const body = await readBody(req);
+        const actor = actorOfRequest(req, service.flags, body);
+        const by = typeof body.by === 'string' && body.by.trim() ? body.by.trim() : actor.by;
+        const outcome = arg
+          ? await service.revokeGateDelegation(slug, arg, { by, actor, door: pressDoorOf(actor) })
+          : await service.grantGateDelegation(slug, {
+            delegate: typeof body.delegate === 'string' ? body.delegate : '',
+            expires: typeof body.expires === 'string' ? body.expires : '',
+            ...(Array.isArray(body.phases) ? { phases: body.phases.map(Number) } : {}),
+            ...(typeof body.class === 'string' && body.class.trim() ? { class: body.class } : {}),
+            ...(Array.isArray(body.covers) ? { covers: body.covers.filter((word): word is string => typeof word === 'string') } : {}),
+            by, actor, door: pressDoorOf(actor),
+          });
+        json(res, outcome.status, (outcome.ok ? outcome : { ...outcome, error: outcome.detail }) satisfies DelegationOutcome);
+        return true;
+      }
       if (sub === 'gate' && arg) {
         if (req.method === 'POST') {
           /* Approve (or revoke) a phase's gate — the clearance record every
@@ -3732,13 +3975,38 @@ async function routeApi(
             continueRun: body.continueRun === true,
             actor,
             door: pressDoorOf(actor),
+            // A delegate's approval names its grant (steady-console phase 26,
+            // #564); the service reads the grant live and holds it to its scope.
+            ...(typeof body.delegation === 'string' && body.delegation.trim() ? { delegation: body.delegation } : {}),
           }) satisfies GateApprovalOutcome;
           // On refusal, `error` carries the detail so ApiError.message says
-          // WHY rather than "Request failed (409)".
-          json(res, outcome.ok ? 200 : 409, outcome.ok ? outcome : { ...outcome, error: outcome.detail });
+          // WHY rather than "Request failed (409)": a note over the limit is
+          // 400 (#568), a delegation that does not carry the press 403.
+          json(res, outcome.ok ? 200 : outcome.status ?? 409, outcome.ok ? outcome : { ...outcome, error: outcome.detail });
           return true;
         }
-        json(res, 200, (await service.gateStatus(slug, Number(arg))) satisfies GateRead);
+        // The read carries the note's one limit and the live grants reaching the
+        // gate (steady-console phase 26): the Gate card counts against the same
+        // number the script and the route refuse over, and says who may approve it.
+        const gate = await service.gateStatus(slug, Number(arg));
+        const reaching = gate ? ((await service.planDelegations(slug, Number(arg))) ?? [])
+          .filter((grant) => grant.state === 'live' && grant.covers.includes('gates') && grant.reaches === 'yes') : [];
+        json(res, 200, (gate
+          ? { ...gate, noteMax: service.gateVocab.noteMax, ...(reaching.length ? { delegations: reaching } : {}) }
+          : null) satisfies GateRead);
+        return true;
+      }
+      // Hide a plan from this console, or show it again (steady-console phase 7,
+      // N-33, #611). A display choice kept in prefs, so it needs the cross-site
+      // check and NOT `--allow-writes` — a read-only console can still tidy its
+      // own list, as it can save a theme. A plan with a live run is refused 409.
+      if (sub === 'visibility' && !arg && req.method === 'POST') {
+        const refusal = guardCsrf(req);
+        if (refusal) { json(res, 403, { error: refusal }); return true; }
+        const body = await readBody(req);
+        if (typeof body.hidden !== 'boolean') { json(res, 400, { error: 'hidden must be true or false' }); return true; }
+        const outcome = service.setPlanVisibility(slug, body.hidden, actorOfRequest(req, service.flags, body).by);
+        json(res, outcome.ok ? 200 : outcome.status, outcome.ok ? outcome satisfies PlanVisibilityOutcome : { error: outcome.error });
         return true;
       }
       if (sub === 'session-plan') {
@@ -3884,7 +4152,7 @@ async function routeApi(
     }
 
     /* ---------------- the scheduling policy and the load guard ----------------
-     * `POST /api/queue/policy {policy?, slug?, loadFactor?, reason?}` (control-
+     * `POST /api/queue/policy {policy?, slug?, loadFactor?, capacityPause?, reason?}` (control-
      * tower phase 100, #135 F.24, G.27, J.32): the console's policy, a plan's
      * own (`slug`; `policy: null` gives it back), the load guard's factor.
      * Run-class, like the queue verbs: it changes what STARTS. */
@@ -3896,6 +4164,7 @@ async function routeApi(
         ...('policy' in body ? { policy: body.policy === null ? null : String(body.policy) } : {}),
         ...(typeof body.slug === 'string' && body.slug ? { slug: body.slug } : {}),
         ...(body.loadFactor !== undefined ? { loadFactor: typeof body.loadFactor === 'string' ? Number(body.loadFactor) : body.loadFactor as number } : {}),
+        ...(body.capacityPause !== undefined ? { capacityPause: String(body.capacityPause) } : {}),
       }, actorOfRequest(req, service.flags, body));
       if (!out.ok) { json(res, out.status, { error: out.error }); return true; }
       json(res, 200, { policy: service.schedulingPolicies(), load: service.loadGuard() } satisfies QueuePolicyAnswer);
@@ -3906,7 +4175,8 @@ async function routeApi(
      * `POST /api/lane/<verb>` (control-tower phase 100, #135 B.8, D.15–16,
      * J.32; #150 ask 2) — one of `LANE_VERBS`, each naming `{slug, phase}`:
      * pin / unpin and reserve / unreserve are marks on the phase's record
-     * (the queue door's), yield `{to?}` hands a live lane over, and phase 90's
+     * (the queue door's), yield `{to?}` hands a live lane over, unkeep lets a
+     * kept lane go (steady-console phase 14, #475), and phase 90's
      * isolate-phase / isolate are the same table's other two rows. */
     if (head === 'lane' && req.method === 'POST' && rest.length === 1) {
       const verb = rest[0] ?? '';
@@ -3929,6 +4199,13 @@ async function routeApi(
         const answer = await service.isolatePhase(slug, phase, actor.by);
         if (answer.ok) json(res, 200, { run: answer.run });
         else json(res, answer.status, { error: answer.error });
+        return true;
+      }
+      if (verb === 'unkeep') {
+        // Only the keep goes (steady-console phase 14, #475): the phase stays queued or parked as it was.
+        const out = service.unkeepLane(target, actor);
+        if (!out.ok) { json(res, out.status, { error: out.error }); return true; }
+        json(res, 200, { ...service.queueSnapshot(), unkeep: { slug: out.slug, phase: out.phase, kept: out.kept } } satisfies LaneUnkeepAnswer);
         return true;
       }
       if (verb === 'yield') {
@@ -4012,7 +4289,9 @@ async function routeApi(
     // #24: every lock claim this console can see, one row each, worst-first —
     // `?held=1`, `?lapsed=1`, `?scope=<repo>` narrow it (`server/locks.ts`).
     if (head === 'locks' && req.method === 'GET' && rest.length === 0) {
-      json(res, 200, { rows: service.lockRows(parseLockFilter(url.searchParams)) } satisfies LockRows);
+      json(res, 200, {
+        rows: service.lockRows(parseLockFilter(url.searchParams)),
+      } satisfies LockRows);
       return true;
     }
     if (head === 'locks' && req.method === 'POST' && rest[0] === 'release') {
@@ -4052,8 +4331,11 @@ async function routeApi(
       // `?latest=1` answers each plan's LATEST run only — `&slug=` one plan's —
       // in the slim projection (status, halt, children, liveness, one word per
       // phase), which is what `run status`, `run wait` and the long poll read.
-      // `?view=slim` is the same shape over every run. The whole list below is
-      // unchanged for the pages that draw it — 4.9 MB on the hub.
+      // The bare route answers that same slim shape over every run
+      // (steady-console phase 7, N-15) — the whole list was 28 MB on the hub
+      // and timed out; `?view=slim` stays as its alias. Whole records are ONE
+      // plan's at a time, `?view=full&slug=<plan>`: there is no answer that
+      // carries every run whole any more.
       const q = url.searchParams;
       if (q.get('latest') === '1') {
         const slug = q.get('slug');
@@ -4061,8 +4343,16 @@ async function routeApi(
         json(res, 200, slugs.map((one) => service.slimRunFor(one)).filter((run) => run !== null));
         return true;
       }
-      if (q.get('view') === 'slim') {
-        json(res, 200, (await service.allRuns()).map((one) => slimRun(one, service.runLiveness(one.slug, one))));
+      const view = q.get('view');
+      if (view !== 'full') {
+        // Memoised at the run index's revision and the run frames since, with a
+        // 304 decided before any build (steady-console phase 43, #652 item 4).
+        await sendPage(req, res, service.runsEtag(), async () => wireAnswer<ReturnType<typeof slimRun>[]>(await service.runsEntity()));
+        return true;
+      }
+      const slug = q.get('slug');
+      if (!slug) {
+        json(res, 400, { error: 'the whole records are one plan\'s: add &slug=<plan>' });
         return true;
       }
       const clockedAt = Date.now();
@@ -4070,7 +4360,7 @@ async function routeApi(
       // progress that nothing of this live run drives — the Runs page's card.
       // Every usage wall is read NOW (control-tower phase 86, #132): its
       // sentence and card come from the absolute reset and the current holder.
-      json(res, 200, (await service.allRuns()).map((one) => ({
+      json(res, 200, (await service.allRuns(slug)).map((one) => ({
         ...withLiveErrands(withWallReadings(withPhaseClocks(one, clockedAt), clockedAt)),
         undriven: undrivenPhases(one),
         // The console's own lanes, live ones only (control-tower phase 89, #68).
@@ -4116,6 +4406,18 @@ async function routeApi(
         const scope = body.remember === 'plan' ? 'plan'
           : body.remember === 'global' ? 'global' : null;
         const actor = actorOfRequest(req, service.flags, body);
+        // A delegate's answer names its grant (steady-console phase 26, N-23):
+        // Allow once or Deny, held to the grant's plan, kinds, delegate and
+        // expiry — and never a remembered rule or a high card.
+        if (typeof body.delegation === 'string' && body.delegation.trim()) {
+          const delegated = await service.decideDelegatedApproval(
+            rest[0], decision, typeof body.by === 'string' && body.by.trim() ? body.by.trim().slice(0, 64) : actor.by,
+            typeof body.reason === 'string' ? body.reason.slice(0, 500) : undefined, body.delegation.trim(),
+            { remember: Boolean(body.remember), actor, door: pressDoorOf(actor) },
+          );
+          json(res, delegated.status, delegated);
+          return true;
+        }
         // Whether the owner door's touch was inside five minutes rides with the
         // answer (phase 149): a high grant the card makes is judged by it.
         const answered = service.decideApproval(
@@ -4775,8 +5077,13 @@ async function routeApi(
           // {run: null}` — indistinguishable from working — when no run of the
           // plan was there to take it.
           case 'pause': {
-            const run = service.pauseRun(slug, actorOfRequest(req, service.flags, body));
-            answerRun(res, run, `Nothing to pause: no run of ${slug} is driving, or its recovery cannot be paused — stop it instead.`);
+            // Recorded, or refused by name (steady-console phase 45, #646): a
+            // 200 only for a pause the run's record now carries — on its loop,
+            // or on the stored run no loop drives — never for a press that left
+            // the run as it was.
+            const answer = service.pauseRun(slug, actorOfRequest(req, service.flags, body));
+            if (answer.ok) json(res, 200, { run: answer.run, paused: answer.paused });
+            else json(res, answer.status, { error: answer.error });
             return true;
           }
           case 'resume': {
@@ -5179,6 +5486,16 @@ async function routeApi(
               json(res, 400, { error: 'verify-waive needs {phase, line, reason}.' });
               return true;
             }
+            // The waiver taken back (steady-console phase 26): `{phase, line, revoke: true}`.
+            if (body.revoke === true) {
+              const taken = await service.revokeVerifyWaiver(
+                slug, phase, body.line.slice(0, 8_000), pressActor(actorOfRequest(req, service.flags, body)),
+                typeof body.expectRunId === 'string' ? body.expectRunId : undefined,
+              );
+              if (taken.ok) json(res, 200, { waiver: taken.waiver, run: taken.run });
+              else json(res, taken.status, { error: taken.error });
+              return true;
+            }
             const answer = await service.waiveVerifyLine(
               slug, phase, body.line.slice(0, 8_000), typeof body.reason === 'string' ? body.reason : '',
               pressActor(actorOfRequest(req, service.flags, body)),
@@ -5192,6 +5509,27 @@ async function routeApi(
             const answer = await service.errandTree(slug, Number(body.phase), actorOfRequest(req, service.flags, body).by);
             if (answer.ok) json(res, 200, { tree: answer.tree, adopted: answer.adopted });
             else json(res, answer.status, { error: answer.error });
+            return true;
+          }
+          // A phase parked on git configuration its session planted
+          // (steady-console phase 22, #460): `remove` unsets each entry from
+          // the file it stands in, `confirm` keeps it; either boards the phase.
+          case 'tree-config': {
+            const phase = Number(body.phase);
+            const act = body.act === 'remove' || body.act === 'confirm' ? body.act : null;
+            if (!Number.isInteger(phase) || phase < 1 || !act) {
+              json(res, 400, { error: "tree-config needs {phase, act: 'remove' | 'confirm'}." });
+              return true;
+            }
+            answerPress(res, await service.treeConfig(slug, phase, act, pressActor(actorOfRequest(req, service.flags, body))));
+            return true;
+          }
+          // Move aside an orphaned index.lock a `run-tree-locked` halt offered
+          // (steady-console phase 45, #682), and board the phase again.
+          case 'tree-lock': {
+            const phase = Number(body.phase);
+            if (!Number.isInteger(phase) || phase < 1) { json(res, 400, { error: 'tree-lock needs {phase}.' }); return true; }
+            answerPress(res, await service.treeLock(slug, phase, pressActor(actorOfRequest(req, service.flags, body))));
             return true;
           }
           // "Delegate to the session" (control-tower phase 53, #54): the acts a

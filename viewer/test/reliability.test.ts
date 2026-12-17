@@ -48,7 +48,9 @@ function scratch(): { root: string; plans: string; handoffs: string; cleanup: ()
   mkdirSync(plans, { recursive: true });
   mkdirSync(handoffs, { recursive: true });
   return { root, plans, handoffs, cleanup: () => rmSync(root, { recursive: true, force: true }) };
-}
+}const { handleApi } = await import('../server/api/routes.ts');
+
+
 
 test('a file change reaches the handler', async () => {
   const dir = scratch();
@@ -171,6 +173,39 @@ test('a watch that goes deaf is detected by the heartbeat and rebuilt', async ()
   }
 });
 
+test('a folder missing at start is pending — healthy, not expected — and armed the beat it appears (steady-console phase 7, #556)', async () => {
+  const dir = scratch();
+  rmSync(dir.handoffs, { recursive: true, force: true });
+  clearDegraded('watcher');
+  const seen: string[][] = [];
+  const watcher = new DocsWatcher((paths) => seen.push(paths));
+  watcher.start([dir.plans, dir.handoffs]);
+  try {
+    assert.deepEqual(
+      { ...watcher.status(), failures: 0 },
+      { healthy: true, watching: 1, expected: 1, failures: 0, pending: 1 },
+      'the missing folder waits; it is neither degraded nor counted',
+    );
+    assert.equal(degradedState().recent.some((entry) => entry.kind === 'watcher'), false, 'nothing is degraded');
+
+    mkdirSync(join(dir.handoffs, 'demo'), { recursive: true });
+    writeFileSync(join(dir.handoffs, 'demo', 'phase-01-x.md'), '---\nstatus: complete\n---\n');
+    assert.ok(await until(() => watcher.status().pending === 0, 5_000), 'the heartbeat arms it');
+    assert.deepEqual({ ...watcher.status(), failures: 0 }, { healthy: true, watching: 2, expected: 2, failures: 0, pending: 0 });
+    assert.ok(seen.some((paths) => paths.includes(dir.handoffs)), 'and reads the tree again, the new folder with it');
+    assert.ok(recent(100).some((entry) => entry.event === 'watcher.armed' && entry.data?.dir === dir.handoffs), 'watcher.armed names it');
+
+    // Armed means delivering: a later write is an event like any other.
+    const before = seen.length;
+    writeFileSync(join(dir.handoffs, 'demo', 'phase-02-y.md'), '---\nstatus: in-progress\n---\n');
+    assert.ok(await until(() => seen.length > before, 5_000), 'a write into the armed folder reaches the handler');
+  } finally {
+    watcher.stop();
+    clearDegraded('watcher');
+    dir.cleanup();
+  }
+});
+
 test('stopping is idempotent and leaves nothing armed', () => {
   const dir = scratch();
   const watcher = new DocsWatcher(() => {});
@@ -286,7 +321,7 @@ test('shutdown handlers all run, and one that hangs cannot block the rest', asyn
  * SSE — the client that is already gone
  * ------------------------------------------------------------------ */
 
-const { handleApi } = await import('../server/api/routes.ts');
+
 
 /**
  * A browser can vanish between the response header and the first write — a

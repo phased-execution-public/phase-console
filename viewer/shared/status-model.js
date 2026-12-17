@@ -352,6 +352,8 @@ export const WORD_ROWS = Object.freeze({
     merit: row('On its merits', 'scale', 'queued', 'settled'),
     environment: row('The machine', 'cloud-off', 'skipped', 'settled'),
     'never-ran': row('Never ran', 'circle-dashed', 'skipped', 'settled'),
+    // A guard refused the vehicle before anything ran (steady-console phase 5, #514).
+    guard: row('A guard refused it', 'shield-minus', 'skipped', 'settled'),
   }),
   health: said('health', {
     error: row('Error', 'circle-x', 'failed', 'standing'),

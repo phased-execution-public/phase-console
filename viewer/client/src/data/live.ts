@@ -13,6 +13,7 @@
  */
 
 import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { __resetRefetchGateForTests, alreadyHeld, markAndSchedule, type PageRevs } from './refetch-gate';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { consolePath } from '@/lib/base';
 import type {
@@ -30,8 +31,8 @@ import type {
   SessionRegistryView,
   TerminalState,
 } from './api';
-import { post } from './http';
-import { keys } from './keys';
+import { post, setPageClient } from './http';
+import { keys, runsOfPlanKey } from './keys';
 
 /**
  * Every event name the server emits, as it appears on the wire.
@@ -74,6 +75,11 @@ export const SSE_EVENTS = [
   // released, healed or left as an errand — so the Pulse's convergence line
   // is a cache write, never a refetch.
   'run:converge',
+  // The replay a reconnect asked for would not fit (steady-console phase 7,
+  // N-58): instead of writing past the writer's cap — which retired the
+  // client and began the "Reconnecting" loop — the stream sends this ONE frame
+  // `{ cursor }`, and the page refetches everything it holds.
+  'reset',
   // The Claude account registry or its usage meters moved — an account was
   // added or signed in, a poll landed, a window was learned exhausted. The
   // full redacted list rides on the event.
@@ -133,6 +139,10 @@ export const SSE_EVENTS = [
   // 136): something came due, was proven, expired, was withdrawn or escalated.
   // The round's counter rides the event; the turn and the inbox are read again.
   'turn',
+  // The boards a plan list was answered without have landed (steady-console
+  // phase 43, #684): `GET /api/plans` no longer waits on them, so the list is
+  // read again once they are in.
+  'boards',
   // A plan's structural lint finished. `/api/plans/<slug>` no longer awaits it:
   // `validate.sh` walks every handoff, and on the 22-handoff plan somebody was
   // actually working on that was 11.27 s the page paid before it could paint a
@@ -248,6 +258,8 @@ export function openStream(runs?: readonly string[]): void {
   };
   stream.addEventListener('hello', (event) => {
     connection = (JSON.parse((event as MessageEvent).data) as { connection?: string }).connection;
+    // The page reads under its stream's name from here on (phase 43, #652 item 6).
+    setPageClient(connection);
     link.hello?.();
   });
   for (const name of SSE_EVENTS) {
@@ -343,6 +355,7 @@ export function __resetStreamForTests(): void {
   delete link.status;
   delete link.hello;
   delete link.hold;
+  __resetRefetchGateForTests();
   listeners.clear();
   statusListeners.clear();
 }
@@ -455,8 +468,10 @@ const patchUnread: Effect['patch'] = (client, data) => {
  * seconds per lane — the cost this event exists to avoid.
  *
  * Both caches, because they are two views of one fact: `['run', slug]` is the
- * run page and the plan's Run tab, `['runs']` is the list. A patch that reached
- * only one would leave the other stale in exactly the way this closes.
+ * run page and the plan's Run tab, `['runs', 'full', slug]` is the plan's whole
+ * runs (one plan at a time since steady-console phase 7, N-15 — the bare list
+ * is slim rows now). A patch that reached only one would leave the other stale
+ * in exactly the way this closes.
  */
 const patchProgress: Effect['patch'] = (client, data) => {
   const slug = typeof data.slug === 'string' ? data.slug : null;
@@ -494,7 +509,8 @@ const patchProgress: Effect['patch'] = (client, data) => {
   client.setQueryData(keys.run(slug), (prev: RunDetail | undefined) =>
     prev ? { ...prev, run: fold(prev.run) ?? prev.run } : prev,
   );
-  client.setQueryData(keys.runs(), (prev: RunState[] | undefined) =>
+  // The plan's whole runs, where a page holds them (N-15: one plan's at a time).
+  client.setQueryData(runsOfPlanKey(slug), (prev: RunState[] | undefined) =>
     Array.isArray(prev) ? prev.map((run) => (run.slug === slug ? (fold(run) ?? run) : run)) : prev,
   );
 };
@@ -571,11 +587,21 @@ const patchSessions: Effect['patch'] = (client, data) => {
   }
 };
 
-/** The `foreign` list the server appends to every `sessions` event — the registry, written straight into the cache. */
+/**
+ * The `foreign` list the server appends to every `sessions` event — the registry, written straight into
+ * the cache. What each session holds rides the route alone (it reads transcripts), so the last one read
+ * is kept until the refetch this same event asks for lands.
+ */
 const patchPresence: Effect['patch'] = (client, data) => {
   if (Array.isArray(data.foreign)) {
-    client.setQueryData<SessionRegistryView>(keys.sessionRegistry(), {
-      sessions: data.foreign as SessionRegistryView['sessions'],
+    client.setQueryData<SessionRegistryView>(keys.sessionRegistry(), (current) => {
+      const held = new Map((current?.sessions ?? []).map((session) => [session.sessionId, session.holds]));
+      return {
+        sessions: (data.foreign as SessionRegistryView['sessions']).map((session) => {
+          const holds = session.holds ?? held.get(session.sessionId);
+          return holds ? { ...session, holds } : session;
+        }),
+      };
     });
   }
 };
@@ -652,6 +678,11 @@ export const EVENT_EFFECTS: Record<SseEvent, Effect> = {
    * `useLiveData`'s reconnect guard covers it, deliberately and by name.
    */
   warm: { allWhen: warmedAnotherRoot },
+  /* The stream did not replay what this tab missed (N-58): the replay would
+     have passed a quarter of the writer's cap, so the server sent one `reset`
+     at its cursor instead. Everything held may be stale — this, unlike `warm`,
+     IS the event whose job is "this tab missed events". */
+  reset: { all: true },
   /* Watcher/server health is part of what `/api/state` reports (including
      `serverStale`, which the shell turns into a banner). */
   health: { invalidate: [keys.state()] },
@@ -834,6 +865,9 @@ export const EVENT_EFFECTS: Record<SseEvent, Effect> = {
      at Your turn (`keys.turn()` sits under the inbox prefix, phase 137). */
   turn: { invalidate: [keys.inbox()] },
 
+  /* ---- the boards a plan list did not wait for (steady-console phase 43, #684) ---- */
+  boards: { invalidate: [keys.plans()] },
+
   /* ---- the lint, arriving after the page ----
      A cache WRITE and no invalidation: the plan detail the browser is holding
      is correct in every other respect, and refetching a 288 KB document to
@@ -889,6 +923,17 @@ export function patchBudgetApproach(client: QueryClient, data: Record<string, un
 
 type BudgetApproach = NonNullable<RunState['budgetApproaching']>[string];
 
+/** The page revisions an `inbox` or `turn` frame carries, when it carries them. */
+function pageRevsOf(data: unknown): PageRevs | undefined {
+  const rev = (data as { rev?: unknown } | null | undefined)?.rev;
+  if (!rev || typeof rev !== 'object') return undefined;
+  const { inbox, turn } = rev as { inbox?: unknown; turn?: unknown };
+  return {
+    ...(typeof inbox === 'string' ? { inbox } : {}),
+    ...(typeof turn === 'string' ? { turn } : {}),
+  };
+}
+
 /** Slugs named by an event payload, in the two shapes the server uses. */
 function slugsOf(data: unknown): string[] {
   if (!data || typeof data !== 'object') return [];
@@ -909,6 +954,10 @@ function slugsOf(data: unknown): string[] {
 export function applyEffect(client: QueryClient, name: SseEvent, data: unknown): void {
   const effect = EVENT_EFFECTS[name];
   if (!effect || effect.streamOnly || link.hold?.(client)) return;
+  // An `inbox` or `turn` frame at the revisions every answer on screen already
+  // holds moved nothing this page shows — not the inbox, not what is read
+  // beside it (phase 43, #652 item 5).
+  if ((name === 'inbox' || name === 'turn') && alreadyHeld(pageRevsOf(data))) return;
 
   if (effect.all) {
     void client.invalidateQueries();
@@ -924,7 +973,11 @@ export function applyEffect(client: QueryClient, name: SseEvent, data: unknown):
   }
 
   for (const key of effect.invalidate ?? []) {
-    void client.invalidateQueries({ queryKey: key });
+    // The inbox prefix holds Your turn and its heavy builds: steady-console phase 7, #652.
+    // An `inbox` or `turn` frame names the revision a read would answer at (phase 43, #652 item 5).
+    if (key[0] === 'inbox')
+      markAndSchedule(client, key, () => link.hold?.(client) === true, pageRevsOf(data));
+    else void client.invalidateQueries({ queryKey: key });
   }
 
   if (effect.slugScoped) {

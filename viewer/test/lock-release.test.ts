@@ -36,6 +36,8 @@ const STATE_HOME = mkdtempSync(join(tmpdir(), 'pc-locks-state-'));
 process.env.XDG_STATE_HOME = STATE_HOME;
 process.env.XDG_CONFIG_HOME = join(STATE_HOME, 'config');
 
+// The vetted bash (#509) — after the redirect above, as every server module here is.
+const { vettedBash } = await import('../server/vetted-bash.ts');
 const { SKILL_DIR } = await import('../server/config.ts');
 const { Service } = await import('../server/service.ts');
 const { lockPath, readLock } = await import('../server/store.ts');
@@ -321,7 +323,7 @@ test('the release goes through the script, so a re-claim in between is refused',
     // the console — is what refuses. This is why the owner is passed rather
     // than the release being forced.
     claim(root, 'demo', 1, 'second/owner', 1800);
-    assert.throws(() => execFileSync('bash', [
+    assert.throws(() => execFileSync(vettedBash(), [
       join(SCRIPTS, 'phase-lock.sh'), 'demo', 'release', '1', '--owner', 'first/owner',
     ], { cwd: root, env: { ...process.env, DOCS_ROOT: root }, stdio: 'pipe' }));
     assert.match(readFileSync(file, 'utf8'), /owner=second\/owner/);

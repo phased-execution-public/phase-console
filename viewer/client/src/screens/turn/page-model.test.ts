@@ -23,6 +23,7 @@
 import { describe, expect, it } from 'vitest';
 import type { HumanStepRecord, TurnAnswer, TurnItem } from '@/data/api';
 import { parseHash, type Route } from '@/shell/routes';
+import { plansStanding } from './plans-strip';
 import {
   SECTIONS,
   SECTION_LABEL,
@@ -582,6 +583,26 @@ describe('PM-14 the tabs, the groupings, the folded line, the board and the time
       expect(row.from).toBeGreaterThanOrEqual(0);
       expect(row.to).toBeLessThanOrEqual(1);
       expect(row.to).toBeGreaterThanOrEqual(row.from);
+    }
+  });
+});
+
+describe('PM-15 Your turn paints from /api/turn alone while /api/plans is pending (steady-console phase 43, #684)', () => {
+  it('draws every section and every plan line from the answer, the boards still unknown', () => {
+    const turn = answer([item({ item: 'a' }), item({ item: 'b', slug: 'beta', group: 'decide' })]);
+    const sections = sectionsOf(turn, {}, NOW);
+    expect(sections.find((section) => section.id === 'now')?.items.map((one) => one.item)).toEqual(['a']);
+    expect(sections.find((section) => section.id === 'decide')?.items.map((one) => one.item)).toEqual(['b']);
+    // The list has not answered: every plan an item names still has its line, with no board facts yet.
+    const lines = plansStanding(turn, undefined);
+    expect(lines.map((line) => [line.slug, line.waiting])).toEqual([
+      ['alpha', 1],
+      ['beta', 1],
+    ]);
+    for (const line of lines) {
+      expect(line.done).toBeNull();
+      expect(line.phases).toBeNull();
+      expect(line.row).toBeUndefined();
     }
   });
 });

@@ -201,6 +201,33 @@ test('specimen 1 — the never-started phase read as interrupted is never-starte
   assert.equal(rungsFor(s.key)[0]?.vehicle, 'reboard-fresh');
 });
 
+test('N-1: a never-started phase of a run halted identity-changed is identity-changed — a person\'s, with no rung — never never-started', () => {
+  // The 2026-12-06 loop's evidence: fleet-zero-2026-12 P14, pending and ready,
+  // under a run parked on a login change with no phase on its halt.
+  const parked: PhaseEvidence = {
+    ...P12_NEVER_STARTED,
+    phase: 14,
+    record: { ...P12_NEVER_STARTED.record!, status: 'pending', attempts: 0, sessionId: null, startedAt: null, note: '', costUsd: 0, turns: 0 },
+    run: {
+      status: 'halted',
+      halt: { kind: 'identity-changed', reason: 'the account this run is bound to (info@example.com) now signs in as mobin@example.com — a person chooses' },
+      waitUntil: null, resolved: false,
+    },
+  };
+  const s = classifySituation(parked);
+  assert.equal(s.id, 'identity-changed', s.why.join(' | '));
+  assert.equal(s.actor, 'person');
+  assert.ok(s.why.some((w) => /now signs in as mobin@example\.com/.test(w)), 'the halt\'s own words lead');
+  assert.deepEqual(rungsFor(s.key), [], 'no rung: the halt\'s own errand is the one ask');
+  assert.equal(SITUATION_ACTOR['identity-changed'], 'person');
+  // The same phase under a run that is not identity-parked is the runner's own fresh board.
+  assert.equal(classifySituation({ ...parked, run: { ...parked.run!, status: 'parked', halt: { reason: 'nothing left to run on its own', phase: 14 } } }).id, 'never-started');
+  // Above the board's done arm: a done phase owing a QA verdict raises no second ask beside the park.
+  assert.equal(classifySituation({ ...parked, board: 'done', qa: { mode: 'on', result: 'pending' } as never }).id, 'identity-changed');
+  // Only a live lane of this console outranks it.
+  assert.equal(classifySituation({ ...parked, record: { ...parked.record!, live: true } as never }).id, 'work-in-progress');
+});
+
 test('specimen 1 — seen through the run root\'s false witness (dirty submodule pointers) it would read work-in-progress, which is why work evidence is scope-aware', () => {
   const s = classifySituation({ ...P12_NEVER_STARTED, work: { did: true, why: '.: 9 uncommitted paths', dirty: 9 } });
   assert.equal(s.id, 'work-in-progress');
@@ -252,29 +279,58 @@ test('superseded when the board reads done — and the QA verdicts outrank it wh
   assert.equal(classifySituation({ ...done, qa: { mode: 'waived', result: 'waived' } }).id, 'superseded');
 });
 
+test('#570: a done phase whose QA gates and whose row gives no verdict owes its review — `-` never reads superseded', () => {
+  // Measured 2026-12-05 (run 7c054811a6c7, phase 5 with its own `- **QA:** on`):
+  // the watchdog checkpointed the session after its handoff read complete, its
+  // reviewer died with it, and the row stayed `| 5 | - | - |`. The done arm
+  // knew `pending`, `unknown` and an absent row; `-` fell through to
+  // `superseded`, and the healer read "nothing to climb" over a dependent held
+  // for ever. A verdict GIVEN is `pass`, `fail` or `waived` — nothing else.
+  const done = { ...P7_BLOCKED_DECLARED, board: 'done' as const };
+  for (const word of ['-', 'none', 'pending', 'unknown', '']) {
+    const s = classifySituation({ ...done, qa: { mode: 'on', ...(word ? { result: word } : {}) } } as never);
+    assert.equal(s.id, 'qa-pending', `a row reading ${JSON.stringify(word)} is a review owed`);
+  }
+  assert.match(classifySituation({ ...done, qa: { mode: 'on', result: '-' } } as never).why.join(' · '), /the row reads -/,
+    'the why quotes the word the row holds, so a person reading "no verdict" can see which');
+  assert.equal(classifySituation({ ...done, qa: { mode: 'on', result: 'pass' } }).id, 'superseded');
+  assert.equal(classifySituation({ ...done, qa: { mode: 'on', result: 'waived' } }).id, 'superseded');
+  assert.equal(classifySituation({ ...done, qa: { mode: 'on', result: 'fail' } }).id, 'qa-failed');
+  assert.equal(classifySituation({ ...done, qa: { mode: 'off', result: '-' } } as never).id, 'superseded',
+    'a phase whose QA does not gate owes nothing, whatever its row reads');
+  assert.equal(classifySituation({ ...done, qa: { mode: 'waived', result: '-' } } as never).id, 'superseded');
+});
+
 /* ------------------------------------------------------------------ *
  * Precedence and the rest of the vocabulary
  * ------------------------------------------------------------------ */
 
-test('ACC-7.3 (REG-3): with NO lock, a live session in the repository is foreign-live from presence alone — the ladder waits, never boards beside it', () => {
-  // The first minute of a hand session: started, not claimed. Every other
-  // registry reading was reached through a lock, so this phase used to read
-  // `never-started` and the healer would climb into the person's tree.
+/*
+ * ACC-7.3, rewritten by steady-console phase 8 (N-4, #582). It read "with NO
+ * lock, a live session in the repository is foreign-live from presence alone",
+ * and on hub 4123 that arm parked a run `foreign-live` three times on 12-06
+ * behind a person's terminal in the root — a park no rung could lift, while
+ * the person had no idea they were blocking anything. A session with no lock is
+ * a QUEUE holder: admission already waits on it (the scheduler's `session`
+ * holder, bounded by its inferred lease), so the classifier reads the phase by
+ * its own evidence and keeps the peer as a fact. Only a LOCK makes `foreign-live`.
+ */
+test('ACC-7.3 (N-4): with NO lock, a live session in the repository is a fact, never a situation — the phase classifies by its own evidence', () => {
   const peer = {
     ...P12_NEVER_STARTED, lock: null,
     registry: { live: true, peer: true as const, sessionId: 's-hand-peer-0001', owner: 'sam@laptop', pid: 4242, cwd: '/work/hub' },
   };
   const s = classifySituation(peer);
-  assert.equal(s.id, 'foreign-live');
-  assert.match(s.why.join(' '), /no lock is held, but the session registry shows a live Claude session in this repository \(s-hand-p, pid 4242, in \/work\/hub\)/);
-  // A peer the registry can no longer vouch for is not one.
-  assert.notEqual(classifySituation({ ...peer, registry: { ...peer.registry, live: false } }).id, 'foreign-live');
-  // Only the lock-free witness speaks this way: a registry hit without `peer` (the lock's session) needs its lock.
-  assert.notEqual(classifySituation({ ...peer, registry: { live: true, sessionId: 's-x' } }).id, 'foreign-live');
-  // The summary names the witness for what it is.
-  assert.ok(summariseEvidence(peer).some((line) => /registry: a live session in the repository, holding no lock/.test(line)));
-  // A board that reads done still wins: the work is recorded, whoever is in the tree.
+  assert.notEqual(s.id, 'foreign-live', 'presence alone never parks a phase');
+  assert.equal(s.id, classifySituation({ ...peer, registry: null }).id, 'the same situation as with nobody there');
+  assert.equal(s.id, 'never-started');
+  // The summary still names the witness for what it is.
+  assert.ok(summariseEvidence(peer).some((line) => /registry: a live session in the repository, holding no lock \(sam@laptop\)/.test(line)));
+  // A board that reads done still wins.
   assert.equal(classifySituation({ ...peer, board: 'done' }).id, 'superseded');
+  // A LOCK held by a live foreign session is still foreign-live (arm 3).
+  const locked = { ...peer, lock: { holder: 'sam@laptop', ours: false, expired: false, live: true } };
+  assert.equal(classifySituation(locked).id, 'foreign-live');
 });
 
 test('a foreign live lock outranks everything that would spend; an expired one over work is stale; over nothing it is debris', () => {

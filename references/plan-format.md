@@ -319,7 +319,13 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
    step (no steps invented from sentences); a command with a `<placeholder>` is shown as a template; a
    `\|` or a pipe inside backticks stays in its cell; the preamble's "runs from `<dir>`" is a hint. A
    guide comes from the bullet's `guide:` first, then its row. A row no bullet names is a heads-up —
-   nothing checks or waits on it — advised about by id (**F43** `errand-row-unbound`):
+   nothing checks or waits on it — advised about by id (**F43** `errand-row-unbound`). A row whose
+   second column says when in the plan it falls — `after 3`, `before 5`, `in 4`, `during 6` or a bare
+   `7` — bound by a bullet that names neither `due:` nor `unblocks:` is asked at launch, before it can
+   be done (**F54** `errand-due-missing`, advisory): add `due: phase:<slug>/N` for `after N`, and
+   `unblocks: N` for the others. A bullet with `unblocks:` and no `due:` is held, *Coming up*, until
+   the earliest phase it unblocks is next — the board reads every phase that one depends on done —
+   then due with one push, its `window:` from then; `unblocks: 1` is due at once:
    ```markdown
    ## Operator errands
 
@@ -421,6 +427,18 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      trunk without phases sends a trunk push to a person's card.
    - **A push rule may be scoped to a branch:** `` `Bash(git push:*)` of `pe/x` `` names `pe/x` the way
      `` `git push` of `pe/x` `` does, and lets nothing else be pushed.
+   - **A clause is read item by item** — its comma-separated parts. An item's own phase list scopes that
+     item alone: `` the run-branch push, `gh pr create` in Phase 23 `` lets every phase push the run
+     branch. A LEADING list (`Phases 4/17 —`) still scopes every item of its clause. A comma inside a
+     phase list (`phases 13, 30 and 38`), before a list's next backticked name, or before a refusal
+     (`…, except phases 30 and 31`) does not end an item.
+   - **`deny, except …` opens the list.** `deny, except`, `deny except` and `except what … names:` at the
+     head of a clause introduce the items after them and refuse none of them; a negation inside an item
+     (`never push to …`) still refuses.
+   - **A branch may be named before its verb:** `the (exact) run-branch push(es)` and `the run branch
+     push(es)` are the run branch; `` the `pe/x` push `` is `pe/x`; `` the hub `main` push in Phases 24
+     and 28 `` is the trunk for those phases alone. A word between the name and the verb
+     (`` `main` pathspec pushes ``) is not this shape.
    - **A negated phase list excludes.** `never`, `not`, `no`, `except`, `deny`, `refuse`, `forbid` or a
      `!` before a phase list (`phases !3`, `!3–5`) refuses those phases: `` `gh pr create` in phases
      4–33, except phases 30 and 31 `` grants 4–29, 32 and 33. A clause whose only phases are negated —
@@ -489,7 +507,10 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      needs no root token (handoff, INDEX and locks are declared scope, `references/conventions.md`
      §Scoped concurrency; a gitlink bump commits by pathspec); keep it for root files outside `docs/`. **F34**
      `repos-root-token` (advisory): a cell naming the root in a phase whose `Files` bullet lists only
-     submodule or `docs/` paths (no files listed: not judged).
+     submodule or `docs/` paths (no files listed: not judged). **F53** `repos-root-path` (advisory,
+     #432): a token that is a path inside the root repository (`docs`, `docs/plans`, `scripts`) reaches
+     the root repository and queues the phase behind every live session editing under that path —
+     drop it (the handoff, INDEX, lock and memory writes need none), or name the root itself.
      **F51** `path-no-dir` (advisory, #402): a Repos token or `Verify in:` path naming no directory
      under the docs root (`web/admin` where the repository sits at `admin`); a missing Repos token is
      named beside F33's sentence, and a plan with no token under the root (the hub shape) is exempt.
@@ -535,12 +556,34 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      | `terminal` | stdin is a terminal and no session marker is set — a person at their own shell |
      | `session` | a Claude session's environment: `PE_OWNER=autopilot/*` or `console/*`, `PE_OUTCOME_FILE`, `PE_SESSION_KIND`, `CLAUDECODE=1` |
      | `script` | anything else — a pipe, a cron job, a watchdog |
+     | `delegated:<id>` | a NAMED delegate's approval under a person's grant `<id>` (below) — honoured only while the grant reaches the gate |
 
      The script refuses a manual gate from `session` or `script`, and from an `ai-*`, `autopilot*` or
      `console/*` approver at any door (exit 1, naming the Gate card and the `needs-human --needs gates`
      declaration); a revoke is taken from any door. `--gate-status` ignores, saying why, a manual row
      whose door is not `console` or `terminal` (a five-column row, a hand edit); a five-column table is
      widened in place on the next write, rows kept. A session clears an `ai` gate through any door.
+     **The note is kept whole** (#568): `--note` goes, line breaks kept, byte for byte, to
+     `docs/handoffs/<slug>/gate-notes/phase-NN.md` (one per phase, the current row's note, written by
+     the script alone), the row's Note cell keeps a one-line lead of at most 120 characters naming the
+     file, and the boot prompt of the phase the gate opens prints the file whole. ONE limit,
+     `GATE_NOTE_MAX` (8,000 characters, `scripts/gates.env`), read by the script, the console's route and
+     the Gate card: a longer note is refused by all three (exit 2, 400, Approve off) and never cut.
+     **A delegation is a person's standing word** (#564): `gate-approve.sh <slug> --delegate <who>
+     --expires <ISO 8601 UTC | Nd> [--phases 3,4] [--class <word>] [--covers <words>]` appends one grant
+     row to `docs/handoffs/<slug>/gate-delegations.md` — only through `console` or `terminal` (a session
+     and a pipe exit 1, writing nothing); one plan per grant; an expiry required and at most
+     `GATE_DELEGATION_MAX_DAYS` (30) ahead (a bare date ends as it begins, UTC); `--class` narrows it to
+     gates whose `Gate-check: manual <text>` holds that word; `--covers` names `gates` (the default) and
+     any of the card kinds `card-tool`, `card-verify`, `card-question` (`GATE_DELEGATION_COVERS`). A grant
+     is immutable — wider or longer is a new grant — and its Door cell is the script's own reading. The
+     delegate approves with `gate-approve.sh <slug> <N> --by <who> --delegation <id>` (or the console's
+     `local` / `supervisor` door), never from a lane of a run (`PE_OWNER=autopilot/*`, an outcome
+     file), and the row reads `delegated:<id>`; `--revoke-delegation <id>` ends a grant from any door.
+     `phase-graph.sh <slug> --gate-delegations [N]` lists every grant with its state (`live`, `expired`,
+     `revoked`, `ignored` — a Door not a person's, a bound past the limit) and, with N, whether it reaches
+     phase N's gate. An approval recorded while its grant was live stands after the grant ends; the
+     gate's own `--revoke` closes it.
    - **Size (optional, drives batching):** tag each phase's rough working-set in its `### Phase N` block —
      `- **Size:** S|M|L` (default `M`; `S` ≤ ~15K, `M` ~15–50K, `L` ~50–120K tokens).
      `scripts/phase-graph.sh <slug> --session-plan <model>` forecasts the plan in sessions and, for a
@@ -617,6 +660,27 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      Decisions stage lists each, to approve by exact text (only where approval can make it run — never
      the deny wall, an off-machine write or an unparseable shape) or waive for the run, before anything
      spawns.
+     **Heavy lines wait for a seat** in the machine's heavy-job budget, and light lines run at once.
+     **A whole-repo mirror belongs in the readiness or final phase** — `task verify:local`, a whole
+     `npm test`, `bash scripts/gates.sh`: ONE per release, never in the build phases, which name the
+     gates and tests of what THEY built (F58 names a build phase that carries one another phase also
+     carries).
+     A line is heavy when it ends in the comment `# heavy` (bash ignores it, so the line runs unchanged;
+     never on a line `scripts/verify-select.env` names), when it is a full-suite verb (`task verify:local`,
+     `npm|pnpm|yarn [run] verify:local|verify:all`, `bash scripts/gates.sh` without `--quick`,
+     `bash tests/run-tests.sh`), or when one of its last 10 measured runs took longer than 5 minutes; a line
+     never measured is heavy when its lead starts a suite or a build.
+     **A line may take CI's verdict** when it ends in the comment `# ci: <check>` (after any `# heavy`;
+     bash ignores it too), `<check>` being a GitHub check run's name — no `#`, parentheses or quotes. On a
+     console whose `ciVerdicts` setting is on (off by default), once the phase's head commit is on GitHub
+     and `<check>` has concluded on that exact commit — never a branch's latest — the line takes CI's
+     verdict instead of running: `success` is its green, `failure` its red, and a red from CI is the
+     phase's own, never inherited from the base tree; any other conclusion, or none yet, runs it here. A
+     line waiting for its heavy seat stops waiting when the verdict lands. The tree verified must be that
+     commit (nothing uncommitted), the console never pushes to get one, and the operator's router
+     (`ciRouter`: read-only, run per marked line with `PE_CI_CHECK`, `PE_CI_COMMAND`, `PE_CI_SHA`,
+     `PE_CI_REPO`; exit 0 takes CI's verdict) may keep a line here. `phase-graph.sh <slug> --verify-ci N`
+     lists a phase's marked lines, `check<TAB>line`.
      **The §Verification lints** (`phase-graph.sh --explain F<n>` prints each in full):
      **F14** `verification-empty-open` (gate, `validate.sh`) — an open, not-done phase whose
      §Verification extracts nothing runnable (at run time it parks at boarding and, under keep-going
@@ -665,11 +729,26 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      `uv pip install`, `python3 -m venv`, `virtualenv`, `poetry install` for a `.venv`. A directory no
      run mounts (absolute, `~`, above the root) or not placeable without running the line
      (`cd "$(…)"`, `cd -`) is not judged; one warning per repository and ecosystem. Fix: the install in
-     `- **Setup:**`, spelled from Verify in (`npm --prefix web ci` under `Verify in: apps`).
+     `- **Setup:**`, spelled from Verify in (`npm --prefix web ci` under `Verify in: apps`). A yarn
+     line's fix is plain `yarn install` under the phase's `- **Verify in:**` set to the script's
+     directory — never `yarn --cwd` (F55 names that line: `--cwd` runs the global Yarn 1).
      **F52** `verification-shared-checkout` (#423) — a §Verification or Setup line that `cd`s (or
      `git -C`s, `--prefix`es, `--dir`s) into an ABSOLUTE path under the docs root, the shared checkout on
      `main`, so an isolated run tests main. Spell it from `Verify in:` (`cd ../api` from `apps/web`,
-     `cd apps/api` from `.`); the lint prints the relative form.
+     `cd apps/api` from `.`); the lint prints the relative form. A line that reads the shared checkout
+     ON PURPOSE — a gitignored file no run's checkout holds — ends `# shared-root`, and F52 leaves it be.
+     **F55** `yarn-cwd-global` (#529) — a §Setup or §Verification line led by `yarn` that passes
+     `--cwd <dir>` into a project whose package.json pins `yarn@2` or later, from a directory that
+     pins no such version: the shim runs the global Yarn 1 there. Set the phase's `- **Verify in:**`
+     to `<dir>` and write plain `yarn …` lines.
+     **F56** `shared-phase-too-wide` (#527) — an open, not-done phase under a resolved
+     `Isolation: shared` whose Repos cell names more than three repositories, or whose
+     §Verification yields more than twenty-five commands, holds every other plan's lanes for its
+     whole life. Split it into one phase per repository.
+     **F57** `amended-orphan` (#673) — an amended phase (one carrying an `- **Amendment:** K`
+     bullet) that is not GATED and that no other phase depends on: appended last, it has no path
+     into the plan's release tail, and the board can finish without it. Make an existing phase
+     wait on it (`amend-plan.sh <slug> --blocks <N>`), or gate it.
      **F19** `plan-cannot-progress` — the board: nothing ready, nothing in flight, a QA verdict holding
      every remaining phase; fires once, naming the rows. Exits ([qa-gating](../docs/qa-gating.md)):
      re-QA to `pass`/`waived` (`scripts/qa-record.sh`), `**QA gate:** off` (verdicts stay recorded), or
@@ -695,7 +774,7 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      | `unit:<host>/<unit>` | the systemd unit on that host leaves `activating`/`active`, its `Result=` and exit time going into the wait history — asked every 5 minutes over one shared ssh connection per host | a job on another machine, `unit:build-box/nightly-build.service`; the host's address, user, key and port come from `hosts.<host>` in `~/.config/phase-console/fleet.json`, and a host not named there is refused |
      | `lock:<slug>/<phase>` | nothing holds that phase's scope any more | somebody ELSE's lock, never your own |
      | `phase:<slug>/<N>` | the console's record of sibling phase N reads done, after its §Verification; un-lands if that phase is reopened | waiting on a sibling — never a `cmd:` grep of its handoff |
-     | `verify:<slug>/<N>` | your own red §Verification lines all pass on one branch head, re-run whenever the head moves | your OWN phase, when its blocker is a sibling's red |
+     | `verify:<slug>/<N>` | each of your own red §Verification lines passes at the head of the repository it runs in (its `cd`, its `--prefix`), re-run only when that head moves; a red line must be ON RECORD — the console's verdict, or `phase-outcome.sh <slug> <N> verified --command "<line>" --exit <code>` — or the ref is refused | your OWN phase, when its blocker is a sibling's red |
      | `cmd:"<command>"` | the command exits 0 — it is run, not read, under the §Verification policy | anything else, self-contained: absolute paths, no shell variables, no `cd`, at most 1,000 characters |
      | `credential:<id>` | the credential is present, read by NAME and never its value — `credential:gh`, `credential:claude`, `credential:env:<NAME>`, `credential:keychain:<service>`, `credential:file:<path>` | the proof of a `secret-entry` step: storing the secret proves it with nothing read back |
 
@@ -716,10 +795,48 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      §Verification lines on the tree it boards on, before its session touches it: any plan's run of the
      line on that tree, environment and directory in the last day (named with source run and age), else
      a run BESIDE the session (niced, load-guarded, in a clean checkout of the boarding head, reported
-     as a next-turn note; a superproject, which git will not export, is measured before boarding). A
-     baseline red is measured once, never retried; the verdict waits for a running baseline. Reds are compared by the
-     failing tests the output names (node's spec and TAP reporters, bats' TAP), else by the whole
-     command. A red in the baseline is **inherited** — owned by the phase once charged with it, else the
+     as a next-turn note — a superproject's checkout holds each submodule its lines enter, at its
+     boarding head, and a run mirror's mount stands in the mirror's layout). A baseline red is
+     measured once, never retried; the verdict waits for a running baseline. The reuse key's environment
+     leaves the Setup out for a full-suite verb that brings up its own services (`task verify:local`,
+     `npm|pnpm|yarn [run] verify:local`) and otherwise holds only the Setup lines that start a service, so a
+     verdict's green run stands in for the next phase's baseline on the same tree. **The order a baseline
+     line runs in:** a reused line is not run; an ordinary line runs beside the session, on the export,
+     niced, and the verdict awaits it; a heavy line runs beside with a seat it asks for `urgent: false` —
+     and when it has not started by the verdict, its request is withdrawn and it is deferred: measured on
+     the boarding export only when the verdict's own run of it is red on its final attempt, before that
+     red is attributed. **A port-bound line never runs beside a live session of the run in its
+     repository** — one whose trailing comment is `# port-bound`, with its ports if you know them
+     (`# port-bound 3100-3106`), one whose console runs listened on a port or failed on a port in use, or
+     an e2e lead (Playwright, Cypress, a package script whose name holds `e2e`): when its longest recent
+     run took five minutes or less it runs BEFORE the boarding, on the export, the boarding waiting for
+     it; longer or never measured, it is deferred and runs FIRST in the verdict's pass, when no session is
+     in the lane; either way it first waits while another lane of the run with a live session holds its
+     repository. A deferred line the verdict never reaches stays owed and inherits nothing. A partial's
+     next attempt boards while the baseline goes on — the wrap-up's WIP gate does not wait for it. **What a
+     red is compared by:** the failing tests the output names (node's spec and TAP reporters, bats' TAP,
+     pytest's `FAILED`/`ERROR` lines, vitest, jest, Playwright — each id once, free of durations and
+     colour) — a test named now that the baseline's red did not name is the phase's own, and so is every
+     test named against a baseline red that named none; a red that names no test is compared WHOLE, by
+     its exit code and normalised tail — the same red is inherited, and two reds nothing can tell apart
+     (or one that ran no test against a baseline that named failures) go to ONE card for a person to say
+     whose they are (`phase.verify-undetermined`). **A baseline line that could not run is no baseline:**
+     a line the machine stopped there (a dependency not installed, the Docker engine down — probed in
+     seconds, never run into its clock) inherits nothing; at the verdict it is measured again, once, on a
+     clean export of the boarding head (`phase.verify-baseline-remeasured`), and with no export, or the
+     machine again, a red on it is the phase's own. **A file only the shared checkout holds is the
+     machine's too:** a red naming a file that is gitignored in its repository, absent from the run's
+     checkout and present at the same place in the shared one, is `environment` — unproven, never a red,
+     never retried, never inherited — named with the shared copy and both remedies (the repository's
+     `.worktreeinclude` with the console's `worktreeCopyEnv` on, or the shared copy's absolute path and
+     `# shared-root`). **A reader of `docs/` runs at the docs root** in any run mirror whose root is not the
+     docs root: a line that only reads (`test`, `grep`, `cat` and their kin) under `docs/` reads the
+     work-state where it lives, in the baseline and the verdict alike.
+     **The pass goes on past a red that is not the
+     phase's own** — an inherited one, a line the machine could not run — and runs every line after it
+     (`phase.verify-continued`): no phase reads done over a line nobody ran. A line three verdicts in a
+     row leave inherited or unproven is raised once (`run.verify-inherited-streak`, a Your turn heads-up).
+     A red in the baseline is **inherited** — owned by the phase once charged with it, else the
      one phase whose sessions committed between its last green run and the base — and charged to nobody
      here; only the phase's OWN reds fail it. A red ABSENT from the baseline is attributed first: to the
      phase once charged with it (unless a later run was clean of it); to a sibling's **uncommitted

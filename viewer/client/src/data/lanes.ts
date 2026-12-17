@@ -229,6 +229,13 @@ export interface NowLane {
    */
   check?: VerifyingLane;
   /**
+   * The lane holds its PLACE without a session (steady-console phase 47,
+   * #677): its session ended and it only waits for, or runs, the console's own
+   * verification or baseline, holding no seat (`run.places`). Drawn apart from
+   * a live session, in `PLACE_WORDS` — "verifying, no session".
+   */
+  place?: NonNullable<RunState['places']>[string];
+  /**
    * The base the run's branch — and so this lane's — was cut from, as the
    * runner resolved it (`RunState.base`, phase 15). A fact about the RUN,
    * carried on the lane so the branch chip's title can say it without a
@@ -367,6 +374,7 @@ export function nowLanes(
         // The check's word for a lane whose record says nothing live yet.
         status: laneStatus ? record.status : 'verifying',
         ...(check ? { check } : {}),
+        ...(run.places?.[key] ? { place: run.places[key] } : {}),
         ...(record.lifecycle?.stop ? { stop: record.lifecycle.stop } : {}),
         runStatus: run.status,
         ...((record.model ?? run.model) ? { model: record.model ?? run.model } : {}),
@@ -435,6 +443,7 @@ export function slimLanes(run: SlimRun, now = Date.now()): NowLane[] {
     const child = run.children?.[String(phase)];
     const beat = liveness.get(phase);
     const startedAt = child?.startedAt ?? check?.startedAt;
+    const place = run.places?.[String(phase)];
     return {
       key: `${run.id}#${phase}`,
       slug: run.slug,
@@ -443,6 +452,7 @@ export function slimLanes(run: SlimRun, now = Date.now()): NowLane[] {
       phase,
       status,
       ...(check ? { check } : {}),
+      ...(place ? { place } : {}),
       runStatus: run.status,
       ...(run.model ? { model: run.model } : {}),
       ...(run.effort ? { effort: run.effort } : {}),

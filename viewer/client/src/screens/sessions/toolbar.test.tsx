@@ -38,6 +38,7 @@ import {
   NO_FILTERS,
   applyFilters,
   kindCounts,
+  repoCounts,
   sessionRows,
   sortRows,
   type SessionFilters,
@@ -76,6 +77,7 @@ function mount(over: Partial<SessionsToolbarProps> = {}) {
     onGroup: vi.fn(),
     everything: ESSENTIALS,
     counts: { ...COUNTS },
+    repos: [],
     total: 6,
     shown: 6,
     onClear: vi.fn(),
@@ -99,8 +101,10 @@ async function openMore(): Promise<HTMLElement> {
 describe('the sessions toolbar', () => {
   it('searches by the three things that tell two sessions apart', () => {
     const { props } = mount();
-    const search = screen.getByRole('searchbox', { name: 'Find a session by name, directory or id' });
-    expect(search).toHaveAttribute('placeholder', 'Find a session');
+    const search = screen.getByRole('searchbox', {
+      name: 'Find a session by name, directory, repository or id',
+    });
+    expect(search).toHaveAttribute('placeholder', 'Find a session or a repo');
     fireEvent.change(search, { target: { value: 'pty-771' } });
     expect(props.onFilters).toHaveBeenCalledWith({ query: 'pty-771' });
   });
@@ -162,10 +166,10 @@ describe('the sessions toolbar', () => {
     expect(screen.getByRole('button', { name: 'Group, None' })).toBeInTheDocument();
   });
 
-  it('names the three orders and marks the chosen one', async () => {
+  it('names the four orders and marks the chosen one', async () => {
     const { props } = mount({ sort: 'created' });
     const orders = await choices('Sort, Started', 'Order the sessions');
-    expect(within(orders).getAllByRole('radio')).toHaveLength(3);
+    expect(within(orders).getAllByRole('radio')).toHaveLength(4);
     expect(within(orders).getByRole('radio', { name: /^Started/ })).toBeChecked();
     expect(within(orders).getByRole('radio', { name: /^Activity/ })).not.toBeChecked();
     fireEvent.click(within(orders).getByRole('radio', { name: /^Kind/ }));
@@ -235,11 +239,35 @@ describe('the sessions toolbar', () => {
   it('has no axe violations with every control on screen', async () => {
     // The rendered fragment, not `document`: jsdom's own page has no <title>
     // and no lang, and neither is this component's to fix.
-    const { container } = mount({ filters: { query: 'repo', kind: 'lane' }, total: 6, shown: 2 });
+    const { container } = mount({ filters: { query: 'repo', kind: 'lane', repo: '' }, total: 6, shown: 2 });
     await expectNoAxeViolations(container);
     // …and the panel a slot opens, which is drawn outside it.
     await choices('Filter, Lanes', 'Which kind of session');
     await expectNoAxeViolations(screen.getByRole('dialog', { name: 'Filter' }));
+  });
+});
+
+describe('the repository filter (design §5)', () => {
+  const repos = [
+    ['app', 2],
+    ['lib', 1],
+  ] as const;
+
+  it('offers each repository the rows name, with its count, beside the kinds', async () => {
+    const { props } = mount({ repos });
+    const panel = await choices('Filter', 'Which repository');
+    expect(within(panel).getByRole('radio', { name: 'Every repository 6' })).toBeChecked();
+    fireEvent.click(within(panel).getByRole('radio', { name: 'app 2' }));
+    expect(props.onFilters).toHaveBeenCalledWith({ repo: 'app' });
+  });
+
+  it('says the chosen one on the button, keeps it on offer when nothing names it, and counts what it hides', async () => {
+    mount({ repos: [], filters: { ...NO_FILTERS, repo: 'gone' }, total: 6, shown: 0 });
+    expect(screen.getByTestId('sessions-filtered')).toHaveTextContent(
+      'Showing 0 of 6 sessions: 6 hidden by the filters.',
+    );
+    const panel = await choices('Filter, gone', 'Which repository');
+    expect(within(panel).getByRole('radio', { name: 'gone 0' })).toBeChecked();
   });
 });
 
@@ -263,6 +291,7 @@ function Driven({ rows }: { rows: readonly SessionRow[] }) {
         onGroup={setGroup}
         everything={ESSENTIALS}
         counts={kindCounts(rows)}
+        repos={repoCounts(rows)}
         total={rows.length}
         shown={shown.length}
         onClear={() => setFilters(NO_FILTERS)}

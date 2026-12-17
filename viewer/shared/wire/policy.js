@@ -46,6 +46,19 @@
  * @property {{ global: boolean | null; plan: boolean | null; effective: boolean }} [autoApprove] - Auto-grant provenance: what the global file says, what the plan's file says (null = that scope is silent), and the answer in force — which ships ON. Absent on a server from before the feature; hide the editor then.
  */
 /**
+ * Where an edit landed (steady-console N-18): the scope it was written at, the plan for a plan's
+ * edit (null for the global file), and the file itself.
+ * @typedef {object} PolicyWritten
+ * @property {'global' | 'plan'} scope
+ * @property {string | null} slug
+ * @property {string} file
+ */
+/**
+ * `POST /api/policy`'s answer: the policy as it now stands, and where the edit was written. A bare
+ * `{deny, ask}` body (the old shape) answers the view alone.
+ * @typedef {PolicyView & { written?: PolicyWritten }} PolicyEdited
+ */
+/**
  * One standing advisory (`shared/ops-vocab.js` `POLICY_ADVISORY_KINDS`).
  * @typedef {object} PolicyAdvisory
  * @property {import('../ops-vocab.js').PolicyAdvisoryKind} kind
@@ -86,5 +99,5 @@
 export const WIRE_ROUTES = Object.freeze({
   'GET /api/policy': { response: 'PolicyView' },
   'POST /api/policy/advisory/acknowledge': { response: 'PolicyAdvisoryAck' },
-  'POST /api/policy': { response: 'PolicyView', body: 'PolicyEditBody' },
+  'POST /api/policy': { response: 'PolicyEdited', body: 'PolicyEditBody' },
 });

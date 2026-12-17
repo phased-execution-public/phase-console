@@ -618,3 +618,138 @@ test('HR-13 — a step DEFERRED at its call (measured-console phase 12, B2): the
     assert.match(String(after.deferred?.answer), /^a person's turn is PROVEN — Sign in in a browser: "Sign the gh CLI in to the acme org"; proof cmd:"gh auth status" read: it holds/);
   } finally { h.cleanup(); }
 });
+
+/** Where `GET /api/turn` puts one item: its group, readiness and timing — or undefined. */
+type TurnSeen = { group: string; item: string; readiness: string; timing?: { startAt?: string; startWhen?: string } };
+function seenIn(turn: Captured, id: string): TurnSeen | undefined {
+  return Object.entries(turn.body.groups as Record<string, TurnSeen[]>)
+    .flatMap(([group, items]) => items.filter((one) => one.item === id).map((one) => ({ ...one, group })))[0];
+}
+
+test('HR-25a (steady-console phase 25, #561) — a snooze moves the item to Coming up until it ends, and its answer says what a cap cut it to', async () => {
+  const h = harness();
+  const realNow = Date.now;
+  try {
+    const { state, step } = parked(h, BROWSER);
+    const before = await call(h.svc, 'GET', '/api/turn');
+    assert.equal(seenIn(before, step.id)?.readiness, 'now');
+    const todo = (before.body.strip as { todo: number }).todo;
+    const snoozed = await call(h.svc, 'POST', `/api/human-steps/${step.id}/snooze`, { minutes: 60 });
+    assert.equal(snoozed.status, 200);
+    const answer = snoozed.body.snoozed as { until: string; askedMinutes: number | null; minutes: number; capped: boolean };
+    assert.deepEqual({ askedMinutes: answer.askedMinutes, minutes: answer.minutes, capped: answer.capped }, { askedMinutes: 60, minutes: 60, capped: false });
+    assert.match(String(snoozed.body.sentence), /Coming up/);
+    const during = await call(h.svc, 'GET', '/api/turn');
+    const item = seenIn(during, step.id);
+    assert.equal(item?.group, 'upcoming', 'out of Now');
+    assert.equal(item?.readiness, 'not-yet');
+    assert.equal(item?.timing?.startAt, answer.until, 'its start is the snooze\'s end');
+    assert.equal((during.body.strip as { todo: number }).todo, todo - 1, 'the strip counts one fewer');
+    // Past its end the same read lists it under Now again — nothing written between.
+    const end = Date.parse(answer.until);
+    Date.now = () => end + 60_000;
+    const after = await call(h.svc, 'GET', '/api/turn');
+    assert.equal(seenIn(after, step.id)?.readiness, 'now');
+    assert.notEqual(seenIn(after, step.id)?.group, 'upcoming');
+    Date.now = realNow;
+    const capped = await call(h.svc, 'POST', `/api/human-steps/${step.id}/snooze`, { minutes: 2880 });
+    assert.equal(capped.status, 200);
+    assert.deepEqual(capped.body.snoozed && { ...(capped.body.snoozed as Record<string, unknown>), until: 'x' }, {
+      until: 'x', askedMinutes: 2880, minutes: 1440, capped: true,
+    });
+    assert.match(String(capped.body.sentence), /A snooze is at most a day, so 2880 minutes became 1440\./);
+    const lines = journal(h.root, state).filter((l) => l.event === 'phase.human-step-snoozed');
+    assert.deepEqual(lines.map((l) => [l.data.askedMinutes, l.data.minutes, l.data.capped]), [[60, 60, false], [2880, 1440, true]]);
+  } finally { Date.now = realNow; h.cleanup(); }
+});
+
+test('HR-25b (steady-console phase 25, N-27) — a decision held until a pull request: NOT YET in words, unreminded, released with ONE push when it lands; null takes it back; a refused ref changes nothing', async () => {
+  const h = harness();
+  try {
+    const decision = { kind: 'decision', title: 'Pick the release name', options: [{ id: 'a', label: 'Aster' }, { id: 'b', label: 'Birch' }] };
+    const { state, step } = parked(h, decision);
+    const pushes: string[] = [];
+    (h.svc as unknown as { announceHumanStep: (s: HumanStep) => boolean }).announceHumanStep = (s) => { pushes.push(s.id); return true; };
+    const ledgerBefore = ledgerText();
+    for (const refused of ['nonsense', 'cmd:"touch /tmp/x"', 'unit:host/x.service', 'https://example.com/acme/app/pull/12', 'gh:acme/app#pull/12']) {
+      const bad = await call(h.svc, 'POST', `/api/human-steps/${step.id}/snooze`, { until: refused });
+      assert.equal(bad.status, 400, `${refused} is no hold`);
+    }
+    assert.equal(ledgerText(), ledgerBefore, 'a refused hold writes nothing');
+    const held = await call(h.svc, 'POST', `/api/human-steps/${step.id}/snooze`, { until: 'https://github.com/acme/app/pull/12/files' });
+    assert.equal(held.status, 200);
+    assert.deepEqual(held.body.held, { ref: 'gh:acme/app#pr/12', when: 'when pull request #12 in acme/app is merged or closed' });
+    const view = held.body.step as { heldUntil?: string; nextReminderAt: string | null };
+    assert.equal(view.heldUntil, 'gh:acme/app#pr/12');
+    assert.equal(view.nextReminderAt, null, 'never reminded while held');
+    const turn = await call(h.svc, 'GET', '/api/turn');
+    const item = seenIn(turn, step.id);
+    assert.equal(item?.group, 'upcoming');
+    assert.equal(item?.readiness, 'not-yet');
+    assert.equal(item?.timing?.startWhen, 'when pull request #12 in acme/app is merged or closed', 'the ref in words');
+    assert.ok(!JSON.stringify(item).includes('gh:acme'), 'never the ref itself');
+    // The due pass: not landed — still held, nothing pushed; landed — released, ONE push.
+    h.svc.watchClock.probeNow = async (ref: string): Promise<WatchState> => ({ ref, state: 'pending', detail: 'open' });
+    assert.deepEqual((await h.svc.humanStepDuePass()).released, []);
+    assert.equal(h.svc.humanStepsNow().get(step.id)!.heldUntil, 'gh:acme/app#pr/12');
+    (h.svc as unknown as { humanStepDueNext: Map<string, number> }).humanStepDueNext.clear();
+    h.svc.watchClock.probeNow = async (ref: string): Promise<WatchState> => ({ ref, state: 'landed', detail: 'merged' });
+    assert.deepEqual((await h.svc.humanStepDuePass()).released, [step.id]);
+    (h.svc as unknown as { humanStepDueNext: Map<string, number> }).humanStepDueNext.clear();
+    assert.deepEqual((await h.svc.humanStepDuePass()).released, [], 'released once');
+    assert.deepEqual(pushes, [step.id], 'exactly one push');
+    const back = h.svc.humanStepsNow().get(step.id)!;
+    assert.equal(back.heldUntil, undefined);
+    assert.equal(back.state, 'notified', 'open again — the person decides');
+    const released = journal(h.root, state).filter((l) => l.event === 'phase.human-step-released');
+    assert.deepEqual(released.map((l) => [l.data.ref, l.data.by, l.data.pushed]), [['gh:acme/app#pr/12', 'watch', true]]);
+    // A hold a person takes back at once.
+    await call(h.svc, 'POST', `/api/human-steps/${step.id}/snooze`, { until: `phase:${SLUG}/7` });
+    assert.equal(h.svc.humanStepsNow().get(step.id)!.heldUntil, `phase:${SLUG}/7`);
+    const lifted = await call(h.svc, 'POST', `/api/human-steps/${step.id}/snooze`, { until: null });
+    assert.equal(lifted.status, 200);
+    assert.deepEqual(lifted.body.released, { ref: `phase:${SLUG}/7` });
+    assert.equal(h.svc.humanStepsNow().get(step.id)!.heldUntil, undefined);
+    assert.equal(seenIn(await call(h.svc, 'GET', '/api/turn'), step.id)?.readiness, 'now');
+    assert.equal(pushes.length, 1, 'taking it back pushes nothing');
+  } finally { h.cleanup(); }
+});
+
+test('HR-25c (steady-console phase 25, #444) — POST check on a plan bullet\'s permission errand runs ITS probe and settles it; one that records a wall answers 409 naming only its own presses', async () => {
+  const h = harness();
+  try {
+    const state = newRun({ slug: SLUG, root: h.root, onlyPhases: [3] } as never);
+    const record = phaseRecord(state, 3);
+    const at = new Date().toISOString();
+    record.status = 'parked';
+    record.sessionId = 'sess-own-1';
+    record.declared = { status: 'needs-human', reason: 'the plan asks a person first', needs: 'human-acts', at } as never;
+    const step = h.svc.recordHumanStep({
+      slug: SLUG, phase: 3, birth: 'plan', runId: state.id,
+      step: { kind: 'permission', title: 'Approve the issue drafts (E-6)', proof: 'cmd:"test -s errands/E-6.md"', proof_type: 'grant' },
+    }) as HumanStep;
+    parkOnStep(record, step, 'session', at);
+    state.status = 'parked' as never;
+    saveRun(state);
+    const asked: string[] = [];
+    h.svc.watchClock.probeNow = async (ref: string): Promise<WatchState> => { asked.push(ref); return { ref, state: 'landed', detail: 'exit 0' }; };
+    const checked = await call(h.svc, 'POST', `/api/human-steps/${step.id}/check`);
+    assert.equal(checked.status, 200, JSON.stringify(checked.body));
+    assert.deepEqual(asked, ['cmd:"test -s errands/E-6.md"'], 'the check ran the item\'s own proof');
+    assert.equal(h.svc.humanStepsNow().get(step.id)!.state, 'proven');
+    assert.equal(journal(h.root, state).filter((l) => l.event === 'phase.human-step-proven').length, 1);
+    assert.deepEqual(h.resumed.map((r) => r.phase), [3], 'the phase it unblocks boards');
+
+    // A permission item that records a wall: never checked — its refusal quotes only its own labels.
+    const walled = h.svc.raisePermissionItem({
+      slug: SLUG, runId: 'r-wall', phase: 4, sessionId: 'sess-4', need: 'publish the branch',
+      wall: { wall: 'deny', tool: 'Bash', rule: 'Bash(git push:*)', command: 'git push origin pe/alpha', at, source: 'hook' },
+    })!;
+    const refused = await call(h.svc, 'POST', `/api/human-steps/${walled}/check`);
+    assert.equal(refused.status, 409);
+    const labels = [...String(refused.body.error).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(labels.slice(1), ['Deny', "I'll do it myself"]);
+    assert.match(labels[0]!, /^Grant — /);
+    assert.equal(asked.length, 1, 'no probe ran for it');
+  } finally { h.cleanup(); }
+});

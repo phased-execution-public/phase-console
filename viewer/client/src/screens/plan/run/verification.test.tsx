@@ -414,3 +414,43 @@ describe('the Verification fold', () => {
     await waitFor(() => expect(screen.getAllByTestId('verification-proof').length).toBe(PROOFS.length));
   });
 });
+
+describe('the owner’s two presses on the fold (steady-console phase 26)', () => {
+  function mountWith(run: RunState, extra: Partial<Parameters<typeof RunVerificationFold>[0]> = {}) {
+    const client = new QueryClient({
+      ...queryClientConfig,
+      defaultOptions: { queries: { ...queryClientConfig.defaultOptions?.queries, retry: false } },
+    });
+    return render(
+      <QueryClientProvider client={client}>
+        <RunVerificationFold slug="demo" run={run} planPhases={PHASES} allowWrites {...extra} />
+      </QueryClientProvider>,
+    );
+  }
+
+  it('a waiver is taken back with one press, through the same route', async () => {
+    posted.mockReset().mockResolvedValue({ waiver: {}, run: RUN });
+    mountWith({
+      ...RUN,
+      verifyWaivers: [
+        {
+          phase: 2,
+          fp: 'f'.repeat(64),
+          text: 'npm run lint',
+          reason: 'not ours',
+          by: 'owner@desk',
+          at: ago(5),
+        },
+      ],
+    } as RunState);
+    await screen.findAllByTestId('verification-phase');
+    fireEvent.click(within(phaseOf(2)).getByTestId('verification-unwaive'));
+    await waitFor(() =>
+      expect(posted).toHaveBeenCalledWith(
+        '/api/run/demo/verify-waive',
+        expect.objectContaining({ phase: 2, line: 'f'.repeat(64), revoke: true }),
+      ),
+    );
+  });
+
+});

@@ -246,3 +246,28 @@ test('RS-7: a phase that kept its lane boards ahead of an older queue clock — 
   assert.equal(moved?.clock, 'lane-kept');
   assert.deepEqual(moved?.ahead, [3]);
 });
+
+/* ------------------------------------------------------------------ *
+ * #533 — a keep over uncommitted work outranks the person slot
+ * ------------------------------------------------------------------ */
+
+test('RS-8 (#533): a keep over uncommitted work boards ahead of a person\'s re-board; a keep over nothing uncommitted boards right after it', async () => {
+  const h = boardHarness({ states: { 1: 'done', 2: 'in-progress', 3: 'in-progress', 4: 'in-progress' } });
+  const run = stored(h.root, (state) => {
+    phaseRecord(state, 1).status = 'done';
+    // Phase 4 wrapped up with its work all committed; phase 3 is a person's
+    // re-board; phase 2 keeps its lane over four uncommitted files.
+    Object.assign(phaseRecord(state, 4), {
+      status: 'pending', attempts: 1, boardingHint: hint(ago(3 * MIN)),
+      keepsLane: { at: ago(3 * MIN), reason: 'context', sessionId: 'sess-4', paths: 0, wrapup: true },
+    });
+    Object.assign(phaseRecord(state, 3), { status: 'pending', attempts: 1, boardingHint: hint(ago(2 * MIN), 'operator') });
+    Object.assign(phaseRecord(state, 2), {
+      status: 'pending', attempts: 1, boardingHint: hint(ago(MIN)),
+      keepsLane: { at: ago(MIN), reason: 'context', sessionId: 'sess-2', paths: 4 },
+    });
+  });
+  await h.runner.start({ slug: 'demo', root: h.root, resumeRunId: run.id, maxParallel: 1 } as never);
+  await h.runner.wait();
+  assert.deepEqual(h.spawned, [2, 3, 4], 'the uncommitted keep, then the person, then the clean keep');
+});

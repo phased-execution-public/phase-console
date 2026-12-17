@@ -30,11 +30,11 @@ import { join } from 'node:path';
 
 import { INSTANCE, SKILL_DIR } from '../config.ts';
 import { log } from '../log.ts';
-import { parseAuth, type AuthStatus } from '../runner/auth.ts';
-import { classify, type RetirementEvidence } from '../runner/errors.ts';
+import { forgetAuth, parseAuth, signOutFor, type AuthStatus } from '../runner/auth.ts';
+import { classify, type CredentialEvidence, type RetirementEvidence } from '../runner/errors.ts';
 import {
   AccountStore, ACCOUNTS_DIR, DEFAULT_ACCOUNT_ID, holdsSecret, profileConfigDir,
-  type AccountKind, type AccountMeta, type OverageSetting,
+  type AccountKind, type AccountMeta, type NotUsedMark, type OverageSetting,
 } from './store.ts';
 import { Credentials, realExec, type ClaudeOauth, type Exec } from './credentials.ts';
 import { ensureProfileWorkspace } from './workspace.ts';
@@ -48,12 +48,14 @@ import {
   type AccountUsage, type BucketForecast, type TokenAnswer, type UsageCredits, type UsageMeta,
 } from './usage.ts';
 import {
-  keepAliveDueAt, loginFix, renewLogin, tokenExpiresAt, tokenLoginState, KEEP_ALIVE_TICK_MS, UNATTENDED_OFFER, type Renewal,
+  keepAliveDueAt, loginFix, renewLogin, tokenExpiresAt, tokenLoginState, KEEP_ALIVE_TICK_MS, LOGIN_END_WARN_MS,
+  UNATTENDED_OFFER, type Renewal,
 } from './keep-alive.ts';
 import {
   ALERT_PCT, AUTH_STATES, CREDIT_SESSION_FRESH_MS, FORECAST_LEAD_HOURS, METER_STATES, ORG_SCOPED_CLASSES, SPILL_COOLDOWN_MIN,
   SPILL_LAND_MAX_PCT, WALL_PCT, WARN_PCT, creditReasonPhrase,
 } from '../../shared/ops-vocab.js';
+import { loginGroups, primaryOf, sameLogin } from '../../shared/account-standing.js';
 
 export { DEFAULT_ACCOUNT_ID, ACCOUNT_ID_RE, profileConfigDir } from './store.ts';
 export type { AccountMeta, AccountKind } from './store.ts';
@@ -147,6 +149,13 @@ export function carriesUntil(
  * account it left is the first a switch goes back to once its window resets (`switchBackTarget`).
  */
 export const SWITCH_CARRY_ENOUGH_MS = 2 * 3_600_000;
+
+/**
+ * How many profile logins "Refresh every account" reads back at once. Each
+ * read starts a `claude` under that profile's directory, and a machine with a
+ * dozen profiles must not start a dozen for one press.
+ */
+export const LOGIN_REREAD_AT_ONCE = 4;
 
 /** One account's room NOW (`Accounts.roomOf`). */
 export type AccountRoom = { ok: boolean; headroomPct: number | null; resetsAt: string | null; why?: string };
@@ -249,7 +258,16 @@ export type SwitchCandidates = {
    * current wall resets — the moment a wait should look again. Null otherwise.
    */
   wake: string | null;
+  /**
+   * The targets kept ABOVE `SPILL_LAND_MAX_PCT` by the near-reset rule (steady-console phase 27,
+   * #493), each with the weekly reset that admitted it — what the journal's `landing: 'near-reset'`
+   * names. Absent when none was.
+   */
+  landings?: Record<string, { landing: 'near-reset'; resetsAt: string }>;
 };
+
+/** Why a spill may or may not land above `SPILL_LAND_MAX_PCT` on one target (#493). */
+export type NearResetLanding = { ok: true; resetsAt: string } | { ok: false; why: string };
 
 /**
  * Where an account's login stands. `unknown` is the honest word for a
@@ -268,6 +286,26 @@ export type MeterState = (typeof METER_STATES)[number];
  * not move a run onto their quota unseen. No secret, no path, no raw orgId.
  */
 export type RunIdentity = { account: string; key: string; email?: string; org?: string };
+
+/**
+ * Do two identities name the same LOGIN — the same e-mail in the same
+ * organisation (`sameLogin`)? `sameIdentity`'s predicate, exported for
+ * the in-pool rule (steady-console phase 5): a run whose pool already holds an
+ * account answering the new login's person re-binds and goes on.
+ */
+export function sameIdentityOf(
+  a: Pick<RunIdentity, 'email' | 'org'> | null | undefined,
+  b: Pick<RunIdentity, 'email' | 'org'> | null | undefined,
+): boolean {
+  if (!a?.email || !b?.email) return false;
+  // One rule for "one login" (steady-console phase 27, #547): the shared `sameLogin`, over the
+  // e-mail and the organisation each identity names — case folded, and two absent organisations
+  // are one.
+  return sameLogin(
+    { id: '', email: a.email, ...(a.org ? { orgId: a.org } : {}) },
+    { id: '', email: b.email, ...(b.org ? { orgId: b.org } : {}) },
+  );
+}
 
 export type { Renewal } from './keep-alive.ts';
 
@@ -289,6 +327,19 @@ export type AccountView = {
   signedIn?: boolean;
   /** Where this account's login stands, from the CLI's own credential. */
   authState?: AuthState;
+  /**
+   * The login's OWN word, before the breaker's: `authState` reads `unusable`
+   * over it while the credential is retired or suspect. `ok` here under an
+   * `unusable` there means a new sign-in is not the remedy.
+   */
+  loginState?: AuthState;
+  /**
+   * Login-backed accounts: ISO, when the login itself ends — the refresh
+   * token's expiry, about a month after the sign-in. No renewal moves it; the
+   * account reads `expiring` inside `LOGIN_END_WARN_MS` of it. On a signed-out
+   * account it is PAST: when the login the CLI has since emptied ended.
+   */
+  loginEndsAt?: string;
   /** The breaker's word for this credential (or its organisation), effective now. */
   entitlement: EntitlementView;
   usage?: AccountUsage;
@@ -331,6 +382,14 @@ export type AccountView = {
   meter: MeterState;
   /** The live runs set to PAY as this account — the bar marks the one a run is paying as (phase 13, #33). */
   paying: PayingRun[];
+  /** The live sessions running as the account now — its lanes, as the runner counts them (steady-console phase 27). */
+  sessions?: number;
+  /** A person marked it *Not used here* (steady-console phase 27, N-26): in no pool, raising no item, while it stands. */
+  notUsed?: NotUsedMark;
+  /** The sign-in terminal this console has open for the account, while one is (#543). */
+  signingIn?: SigningIn;
+  /** A one-turn check of this account is running right now (#541) — its answer replaces the breaker's word in seconds. */
+  checking?: boolean;
 };
 
 /** A run spending an account now: its plan, its id, its live lanes. */
@@ -338,6 +397,18 @@ export type BurningRun = { slug: string; runId: string; lanes: number[] };
 
 /** A live run set to pay as an account — whether or not a lane of it is spending this minute. */
 export type PayingRun = { slug: string; runId: string };
+
+/**
+ * What a Sign out did (steady-console phase 27, #548): the account as it now reads, or the
+ * refusal with its status — 400 not a login this console may end, 404 no such account, 409 a live
+ * session pays on it (`runs`), 501 the CLI has no `auth logout`, 502 the CLI could not end it.
+ */
+export type SignOutResult =
+  | { ok: true; account: AccountView }
+  | { ok: false; status: 400 | 404 | 409 | 501 | 502; error: string; runs?: PayingRun[] };
+
+/** A sign-in terminal still open for an account: the session to go back to, and when it was opened (ISO). */
+export type SigningIn = { sessionId: string; since: string };
 
 /**
  * The meter state a view carries (control-tower phase 13, #33): a broken
@@ -552,8 +623,24 @@ export type AccountsOptions = {
    * their own.
    */
   onCredits?: (view: AccountView, change: { carrying: boolean; reason: string }) => void;
+  /**
+   * Every REAL reading of an account's meters (steady-console phase 10, #565):
+   * the poller's — its own or one adopted from the machine's supervisor — and
+   * a person's refresh, with which. The service applies the usage brake's one
+   * release rule to it (`brakeReleaseOf`), so a window read at 0 % after a
+   * reset releases the brake with no session to report it. Synchronous, and
+   * keyed by id rather than by a built view, so the release has happened by the
+   * time a refresh answers.
+   */
+  onReading?: (accountId: string, usage: AccountUsage, source: 'poller' | 'refresh') => void;
   /** How long before a projected wall `onForecast` fires, in ms — the operator's lead, `FORECAST_LEAD_HOURS` by default. */
   forecastLeadMs?: () => number;
+  /**
+   * The home whose `.claude.json` and `.claude/` the machine login is read from — the user's own
+   * when absent. A test seam (steady-console phase 27): the machine login answering as a
+   * registered profile is read from a scratch home, never the operator's.
+   */
+  home?: string;
   /**
    * An account's login went from known-good to expired/signed-out. Fired once
    * per transition, never on first observation — a profile mid-login must not
@@ -562,9 +649,12 @@ export type AccountsOptions = {
   onAuthChange?: (view: AccountView, state: AuthState) => void;
   /**
    * The identity behind an account id changed — the machine login signed in as
-   * somebody else, a profile re-logged (control-tower phase 91, #131). Told once
-   * per change, never on a first observation; what the previous login learned
-   * (its walls, its breaker) is already gone when this fires.
+   * somebody else, a profile re-logged (control-tower phase 91, #131). Told
+   * when THIS process's last-seen key moves to one naming somebody — never on
+   * its first observation, and never gated on the machine-wide learned row
+   * (steady-console phase 5, N-35) — and once per account at the console's
+   * open (`seedIdentities`). What the previous login learned (its walls, its
+   * breaker) is already gone when a change fires.
    */
   onIdentityChange?: (accountId: string, now: RunIdentity) => void;
   /**
@@ -573,9 +663,22 @@ export type AccountsOptions = {
    * per failure, with the exact fix.
    */
   onLoginAtRisk?: (view: AccountView, risk: { reason: string; fix: string }) => void;
+  /**
+   * A login is inside `LOGIN_END_WARN_MS` of its own end — the refresh token's
+   * expiry, which no renewal moves. Told once per account and end date, a first
+   * observation included: a console started the day before a login ends must
+   * still say so. `endsAt` is ISO.
+   */
+  onLoginEnding?: (view: AccountView, endsAt: string) => void;
   usageBase?: string;
   fetchFn?: typeof fetch;
   now?: () => number;
+  /**
+   * How many sessions each account has live across this console's runs, by account id — what an
+   * account's `in-use` standing, Sign out's refusal and a near-reset landing count (steady-console
+   * phase 27). Both editions: a free console signs a profile out too, and its accounts read `in-use`.
+   */
+  liveSessions?: () => Readonly<Record<string, number>>;
 };
 
 // Owned by `shared/ops-vocab.js` since zero-touch-console phase 4, when the
@@ -587,7 +690,7 @@ export { ALERT_PCT, WARN_PCT };
 /** How long an identity read (exec-backed on macOS) is trusted before re-asking. */
 const IDENTITY_TTL_MS = 60_000;
 
-/** Expiry closer than this reads as `expiring` — the CLI refresh window. */
+/** An access token nothing will renew reads `expiring` this long before it lapses. */
 const AUTH_EXPIRING_MS = 30 * 60_000;
 
 type Identity = {
@@ -596,6 +699,8 @@ type Identity = {
   expiresAt?: number;
   /** The blob holds what renews its access token (#111). */
   canRefresh?: boolean;
+  /** When the login itself ends (epoch ms) — the refresh token's expiry, which no renewal moves. */
+  loginEndsAt?: number;
 };
 
 /** The model family a per-model window is named after (`seven_day_opus` ↔ an opus run). */
@@ -612,12 +717,26 @@ function familyOf(forModel: string | undefined): string | undefined {
  * profile read `expired` hours after its last session and dropped out of every
  * switch, the account with the most headroom included. `expired` is left for a
  * refusal (`Accounts.blobState`) and for a lapsed blob with nothing to renew it.
+ *
+ * `loginEndsAt` is the LOGIN's own end — the refresh token's expiry, about a
+ * month after the sign-in, which no renewal moves. Past it the refresh token
+ * renews nothing, so the access token on hand is the last of the login.
+ *
+ * `expiring` says one thing: nothing will renew this login before it ends, so
+ * a person should sign in again. That is an access token about to lapse with
+ * nothing to renew it, or a login inside `LOGIN_END_WARN_MS` of its end. A
+ * login that renews itself does not read it for the last minutes of each
+ * access token — it did, and the word's own sentence ("sign in again before it
+ * ends") was wrong there every few hours.
  */
-function authStateOf(signedIn: boolean, expiresAt: number | undefined, now: number, canRefresh = false): AuthState {
+function authStateOf(
+  signedIn: boolean, expiresAt: number | undefined, now: number, canRefresh = false, loginEndsAt?: number,
+): AuthState {
   if (!signedIn) return 'signed-out';
-  if (!expiresAt) return 'ok';
-  if (expiresAt <= now) return canRefresh ? 'refreshable' : 'expired';
-  if (expiresAt <= now + AUTH_EXPIRING_MS) return 'expiring';
+  const renews = canRefresh && !(loginEndsAt !== undefined && loginEndsAt <= now);
+  if (expiresAt && expiresAt <= now) return renews ? 'refreshable' : 'expired';
+  if (expiresAt && !renews && expiresAt <= now + AUTH_EXPIRING_MS) return 'expiring';
+  if (loginEndsAt !== undefined && loginEndsAt <= now + LOGIN_END_WARN_MS) return 'expiring';
   return 'ok';
 }
 
@@ -638,6 +757,7 @@ export class Accounts {
   private burning: (accountId: string) => BurningRun[] = () => [];
   /** Which live runs are set to pay as an account (`setPayingProbe`) — the bar's "paying" mark. */
   private paying: (accountId: string) => PayingRun[] = () => [];
+  private signingIn: (accountId: string) => SigningIn | undefined = () => undefined;
   /** The projected walls already told, per account, window and reset (`onForecast`). */
   private readonly forecastTold = new Set<string>();
   /** What each account's live sessions last said about credit (#146), and when. */
@@ -651,6 +771,13 @@ export class Accounts {
   private readonly probing = new Map<string, Promise<EntitlementProbeResult>>();
   /** Each account's identity key (`identityKey`) and when it was read — the meters' owner (#109). */
   private readonly identityKeys = new Map<string, { key: string; at: number }>();
+  /**
+   * The last identity key THIS process read naming somebody, per account —
+   * the trigger of `onIdentityChange` (steady-console phase 5, N-35), never
+   * the machine-wide learned row, which the first console to read a change
+   * swallows for every other.
+   */
+  private readonly namedKeys = new Map<string, string>();
   /** A digest of the access token last handed to the poller, per account. */
   private readonly lastTokens = new Map<string, string>();
   /** A digest of the LIVE access token the endpoint refused, per account — `expired` until a new one replaces it (#111). */
@@ -659,6 +786,8 @@ export class Accounts {
   private readonly renewing = new Map<string, Promise<Renewal>>();
   /** The failed renewal last told about, by account — so each is told once. */
   private readonly atRisk = new Map<string, string>();
+  /** The login end (epoch ms) last told about, by account — once per end date (`noteLoginEnd`). */
+  private readonly endTold = new Map<string, number>();
   /** When each account last proved its login with `claude auth status` after a read (`confirmLogin`). */
   private readonly loginProvedAt = new Map<string, string>();
   private keepAliveTimer: NodeJS.Timeout | null = null;
@@ -673,10 +802,12 @@ export class Accounts {
       ...(opts.learnedFile ? { file: opts.learnedFile } : {}),
       ...(opts.now ? { now: opts.now } : {}),
     });
-    this.creds = new Credentials(this.exec, opts.platform ?? process.platform, undefined, this.accountsDir);
+    this.creds = new Credentials(this.exec, opts.platform ?? process.platform, opts.home, this.accountsDir);
     this.poller = new UsagePoller({
       resolveToken: (id) => this.resolveToken(id),
       onUpdate: (id, usage, meta) => this.usageUpdated(id, usage, meta),
+      // A poll's new identity is read afresh here, which tells the service (N-35).
+      onIdentity: (id) => { this.identityOf(id); },
       isActive: (id) => this.isActive(id),
       exec: this.exec,
       ...(opts.usageBase ? { base: opts.usageBase } : {}),
@@ -745,6 +876,16 @@ export class Accounts {
   /** Who is set to PAY as each account — the service's live runs (control-tower phase 13, #33). */
   setPayingProbe(probe: (accountId: string) => PayingRun[]): void {
     this.paying = probe;
+  }
+
+  /**
+   * The sign-in terminal the console has open for each account (#543) — the
+   * service's, because the facade knows nothing of terminals. It is what lets
+   * a row say "a sign-in is open" and lead back to it instead of offering a
+   * second one.
+   */
+  setSigningInProbe(probe: (accountId: string) => SigningIn | undefined): void {
+    this.signingIn = probe;
   }
 
   /** How soon the poller would ask about this account again, given the active probe — a test seam. */
@@ -942,6 +1083,9 @@ export class Accounts {
     const fingerprint = this.fingerprintOf(meta.id);
     const learned = this.learned.credential(fingerprint);
     const entitlement = this.learned.entitlementOf(fingerprint, learned?.orgId, this.now());
+    // A quarantine rides the view (steady-console phase 27, #546): the item and the standing say it.
+    const quarantine = learned?.quarantine;
+    if (quarantine) entitlement.quarantine = { ...quarantine };
     // Display the LAST OBSERVED state, never a recomputation: the identity
     // cache can be up to a minute staler than the poller's read, and a view
     // that recomputed from it un-noted a fresh `expired` — which made the
@@ -953,10 +1097,14 @@ export class Accounts {
     // Its age says when it WILL stop; the poller's verdict says it HAS — an
     // endpoint that served this credential and now refuses it (control-tower
     // phase 13, #33) — and a verdict outranks an estimate.
-    const polled = this.auth.get(meta.id);
+    // `retire` paints `unusable` into the observed map until the next read
+    // lands; that is the breaker's word, not the login's, so under it the
+    // credential on disk speaks for the login.
+    const painted = this.auth.get(meta.id);
+    const polled = painted === 'unusable' ? undefined : painted;
     let observed: AuthState = meta.kind === 'token'
       ? (polled === 'expired' || polled === 'signed-out' ? polled : tokenLoginState(Date.parse(meta.replacedAt ?? meta.createdAt), this.now()))
-      : polled ?? authStateOf(identity.signedIn, identity.expiresAt, Date.now(), identity.canRefresh);
+      : polled ?? authStateOf(identity.signedIn, identity.expiresAt, Date.now(), identity.canRefresh, identity.loginEndsAt);
     const state: AuthState = entitlement.state === 'retired' || entitlement.state === 'suspect' ? 'unusable' : observed;
     const orgId = hashedOrgId(learned?.orgId ?? identity.orgId);
     const view: AccountView = {
@@ -971,6 +1119,11 @@ export class Accounts {
       ...(identity.plan ? { plan: identity.plan } : meta.plan ? { plan: meta.plan } : {}),
       ...(meta.kind === 'profile' ? { signedIn: identity.signedIn } : {}),
       authState: state,
+      // The login's own word, which `authState` covers with `unusable` while
+      // the breaker holds the account: what a person needs to tell "sign in
+      // again" from "the provider refuses it" — two different remedies.
+      loginState: observed,
+      ...(identity.loginEndsAt ? { loginEndsAt: new Date(identity.loginEndsAt).toISOString() } : {}),
       entitlement,
       ...(usage ? { usage } : {}),
       ...(learned?.lastErrorAt ? { lastErrorAt: learned.lastErrorAt } : {}),
@@ -987,8 +1140,23 @@ export class Accounts {
         : holdsSecret(meta.kind) ? {} : { unattended: UNATTENDED_OFFER }),
       meter: meterStateOf(state, usage),
       paying: this.payingOn(meta.id),
+      sessions: this.lanesOn(meta.id),
     };
+    const mark = this.notUsedOf(meta.id);
+    if (mark) view.notUsed = mark;
+    const signingIn = this.signingInOn(meta.id);
+    if (signingIn) view.signingIn = signingIn;
+    if (this.probing.has(meta.id)) view.checking = true;
     return view;
+  }
+
+  /** The live lanes running as an account (`liveSessions`), read defensively. */
+  private lanesOn(id: string): number {
+    try {
+      return this.opts.liveSessions?.()[id] ?? 0;
+    } catch {
+      return 0;
+    }
   }
 
   /** The paying probe, read defensively — a view must render whatever the runs are doing. */
@@ -997,6 +1165,15 @@ export class Accounts {
       return this.paying(id);
     } catch {
       return [];
+    }
+  }
+
+  /** The sign-in probe, read as defensively — a view never fails for a terminal. */
+  private signingInOn(id: string): SigningIn | undefined {
+    try {
+      return this.signingIn(id);
+    } catch {
+      return undefined;
     }
   }
 
@@ -1044,7 +1221,10 @@ export class Accounts {
     if (cached && Date.now() - cached.at < IDENTITY_TTL_MS) return cached;
     const configDir = meta.kind === 'profile' ? profileConfigDir(meta.id, this.accountsDir) : null;
     const who = this.creds.readIdentity(configDir);
-    const oauth = await this.creds.readClaudeOauth(configDir);
+    const login = await this.creds.readClaudeLogin(configDir);
+    const oauth = login.oauth;
+    // A live login's end is ahead; a login the CLI emptied left the one it had.
+    const loginEndsAt = oauth?.loginEndsAt ?? login.endedAt;
     const identity: Identity = {
       ...(who?.email ? { email: who.email } : {}),
       ...(who?.org ? { org: who.org } : {}),
@@ -1054,6 +1234,7 @@ export class Accounts {
       at: Date.now(),
       ...(oauth?.expiresAt ? { expiresAt: oauth.expiresAt } : {}),
       ...(oauth?.canRefresh ? { canRefresh: true } : {}),
+      ...(loginEndsAt ? { loginEndsAt } : {}),
     };
     this.identities.set(meta.id, identity);
     // The organisation is a CREDENTIAL fact — the breaker's key — and goes to
@@ -1067,6 +1248,7 @@ export class Accounts {
     if (this.poller.noteIdentity(meta.id, this.rememberIdentityKey(meta.id, who))) this.changed();
     // A FRESH credential read is an auth observation; a cache hit is not.
     this.noteAuth(meta.id, this.blobState(meta.id, oauth));
+    this.noteLoginEnd(meta, oauth);
     return identity;
   }
 
@@ -1092,10 +1274,21 @@ export class Accounts {
       .update([this.fingerprintOf(id), who?.orgId ?? '', who?.email ?? ''].join('\n'))
       .digest('hex')
       .slice(0, 16);
-    const before = this.identityKeys.get(id)?.key;
     this.identityKeys.set(id, { key, at: Date.now() });
     // Only a login that names somebody is an identity; a profile mid-login is not.
-    if (before !== key && (who?.email || who?.orgId)) this.noteIdentityKey(id, key, who);
+    if (who?.email || who?.orgId) {
+      const before = this.namedKeys.get(id);
+      this.namedKeys.set(id, key);
+      if (before !== key) {
+        this.noteIdentityKey(id, key);
+        // THIS process saw the key move (steady-console phase 5, N-35): the
+        // service is told whatever the machine-wide row answers. The row is
+        // shared by every console on the machine, and the first to read a
+        // change used to swallow it for all the others — whose runs then
+        // parked only at their next boarding, or never.
+        if (before !== undefined) this.tellIdentityChange(id, key, who);
+      }
+    }
     return key;
   }
 
@@ -1103,10 +1296,11 @@ export class Accounts {
    * An identity key seen for the first time in this process, told to the
    * machine-wide store (control-tower phase 91, #109's deferral, #131): when it
    * differs from the one the credential's row learned under, the walls and the
-   * breaker of the previous login go, the login state is read afresh, and the
-   * service is told — it parks every run bound to the old identity.
+   * breaker of the previous login go and the login state is read afresh —
+   * once, machine-wide. Who is TOLD is not this row's to decide any more
+   * (`tellIdentityChange`, N-35).
    */
-  private noteIdentityKey(id: string, key: string, who: { email?: string; org?: string; orgId?: string }): void {
+  private noteIdentityKey(id: string, key: string): void {
     const moved = this.learned.noteIdentityKey(this.fingerprintOf(id), key, this.labelOf(id));
     if (!moved?.changed) return;
     this.auth.delete(id);
@@ -1115,12 +1309,41 @@ export class Accounts {
     this.loginProvedAt.delete(id);
     log.info('accounts.identity-rekeyed', { account: id, walls: moved.walls, breaker: moved.breaker });
     this.changed();
+  }
+
+  /** `onIdentityChange`, guarded: a listener's error never breaks a read. */
+  private tellIdentityChange(id: string, key: string, who: { email?: string; org?: string }): void {
     const now: RunIdentity = { account: id, key, ...(who.email ? { email: who.email } : {}), ...(who.org ? { org: who.org } : {}) };
     try {
       this.opts.onIdentityChange?.(id, now);
     } catch (error) {
       log.warn('accounts.identity-change-failed', { account: id, error: (error as Error).message });
     }
+  }
+
+  /**
+   * Every registered account's identity, read once and handed to
+   * `onIdentityChange` (steady-console phase 5, N-35) — the console's open. A
+   * login that changed while nothing here was watching — before this boot, or
+   * on another console that told the machine-wide row first — parks the runs
+   * bound to the identity it replaced, at boot rather than at their next
+   * boarding. A run bound to the identity read is untouched. Answers how many
+   * accounts were read.
+   */
+  seedIdentities(): number {
+    let read = 0;
+    for (const id of this.accountIds()) {
+      let now: RunIdentity | undefined;
+      try { now = this.identityOf(id); } catch { now = undefined; }
+      if (!now) continue;
+      read += 1;
+      try {
+        this.opts.onIdentityChange?.(id, now);
+      } catch (error) {
+        log.warn('accounts.identity-change-failed', { account: id, error: (error as Error).message });
+      }
+    }
+    return read;
   }
 
   /**
@@ -1151,8 +1374,7 @@ export class Accounts {
     if (!identity.email) return [];
     return this.accountIds().filter((id) => {
       if (id === identity.account) return false;
-      const other = this.identityOf(id);
-      return Boolean(other && other.email === identity.email && (!identity.org || !other.org || other.org === identity.org));
+      return sameIdentityOf(identity, this.identityOf(id));
     });
   }
 
@@ -1295,7 +1517,27 @@ export class Accounts {
       if (refused === tokenDigest(oauth.accessToken)) return 'expired';
       this.refusedTokens.delete(id);
     }
-    return authStateOf(Boolean(oauth), oauth?.expiresAt, Date.now(), Boolean(oauth?.canRefresh));
+    return authStateOf(Boolean(oauth), oauth?.expiresAt, Date.now(), Boolean(oauth?.canRefresh), oauth?.loginEndsAt);
+  }
+
+  /**
+   * A login inside `LOGIN_END_WARN_MS` of its own end is told ONCE per end
+   * date — the row already reads `expiring`; this is the notice. Unlike
+   * `noteAuth` a first observation counts: a console started the day before a
+   * login ends must still say so, and a restart saying it once more is the
+   * cheap side of that. A new sign-in is a new end, so it is a new notice only
+   * when that one comes due.
+   */
+  private noteLoginEnd(meta: AccountMeta, oauth: ClaudeOauth | null): void {
+    const ends = oauth?.loginEndsAt;
+    if (!ends) return;
+    const now = Date.now();
+    if (ends <= now || ends > now + LOGIN_END_WARN_MS || this.endTold.get(meta.id) === ends) return;
+    this.endTold.set(meta.id, ends);
+    const endsAt = new Date(ends).toISOString();
+    log.info('accounts.login-ends-soon', { account: meta.id, endsAt });
+    const tell = this.opts.onLoginEnding;
+    if (tell) void this.view(meta).then((view) => tell(view, endsAt)).catch(() => undefined);
   }
 
   /**
@@ -1530,6 +1772,7 @@ export class Accounts {
     this.poller.untrack(id);
     this.identities.delete(id);
     this.identityKeys.delete(id);
+    this.namedKeys.delete(id);
     this.lastTokens.delete(id);
     this.refusedTokens.delete(id);
     this.auth.delete(id);
@@ -1551,6 +1794,76 @@ export class Accounts {
    * The machine login stores its name as the registry's `defaultName`, because
    * its row is synthesized and a stored row would double-list.
    */
+  /**
+   * Sign a PROFILE out (steady-console phase 27, #548): the CLI's own `claude auth logout`, under
+   * the profile's config dir and nothing else — the console never edits the CLI's store. The
+   * registration stays whole: its id, its name, its settings, its places in every pool and what
+   * the machine learned about its credential; only the cached reads of its login are dropped, so
+   * the next view reads what the CLI left. Refused for the machine login, a token and an API key
+   * (none is a login this console signed in), and while a live session runs as it.
+   */
+  async signOut(id: string, by: string): Promise<SignOutResult> {
+    const meta = this.meta(id);
+    if (!meta) return { ok: false, status: 404, error: `no account ${id} is registered on this console` };
+    if (id === DEFAULT_ACCOUNT_ID) {
+      return { ok: false, status: 400, error: 'the machine login is yours — sign it out with `claude auth logout` in a terminal of your own; this console never ends it' };
+    }
+    if (meta.kind !== 'profile') {
+      return { ok: false, status: 400, error: `${this.labelFor(id)} holds a ${meta.kind === 'token' ? 'token' : 'key'}, not a login — remove it, or replace what it holds` };
+    }
+    const lanes = this.lanesOn(id);
+    if (lanes > 0) {
+      const runs = this.payingOn(id);
+      const named = runs.length ? runs.map((run) => `${run.slug} (run ${run.runId})`).join(', ') : `${lanes} live ${lanes === 1 ? 'session' : 'sessions'}`;
+      log.info('accounts.sign-out-refused', { account: id, by, lanes, runs: runs.map((run) => run.runId) });
+      return {
+        ok: false, status: 409, runs,
+        error: `${this.labelFor(id)} pays for ${named} right now — stop it or move it to another account, then sign out`,
+      };
+    }
+    const dir = profileConfigDir(id, this.accountsDir);
+    const answer = await signOutFor({ CLAUDE_CONFIG_DIR: dir }, dir);
+    if (!answer.ok) {
+      log.info('accounts.sign-out-refused', { account: id, by, detail: answer.detail });
+      return answer.missingVerb
+        ? { ok: false, status: 501, error: `${answer.detail} — update the CLI, then sign out again; the console never empties its store itself` }
+        : { ok: false, status: 502, error: answer.detail };
+    }
+    // What the console remembered of the login it just ended — never the registration.
+    this.auth.delete(id);
+    this.identities.delete(id);
+    this.logins.delete(id);
+    this.endTold.delete(id);
+    forgetAuth();
+    this.changed();
+    log.info('accounts.signed-out', { account: id, by });
+    return { ok: true, account: await this.view(this.meta(id) ?? meta) };
+  }
+
+  /** A person's *Not used here* on this account (N-26), or null — the machine login's lives at the registry's top level. */
+  notUsedOf(id: string): NotUsedMark | null {
+    if (id === DEFAULT_ACCOUNT_ID) return this.store.defaultNotUsed ?? null;
+    return this.store.get(id)?.notUsed ?? null;
+  }
+
+  /**
+   * Set or clear *Not used here* (steady-console phase 27, N-26) — a person's press, journalled.
+   * While it stands the account is in no pool (`candidacy`, `poolRefusal`, the quota door refuse
+   * it by name) and the inbox raises no sign-in or account item for it. The machine login may be
+   * marked too. The CLI's login and the registration are untouched: clearing it puts the account
+   * back exactly as it was.
+   */
+  async markNotUsed(id: string, on: boolean, by: string): Promise<AccountView | undefined> {
+    const meta = this.meta(id);
+    if (!meta) return undefined;
+    const mark: NotUsedMark | undefined = on ? { at: new Date(this.now()).toISOString(), by } : undefined;
+    if (id === DEFAULT_ACCOUNT_ID) this.store.setDefaultNotUsed(mark);
+    else this.store.update(id, { notUsed: mark });
+    this.changed();
+    log.info('accounts.not-used', { account: id, on, by });
+    return this.view(this.meta(id) ?? meta);
+  }
+
   async rename(id: string, name: string): Promise<AccountView | undefined> {
     const trimmed = name.trim().slice(0, 64);
     if (id === DEFAULT_ACCOUNT_ID) {
@@ -1802,12 +2115,16 @@ export class Accounts {
    * `leaveAccount` credential arm ends here; this is also the door a prelude
    * probe (phase 11) will use when a declared one-turn session is refused.
    */
-  retire(accountId: string | undefined, orgId: string | undefined, reason: string, by: LeaveBy, cls?: CredentialClass): LeaveResult {
+  retire(
+    accountId: string | undefined, orgId: string | undefined, reason: string, by: LeaveBy, cls?: CredentialClass,
+    evidence?: RetirementEvidence,
+  ): LeaveResult {
     const id = accountId ?? DEFAULT_ACCOUNT_ID;
     if (orgId) this.learned.noteIdentity(this.fingerprintOf(id), { label: this.labelOf(id), orgId });
     return this.leaveAccount(id, {
       kind: 'credential', reason, by,
       ...(cls ? { class: cls } : {}),
+      ...(evidence ? { evidence } : {}),
       // NAMING the organisation is the assertion that this refusal is about
       // it — the one thing that may take out every sibling login. A caller
       // that passes none (the operator's own retire verb, the one-turn check)
@@ -1891,14 +2208,51 @@ export class Accounts {
     const meta = this.meta(accountId);
     if (!meta) return undefined;
     if (this.probing.has(meta.id)) throw new ProbeInFlightError(this.labelFor(meta.id));
-    const running = this.runEntitlementProbe(meta, opts).finally(() => this.probing.delete(meta.id));
+    const running = this.runEntitlementProbe(meta, opts)
+      // The answer is built while the check still counts as running; it is over.
+      .then((result) => { delete result.account.checking; return result; })
+      .finally(() => { this.probing.delete(meta.id); this.changed(); });
     this.probing.set(meta.id, running);
+    // The row says a check is running for the seconds it takes (#541).
+    this.changed();
     return running;
   }
 
   /** Is a check of this account running right now? */
   probeInFlight(accountId: string): boolean {
     return this.probing.has(accountId);
+  }
+
+  /**
+   * A person just finished signing this account in: if the breaker still sets
+   * it aside for a word a fresh login may have answered, ask now (#541).
+   *
+   * What the store learned is keyed by where the credential LIVES, so a new
+   * sign-in inherits the old login's retirement. A good usage read only
+   * demotes that to `suspect`, which clears after `SUSPECT_CLEAR_MS` of good
+   * reads — half an hour in which a login that works read `unusable`. The
+   * question a sign-in asks is the one-turn check's own, so it is asked once,
+   * here: `noteProof` clears a classifier's word on an accepted check, and a
+   * refused one retires the credential on fresh evidence.
+   *
+   * Only a word the CLASSIFIER wrote is argued with. A retirement a person or
+   * an earlier check wrote stays theirs to clear, and so does a quarantine —
+   * the second refusal in a day, which no proof demotes. An account nothing
+   * holds, a token account (it has no sign-in) and one whose check is already
+   * running answer `undefined`, having spent nothing.
+   *
+   * The caller owns WHEN: this spends a turn, so it follows a person's own
+   * Sign in press and nothing else — never a read, never a Refresh.
+   */
+  async verifyAfterSignIn(accountId: string, opts: EntitlementProbeOptions): Promise<EntitlementProbeResult | undefined> {
+    const meta = this.meta(accountId);
+    if (!meta || holdsSecret(meta.kind)) return undefined;
+    const fingerprint = this.fingerprintOf(meta.id);
+    if (this.learned.quarantineOf(fingerprint)) return undefined;
+    const word = this.learned.entitlementOf(fingerprint, undefined, this.now());
+    const classifiers = word.state === 'suspect' || (word.state === 'retired' && word.by === 'classifier');
+    if (!classifiers || this.probing.has(meta.id)) return undefined;
+    return this.probeEntitlement(meta.id, opts);
   }
 
   private async runEntitlementProbe(meta: AccountMeta, opts: EntitlementProbeOptions): Promise<EntitlementProbeResult> {
@@ -1946,7 +2300,12 @@ export class Accounts {
     const at = new Date(this.now()).toISOString();
 
     if (verdict.status === 'fail') {
-      this.retire(id, undefined, `a one-turn check was refused: ${verdict.reason}`, 'probe', verdict.class);
+      // What the refusal stood on rides the retirement (#455), so the row says
+      // what the API said and not only that a check was refused.
+      const evidence: RetirementEvidence | undefined = verdict.evidence
+        ? { ...verdict.evidence, ...(session.sessionId ? { session: session.sessionId } : {}) }
+        : undefined;
+      this.retire(id, undefined, `a one-turn check was refused: ${verdict.reason}`, 'probe', verdict.class, evidence);
     } else if (verdict.status === 'ok') {
       // Proof the API takes this credential's work: an `unknown` is proved, and
       // a CLASSIFIER's retirement — or the `suspect` a read left it — is
@@ -2007,6 +2366,14 @@ export class Accounts {
   headroom(accountId: string | undefined, forModel?: string, nowMs = this.now()): HeadroomVerdict {
     const id = accountId ?? DEFAULT_ACCOUNT_ID;
     const label = this.labelFor(id);
+    // A person's *Not used here* (N-26) closes the door by name, before anything is read.
+    const mark = this.notUsedOf(id);
+    if (mark) {
+      return {
+        ok: false, accountId: id, kind: 'retired',
+        reason: `${label} is marked not used here (by ${mark.by}) — use it again under Settings ▸ Accounts to run work on it.`,
+      };
+    }
     const entitlement = this.entitlementOf(id, nowMs);
     if (entitlement.state === 'retired') {
       const quarantine = this.learned.quarantineOf(this.fingerprintOf(id));
@@ -2102,13 +2469,63 @@ export class Accounts {
    * side-effects of something else happening, this is somebody asking.
    */
   async refreshUsage(accountId: string | undefined): Promise<AccountUsage | undefined> {
-    return this.poller.refresh(accountId ?? DEFAULT_ACCOUNT_ID);
+    return this.refreshing(accountId ?? DEFAULT_ACCOUNT_ID);
+  }
+
+  /** The accounts a person's refresh is reading right now — what `onReading` calls `refresh` (#565). */
+  private readonly refreshesInFlight = new Map<string, number>();
+
+  /** One person-asked read of one account, its reading told as a refresh's. */
+  private async refreshing(id: string): Promise<AccountUsage | undefined> {
+    this.refreshesInFlight.set(id, (this.refreshesInFlight.get(id) ?? 0) + 1);
+    try {
+      return await this.poller.refresh(id);
+    } finally {
+      const left = (this.refreshesInFlight.get(id) ?? 1) - 1;
+      if (left > 0) this.refreshesInFlight.set(id, left);
+      else this.refreshesInFlight.delete(id);
+    }
+  }
+
+  /** Tell `onReading` about a real read, never about a failure or a stale share. */
+  private reading(accountId: string, usage: AccountUsage): void {
+    if (!this.opts.onReading || usage.error || usage.unsupported || !usage.fetchedAt) return;
+    try {
+      this.opts.onReading(accountId, usage, this.refreshesInFlight.has(accountId) ? 'refresh' : 'poller');
+    } catch {
+      /* what a reading releases must never affect the read */
+    }
+  }
+
+  /**
+   * Read every profile's login back — what "Refresh every account" does before
+   * the meters, as a row's own Refresh does for one. That button re-read the
+   * meters and nothing else, so a sign-in made anywhere the console did not
+   * open (another console of this machine, a person's own terminal) stayed
+   * unread until somebody found the row's own button. `LOGIN_REREAD_AT_ONCE`
+   * at a time. The machine login and a token have no profile to ask, and a
+   * read never spends: nothing here starts a check.
+   */
+  async rereadProfileLogins(): Promise<void> {
+    const ids = this.store.stored().filter((meta) => meta.kind === 'profile').map((meta) => meta.id);
+    let next = 0;
+    const reader = async (): Promise<void> => {
+      while (next < ids.length) {
+        const id = ids[next]!;
+        next += 1;
+        // One profile that cannot be read is that row's news, never the button's.
+        try { await this.completeLogin(id); } catch (error) {
+          log.warn('accounts.login.probe-failed', { account: id, error: (error as Error).message });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(LOGIN_REREAD_AT_ONCE, ids.length) }, reader));
   }
 
   /** Every account at once, in parallel — the "Refresh all" the panels offer. */
   async refreshAllUsage(): Promise<void> {
     const ids = [DEFAULT_ACCOUNT_ID, ...this.store.stored().map((meta) => meta.id)];
-    await Promise.all([...new Set(ids)].map((id) => this.poller.refresh(id)));
+    await Promise.all([...new Set(ids)].map((id) => this.refreshing(id)));
   }
 
   usageFor(accountId: string | undefined): AccountUsage | undefined {
@@ -2180,45 +2597,73 @@ export class Accounts {
         return true;
       })
       .map((c) => c.id);
-    return ranked;
+    let placed = ranked;
+    return placed;
   }
 
   /**
    * The usage POOL an account spends (control-tower phase 110, #187): its
-   * login — email and organisation, `personOf` — or the account alone when no
-   * login names it (a setup-token, a profile nobody signed in). Two
-   * registrations of one login read one meter to the second, so a move between
-   * them buys a fresh boot and no headroom: the supervisor suggested exactly
-   * that, `default` → `account-6ffc`, "has room (90 %)", at 90 % itself.
+   * LOGIN — every registration `sameLogin` files with it (steady-console phase
+   * 27, #547), named by the group's primary — or the account alone when no
+   * other registration is its login. Two registrations of one login read one
+   * meter to the second, so a move between them buys a fresh boot and no
+   * headroom: the supervisor suggested exactly that, `default` →
+   * `account-6ffc`, "has room (90 %)", at 90 % itself.
    */
   poolOf(id: string): string {
-    return this.personOf(id) ?? `account:${id}`;
+    const group = this.loginGroupOf(id);
+    return group.length > 1 ? `login:${primaryOf(group)?.id ?? id}` : `account:${id}`;
   }
 
-  /** `personOf`'s answers, kept as long as the identity cache keeps its reads. */
-  private readonly persons = new Map<string, { at: number; person: string | null }>();
+  /**
+   * The registrations that are ONE login with `id` (#547), in registration order — `[id]` alone
+   * when none is. The one rule (`shared/account-standing.js` `loginGroups`) over every
+   * registration's credential, e-mail and organisation.
+   */
+  loginGroupOf(id: string, among?: readonly string[]): { id: string; builtIn: boolean; credential: string; email?: string; orgId?: string }[] {
+    const ids = among ? [...new Set(among)] : this.accountIds();
+    if (!ids.includes(id)) ids.push(id);
+    const facts = ids.map((each) => this.loginFactsOf(each));
+    return loginGroups(facts).find((group) => group.some((f) => f.id === id)) ?? [this.loginFactsOf(id)];
+  }
 
   /**
-   * WHO an account is as a person — its login's email and organisation — or
-   * null for a token account or a login that names nobody (control-tower phase
-   * 92). Read without side effects: `identityOf` re-keys what the machine
-   * learned when a login changes, and a rank must never do that.
+   * May a spill land on this account when no run names it (steady-console phase 27, N-20)? A
+   * login always; a credit-billed API key only when its spill switch is on or the console's
+   * policy puts keys first — what the supervisor's hot-account remedy reads.
    */
-  private personOf(id: string): string | null {
-    const cached = this.persons.get(id);
-    if (cached && Date.now() - cached.at < IDENTITY_TTL_MS) return cached.person;
-    const meta = this.meta(id);
-    let person: string | null = null;
-    if (meta && !holdsSecret(meta.kind)) {
-      try {
-        const who = this.creds.readIdentity(meta.kind === 'profile' ? profileConfigDir(id, this.accountsDir) : null);
-        if (who?.email) person = `${who.email.toLowerCase()}\n${(who.orgId ?? '').toLowerCase()}`;
-      } catch {
-        person = null;
+  spillable(id: string): boolean {
+    return id.length > 0;
+  }
+
+  /** `loginFactsOf`'s identity reads, kept as long as the identity cache keeps its reads. */
+  private readonly logins = new Map<string, { at: number; who: { email?: string; orgId?: string } }>();
+
+  /**
+   * WHO a registration is as a login (#547): its credential's fingerprint, and the e-mail and
+   * organisation its login names — what `sameLogin` reads. A secret this console holds (a token,
+   * an API key) names no login of its own. Read without side effects: `identityOf` re-keys what
+   * the machine learned when a login changes, and a rank must never do that.
+   */
+  loginFactsOf(id: string): { id: string; builtIn: boolean; credential: string; email?: string; orgId?: string } {
+    const cached = this.logins.get(id);
+    let who = cached && Date.now() - cached.at < IDENTITY_TTL_MS ? cached.who : null;
+    if (!who) {
+      const read: { email?: string; orgId?: string } = {};
+      const meta = this.meta(id);
+      if (meta && !holdsSecret(meta.kind)) {
+        try {
+          const found = this.creds.readIdentity(meta.kind === 'profile' ? profileConfigDir(id, this.accountsDir) : null);
+          if (found?.email) read.email = found.email;
+          if (found?.orgId) read.orgId = found.orgId;
+        } catch {
+          // Unread: a login nobody could read is one with nothing but itself.
+        }
       }
+      who = read;
+      this.logins.set(id, { at: Date.now(), who });
     }
-    this.persons.set(id, { at: Date.now(), person });
-    return person;
+    return { id, builtIn: id === DEFAULT_ACCOUNT_ID, credential: this.fingerprintOf(id), ...who };
   }
 
   /**
@@ -2260,7 +2705,9 @@ export class Accounts {
     const until = typeof opts.until === 'string' ? Date.parse(opts.until) : opts.until ?? Number.NaN;
     const pool = opts.pool?.length ? opts.pool : null;
     const family = familyOf(forModel);
-    const ranked = this.rankAccounts(excluding, forModel, nowMs).filter((id) => !pool || pool.includes(id));
+    const ranked = this.rankAccounts(
+      excluding, forModel, nowMs,
+    ).filter((id) => !pool || pool.includes(id));
     const exclude = excluding === null ? null : excluding ?? DEFAULT_ACCOUNT_ID;
     const horizon = Number.isFinite(until) && until > nowMs;
     const windows = ['five_hour', 'seven_day', ...(family ? [`seven_day_${family}`] : [])];
@@ -2269,6 +2716,7 @@ export class Accounts {
     const work = horizon ? this.workBurn(exclude, nowMs) : {};
     const kept: string[] = [];
     const declined: SwitchCandidates['declined'] = [];
+    const landings: NonNullable<SwitchCandidates['landings']> = {};
     for (const id of ranked) {
       const snapshot = this.poller.snapshot(id);
       const live = liveBuckets(snapshot, nowMs);
@@ -2289,11 +2737,17 @@ export class Accounts {
           .filter((w) => w.bucket && w.bucket.utilization > SPILL_LAND_MAX_PCT)
           .sort((a, b) => b.bucket!.utilization - a.bucket!.utilization)[0];
         if (fullest?.bucket) {
-          declined.push({
-            id, bucket: fullest.name, pct: fullest.bucket.utilization, lastsMs: null, resetsAt: fullest.bucket.resetsAt,
-            why: `its ${fullest.name} window reads ${Math.round(fullest.bucket.utilization)} % — a spill never lands above ${SPILL_LAND_MAX_PCT} %`,
-          });
-          continue;
+          // Above the cap only on a window about to reset (#493): what it still holds is lost at
+          // its reset, so spending it first is the cheapest move there is.
+          const near = this.nearResetLanding(id, { until: horizon ? until : null, nowMs });
+          if (!near.ok) {
+            declined.push({
+              id, bucket: fullest.name, pct: fullest.bucket.utilization, lastsMs: null, resetsAt: fullest.bucket.resetsAt,
+              why: `its ${fullest.name} window reads ${Math.round(fullest.bucket.utilization)} % — a spill never lands above ${SPILL_LAND_MAX_PCT} % unless the window is about to reset, and ${near.why}`,
+            });
+            continue;
+          }
+          landings[id] = { landing: 'near-reset', resetsAt: near.resetsAt };
         }
         const left = this.leftRecently(id, nowMs);
         if (left) {
@@ -2329,7 +2783,10 @@ export class Accounts {
       kept.push(id);
     }
     this.consumeFirst(kept, nowMs);
-    if (!horizon) return { ranked: kept, declined, wake: null };
+    const landed = Object.keys(landings).some((id) => kept.includes(id))
+      ? { landings: Object.fromEntries(Object.entries(landings).filter(([id]) => kept.includes(id))) }
+      : {};
+    if (!horizon) return { ranked: kept, declined, wake: null, ...landed };
     let wake: number | null = null;
     for (const id of this.accountIds()) {
       if (id === exclude || ranked.includes(id) || (pool && !pool.includes(id))) continue;
@@ -2338,7 +2795,42 @@ export class Accounts {
       const at = Date.parse(verdict.until);
       if (Number.isFinite(at) && at > nowMs && at < until && (wake === null || at < wake)) wake = at;
     }
-    return { ranked: kept, declined, wake: wake === null ? null : new Date(wake).toISOString() };
+    return { ranked: kept, declined, wake: wake === null ? null : new Date(wake).toISOString(), ...landed };
+  }
+
+  /**
+   * May a spill land on `id` above `SPILL_LAND_MAX_PCT` (steady-console phase 27, #493)? Only
+   * when all three hold: no lane is live on it; its fullest live shared window reads under
+   * `ALERT_PCT`; and its weekly window resets at or before `until` — the end of the wall being
+   * left — or within the forecast lead of now (`usageForecastLeadHours`), so what it still holds
+   * would be lost at its reset. The run's floor and the cooldown still bind: the caller asks
+   * them after. The refusal names the condition that failed.
+   */
+  nearResetLanding(id: string, opts: { until?: number | null; nowMs?: number; leadHours?: number } = {}): NearResetLanding {
+    const nowMs = opts.nowMs ?? this.now();
+    let lanes = 0;
+    try { lanes = this.opts.liveSessions?.()[id] ?? 0; } catch { lanes = 0; }
+    if (lanes > 0) return { ok: false, why: `${lanes} ${lanes === 1 ? 'lane is' : 'lanes are'} live on it` };
+    const live = liveBuckets(this.poller.snapshot(id), nowMs);
+    const read = [live.five_hour?.utilization, live.seven_day?.utilization].filter((v): v is number => typeof v === 'number');
+    const fullest = read.length ? Math.max(...read) : null;
+    if (fullest === null) return { ok: false, why: 'its shared windows have no live reading' };
+    if (fullest >= ALERT_PCT) return { ok: false, why: `it reads ${Math.round(fullest)} %, at or over the ${ALERT_PCT} % a near-reset landing allows` };
+    const resets = live.seven_day ? Date.parse(live.seven_day.resetsAt) : Number.NaN;
+    if (!Number.isFinite(resets)) return { ok: false, why: 'its weekly window has no live reading' };
+    const leadMs = (opts.leadHours !== undefined ? opts.leadHours * 3_600_000 : undefined)
+      ?? this.opts.forecastLeadMs?.() ?? FORECAST_LEAD_HOURS * 3_600_000;
+    const until = opts.until ?? Number.NaN;
+    if ((Number.isFinite(until) && resets <= until) || resets - nowMs <= leadMs) {
+      return { ok: true, resetsAt: new Date(resets).toISOString() };
+    }
+    const hours = (ms: number) => `${Math.max(1, Math.round((ms - nowMs) / 3_600_000))} h`;
+    return {
+      ok: false,
+      why: Number.isFinite(until)
+        ? `its weekly window resets in ${hours(resets)}, after the wall it would take the work from ends (in ${hours(until)})`
+        : `its weekly window resets in ${hours(resets)}, not within the ${Math.round(leadMs / 3_600_000)} h forecast lead`,
+    };
   }
 
   /**
@@ -2478,6 +2970,9 @@ export class Accounts {
   private candidacy(id: string, family: string | undefined, nowMs: number):
     | { ok: false; why: string; until?: string }
     | { ok: true; tier: number; score: number; entitled: number } {
+    // A person said this console does not use it (steady-console phase 27, N-26).
+    const mark = this.notUsedOf(id);
+    if (mark) return { ok: false, why: 'a person marked it not used here' };
     // A login observed broken is no place to continue: the switch would
     // spend a session discovering what the registry already knows.
     const auth = this.auth.get(id);
@@ -2583,6 +3078,7 @@ export class Accounts {
     // is expected, and only a refused LIVE token is a sign-in verdict
     // (`usageUpdated`). A transport failure writes no verdict at all (#110).
     this.noteAuth(accountId, this.blobState(accountId, oauth));
+    this.noteLoginEnd(meta, oauth);
     if (!oauth) {
       return meta.kind === 'profile'
         ? { error: 'not signed in yet — finish `claude auth login` for this profile' }
@@ -2643,6 +3139,7 @@ export class Accounts {
     this.creditWatch(accountId);
     this.thresholds(accountId, usage);
     this.forecastWarnings(accountId, usage);
+    if (meta.outcome === 'ok') this.reading(accountId, usage);
     this.changed();
   }
 
@@ -2717,13 +3214,20 @@ function tokenDigest(token: string): string {
  * usage limit (the API accepted the credential and then counted), a spent cap
  * or turn budget; `skip` is everything that proves nothing either way.
  */
-export function probeVerdict(session: ProbeSession): { status: LearnedProbe['status']; reason: string; class?: CredentialClass } {
+export function probeVerdict(session: ProbeSession): {
+  status: LearnedProbe['status']; reason: string; class?: CredentialClass;
+  /** `fail` only: what the refusal stood on — the kind the API returned and its own sentence (#455). */
+  evidence?: CredentialEvidence;
+} {
   if (session.ending === 'spawn-failed') return { status: 'skip', reason: `the session could not start: ${session.error ?? 'no reason given'}` };
   if (session.ending === 'timeout') return { status: 'skip', reason: `the session did not answer: ${session.error ?? 'timed out'}` };
   const disposition = classify(session.signal);
   switch (disposition.kind) {
     case 'credential-refused':
-      return { status: 'fail', reason: disposition.reason, class: disposition.class };
+      return {
+        status: 'fail', reason: disposition.reason, class: disposition.class,
+        ...(disposition.evidence ? { evidence: disposition.evidence } : {}),
+      };
     case 'ok':
       return { status: 'ok', reason: 'a one-turn session under this account completed' };
     case 'wait-until':

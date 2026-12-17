@@ -35,9 +35,11 @@ const inbox = (facts: Record<string, unknown>): Item[] => buildInbox({ plans: []
 
 test('the fold map names every hand-built card once, each as a kind of the family', () => {
   assert.deepEqual(Object.keys(HUMAN_STEP_FOLDS).sort(), [
-    'approval', 'conflict', 'errand', 'gate', 'mcp-auth', 'person-check', 'plan-approval', 'protected-path', 'qa',
+    'account', 'approval', 'conflict', 'errand', 'gate', 'mcp-auth', 'person-check', 'plan-approval', 'protected-path', 'qa',
     'question', 'sign-in', 'stall', 'supervisor',
   ]);
+  // A retired or quarantined account (steady-console phase 27, #546) is a person's act on it.
+  assert.equal(HUMAN_STEP_FOLDS.account, 'operator-act');
   // Widened by control-tower phase 132 (#209): every row Your turn folds.
   assert.equal(HUMAN_STEP_FOLDS.errand, 'operator-act', 'a person errand is an operator act');
   assert.equal(HUMAN_STEP_FOLDS.approval, 'permission', 'the approval broker\'s ask is a permission item');
@@ -70,7 +72,8 @@ test('HF-1: a sign-in — the machine login and a console account — draws as c
     ?? rows.find((row) => row.humanStep?.openCommand);
   assert.equal(machine?.humanStep?.openCommand, 'claude auth login');
   assert.ok(machine?.humanStep?.offers.includes('terminal'));
-  assert.ok(rows.some((row) => row.humanStep?.title === 'Sign Work in'));
+  // One item per cause (steady-console phase 27, #546): the act is to sign it in AGAIN.
+  assert.ok(rows.some((row) => row.humanStep?.title === 'Sign Work in again'));
 });
 
 test('HF-2: an MCP sign-in draws as mcp-login — a server signed out, and one not finished being registered', () => {

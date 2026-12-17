@@ -29,14 +29,14 @@ import { homedir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 
 import { log } from '../log.ts';
-import { holdBinds } from '../fleet-hold.ts';
 import { ACCOUNT_HALT_KINDS, isPhaseHalt } from '../../shared/recovery-model.js';
+import { withdrawnReason } from '../../shared/orchestration-model.js';
 import { noteFirstTool } from '../../shared/phase-clocks.js';
 import { DEFAULT_QA_MAX_ROUNDS } from '../../shared/run-settings.js';
 import { policyAnsweredPayload, type ResolvedPolicy } from '../../shared/policy-model.js';
 import { policyForKey, policyForSituation } from './policy.ts';
 import { onShutdown, offShutdown, type ShutdownContext } from '../lifecycle.ts';
-import { run as engineRun, readMemoryBlock, readGateStatus, readLint, readText, runOutsidePool, type Board } from '../engine.ts';
+import { boardUnreadWhy, boardWordOf, run as engineRun, readMemoryBlock, readGateStatus, readLint, readText, runOutsidePool, type Board, type EngineExtra } from '../engine.ts';
 import { leaseAction } from './lease.ts';
 import { mcpDirective, skillDirective } from '../skills.ts';
 import { SCRIPTS_REF } from '../skill-copy.ts';
@@ -50,15 +50,16 @@ import {
   FREEZE_ESCALATE_MS, checkpointFrozenRecord, escalatePersistedFreeze, freezeVerdict,
   type PersistedEscalation,
 } from './freeze.ts';
-import { extractCommands, resolveLead, unresolvableLeads, verifyPhase } from './verify.ts';
+import { extractCommands, foldCommand, resolveLead, unresolvableLeads, verifyPhase } from './verify.ts';
+import type { UndeterminedRed } from './verify-ledger.ts';
 import { loadVerifyEnv, type VerifyEnv } from './verify-env.ts';
-import { knownEndOf, localNudgeAfterMs, mintWatchRef, ownBackgroundWork, probeSignature, unmintedReason, watchesDetachedJob } from './liveness.ts';
+import { knownEndOf, localNudgeAfterMs, mintWatchRef, ownBackgroundWork, ownLiveWork, probeSignature, unmintedReason, watchesDetachedJob } from './liveness.ts';
 import { sessionReaper } from './reap.ts';
 import {
   failureContext, resumeBrief, resumeInstruction, unblockBrief, type BriefFacts,
 } from './failure-context.ts';
 import {
-  applyEvent, awaitingBackground, evaluateStall, isDurableProgress, isProductiveEvent, livenessOf, newLaneSignals, noteWaitDenied,
+  applyEvent, awaitingBackground, endsSilentEpisode, evaluateStall, isDurableProgress, isProductiveEvent, livenessOf, newLaneSignals, noteWaitDenied,
   stallThresholds, type BackgroundTask, type LaneLiveness, type LaneSignals, type StallState, type StallThresholds,
 } from './liveness.ts';
 import { ingestRulings, rulingsFile, type Ruling } from './rulings.ts';
@@ -76,7 +77,7 @@ import { ownerClaimOf, type OwnerClaim } from '../../shared/situation-model.js';
 import { qaRungInstruction } from './qa-recover.ts';
 import type { ResumeCost, RungRecord, UsageDecisionAction, WaitBeside } from './state.ts';
 import type { AccountSessions } from '../sessions/registry.ts';
-import { ALERT_PCT, WALL_PCT, WARN_PCT } from '../../shared/ops-vocab.js';
+import { ALERT_PCT, WALL_PCT } from '../../shared/ops-vocab.js';
 import {
   childrenOf, consumeDeclaration, DECLARATION_CONSUMED_EVENT, loadRun, newRun, phaseRecord, prepareReboard, procIdentity, saveRun, saveRunSoon, pidAlive, processState, IN_FLIGHT, SETTLED, setRunState, waitClockOf,
   PHASE_IN_FLIGHT, RECONCILABLE, reconcileRecordsAgainstBoard, reopenRegressedRecords, resetStreak, streakSentence, mcpReasonText, resetForRetry, consoleStoppedNote,
@@ -85,9 +86,10 @@ import {
   type OnLimitPolicy, type PhaseOptions, type PhaseRecord, type PreflightWarning,
   type RunState, type PhaseStatus, type RunStatus, type VerifySummary, isSessionGone, mergeQaHistory,
   syncWaitClock, accountPool, type AccountChoice, retirePhaseHalt, owesVerification, THIS_CONSOLE,
+  onRetryStormPark,
 } from './state.ts';
 import { consumeOutcome, outcomeFileFor, outcomeFromStructured, readOutcome, reconcileOutcome, type PhaseOutcome } from './outcome.ts';
-import { liveRefs, pollableRefs, stillLiveRefs } from '../watch-refs.ts';
+import { declaredBackstop, liveRefs, pollableRefs, stillLiveRefs } from '../watch-refs.ts';
 import {
   boundedPlan, planDigest, planHoldOutcome, planTextFile, PLAN_HOLD_GRACE_MS,
   type PlanPresented, type PresentedPlan,
@@ -96,7 +98,8 @@ import { REF_WAIT_LOOK_AGAIN_MS, runBudgetFact, screenDeclaration, screenedField
 import { OWN_LOCK_WATCH_REFUSAL, UNDRIVEN_STATUSES } from '../../shared/run-lifecycle.js';
 import { consumeTasks, foldTasks, readTaskEvents, tasksFileFor } from './tasks.ts';
 import {
-  AdmissionAborted, autopilotOwner, isCappableBlocker, LEARNED_WALL_BUCKET, type Scheduler, type ScopeGrant,
+  AdmissionAborted, autopilotOwner, brakeReleaseOf, isCappableBlocker, LEARNED_WALL_BUCKET,
+  type BrakeReleaseReason, type BrakeReleaseSource, type Scheduler, type ScopeGrant,
 } from './scheduler.ts';
 import type { LeaveResult } from '../accounts/index.ts';
 import { RETRY_STORM_PARK_MS, STALL_NUDGE_GRACE_MS } from '../../shared/attention-model.js';
@@ -121,7 +124,9 @@ import { resumeCostWords } from './session-record.ts';
 import { CONTEXT_CHECKPOINT_FRACTION, CONTEXT_WRAPUP_FRACTION, contextStageFor, contextWindowOf, tokensLabel } from './usage.ts';
 import { compactionArm, DEFAULT_COMPACTION_WINDOW } from '../../shared/run-settings.js';
 import { RunnerAttempt } from './runner-attempt.ts';
+import { KEEPER_STATUSES } from './runner-loop.ts';
 import type { HaltExtra } from './runner-base.ts';
+import { keptLintLines } from './lint-siblings.ts';
 import {
   pairKey, probeMirrorGit, probeRunGit, sameGitFacts, type RunGitView,
 } from './worktree.ts';
@@ -184,6 +189,13 @@ function hoursAndMinutes(ms: number): string {
  * boot every child this console launches names (`THIS_CONSOLE`, phase 110).
  */
 const CONSOLE_STARTED_AT = THIS_CONSOLE.bootedAt;
+/**
+ * The name `otel/fold.ts` hands a rejected tool to the runner under, and how many
+ * such rejects a lane holds before the oldest is let go (steady-console phase 7,
+ * N-39). The literal is repeated rather than imported because the fold is Pro's.
+ */
+const OTEL_REJECT_HAND_OFF = 'otel.tool-rejected';
+const OTEL_REJECTS_HELD_MAX = 32;
 
 const USAGE_DECISION_ACTOR = Object.freeze({ by: 'runner', via: 'event', origin: 'run.usage-decision', remoteUser: null } as const);
 
@@ -547,7 +559,12 @@ export class Runner extends RunnerAttempt {
       // hint younger than the grace has not yet met the candidate pass that
       // places it (one-pool phase 24, #219: undriven fired 1–3 s before
       // `phase.serial-behind` on every wrap-up of two siblings sharing a scope).
-      const serial = record.serialBehind != null && this.lanes.has(record.serialBehind);
+      // …and so is serial behind a holder that KEEPS its lane (steady-console
+      // phase 14, #475): its uncommitted work, its job or its wrap-up holds the
+      // tree, and the holder's own clock or job moves it.
+      const holder = record.serialBehind != null ? state.phases[String(record.serialBehind)] : undefined;
+      const serial = record.serialBehind != null && (this.lanes.has(record.serialBehind)
+        || Boolean(holder?.keepsLane && KEEPER_STATUSES.includes(holder.status)));
       const hintFresh = Boolean(record.boardingHint)
         && this.now().getTime() - (Date.parse(record.boardingHint!.at) || 0) < UNDRIVEN_HINT_GRACE_MS;
       const driven = !(UNDRIVEN_STATUSES as readonly string[]).includes(record.status) || this.lanes.has(phase)
@@ -560,7 +577,12 @@ export class Runner extends RunnerAttempt {
         continue;
       }
       const situation = record.situation?.key ?? null;
-      const why = stamp?.deferred ? stamp.why
+      // A withdrawal is the whole reason (steady-console phase 22, #483): the
+      // candidates' filter skips the phase, so a hint or a press is swallowed.
+      const withdrawn = record.queueControl?.withdrawn;
+      const why = withdrawn
+        ? `${withdrawnReason(withdrawn)} — no candidate pass boards a withdrawn phase; Re-queue it on the Queue page`
+        : stamp?.deferred ? stamp.why
         : record.boardingHint
           ? `hinted ${record.boardingHint.rung} since ${record.boardingHint.at}, and no candidate pass of this run takes it`
         : record.status === 'queued'
@@ -729,9 +751,8 @@ export class Runner extends RunnerAttempt {
       // re-reads it — so dropping it costs the promptness and nothing else,
       // and the thaw's poll supplies that back. Gated at FIRE time, so no
       // clock has to be rewound and the park is not rewritten.
-      let frozen: { by?: string; plans?: readonly string[] } | null | undefined;
-      try { frozen = this.deps.fleetHold?.(); } catch { frozen = null; }
-      if (frozen && holdBinds(frozen, this.state?.slug)) {
+      const frozen = this.fleetFrozen('paperwork');
+      if (frozen) {
         log.info('runner.park-poke-frozen', { slug: this.state?.slug ?? null, phase, by: frozen.by ?? null });
         return;
       }
@@ -967,7 +988,14 @@ export class Runner extends RunnerAttempt {
     if (lane.leaseBusy || !lane.leaseTimer) return;
     lane.leaseBusy = true;
     try {
-      const tokens = lane.grant?.scope ?? await this.scopeFor(lane.phase);
+      // What the lane HOLDS, never only what it was admitted on (#489): the
+      // claim below rewrites the lock's `scope=` line, and re-claiming with the
+      // grant silently undid every scope the session had claimed for itself —
+      // each ten minutes, the lock read narrower than the work, and admission
+      // and `conflicts` trusted it. `heldScopeOf` is the grant ∪ the lock's own
+      // scope, read live; it only ever widens.
+      const admitted = lane.grant?.scope ?? await this.scopeFor(lane.phase);
+      const tokens = this.heldScopeOf(lane.phase, admitted) ?? admitted;
       const scope = formatScope(tokens);
       // The session id rides along when the record knows it, so the refreshed
       // lock keeps naming the session the registry answers presence for (a
@@ -1101,6 +1129,76 @@ export class Runner extends RunnerAttempt {
    * not silently rewritten. Deny halts, which is what Retry was pretending to
    * offer. Returns false when the run must stop.
    */
+  /**
+   * Reds nothing can tell apart (steady-console phase 17, #566, #693): each
+   * named no failing test, its baseline line was red too, and the two reds are
+   * not the same red whole — another exit code, another tail. ONE card puts
+   * both tails to a person through the approval broker: Allow — they came with
+   * the base tree, inherited by that person, and the phase goes on; Deny —
+   * they are the phase's own, and it re-opens. Unanswered, the phase parks
+   * `awaiting-person` with the question standing, as `askHuman`'s card does.
+   * `Person-check: allow` answers prose checks, never this: a red is not prose.
+   * Null when the phase parked or halted.
+   */
+  protected async askUndetermined(
+    phase: number, reds: readonly UndeterminedRed[],
+  ): Promise<{ inherited: boolean; by: string } | null> {
+    const state = this.state!;
+    const record = phaseRecord(state, phase);
+    const { approvals } = this.deps;
+    const line = (red: UndeterminedRed): string => foldCommand(red.command).slice(0, 200);
+    const count = reds.length === 1 ? 'one red line' : `${reds.length} red lines`;
+    record.status = 'awaiting-verification';
+    this.record('phase.verify-undetermined', {
+      reds: reds.map((red) => ({
+        command: line(red), ...(red.chain ? { chain: foldCommand(red.chain).slice(0, 200) } : {}),
+        code: red.code, before: red.before.code,
+      })),
+    }, phase);
+    this.emit('phase', { phase, status: 'awaiting-verification', notRun: 0 });
+    this.persist();
+    if (!approvals) {
+      record.note = `${count} named no failing test and differ from the baseline's red, and this console has no `
+        + 'approval broker to ask a person with.';
+      this.halt(`phase ${phase} needs a person to say whether ${count} came with its base tree, and there is no way to ask`, phase, 'needs-human');
+      return null;
+    }
+    const { approval, decided } = approvals.request({
+      runId: state.id,
+      slug: state.slug,
+      phase,
+      kind: 'verify',
+      title: `Phase ${phase}: did ${reds.length === 1 ? 'this red' : `these ${reds.length} reds`} come with the base tree?`,
+      detail: `${count[0]!.toUpperCase()}${count.slice(1)} named no failing test, and the baseline's red on the same line `
+        + 'differs — another exit code or another output — so no machine can say whose it is. Allow: it came with the base '
+        + "tree, inherited and charged to nobody, and the phase goes on. Deny: it is this phase's own, and the phase re-opens.",
+      evidence: reds.flatMap((red, index) => {
+        const name = reds.length === 1 ? '' : ` ${index + 1}`;
+        return [
+          { label: `Red${name} now — \`${line(red)}\` exited ${red.code ?? 'without a code'}`, body: red.tail || '(no output)' },
+          { label: `Red${name} on the base tree — exited ${red.before.code}`, body: red.before.tail || '(no output)' },
+        ];
+      }),
+    }, this.deps.verifyAnswerMs ?? VERIFY_ANSWER_MS);
+    this.enterPersonWait(phase, { id: approval.id, until: approval.expiresAt, on: `phase ${phase} verification card` });
+    const outcome = await decided;
+    this.leavePersonWait(approval.id);
+    this.record('phase.human-verified', {
+      decision: outcome.decision, by: outcome.by, reason: outcome.reason, undetermined: reds.length,
+    }, phase);
+    if (outcome.by === 'timeout' || outcome.by === 'run ended') {
+      record.status = 'parked';
+      record.note = `${count} could not be told from the baseline's red and the card `
+        + `${outcome.by === 'timeout' ? 'went unanswered' : 'was still up when the run ended'} — answer it on the phase page, then Retry.`;
+      record.endedAt = new Date().toISOString();
+      this.record('phase.verify-unanswered', { by: outcome.by, undetermined: reds.length }, phase);
+      this.emit('phase', { phase, status: 'parked', note: record.note });
+      this.park(`phase ${phase}'s verification card went unanswered: ${count} only a person can attribute`, phase, 'awaiting-person');
+      return null;
+    }
+    return { inherited: outcome.decision === 'allow', by: outcome.by };
+  }
+
   protected async askHuman(
     phase: number, verification: VerifySummary,
     // The entries that are genuinely QUESTIONS — `confirm()` filters out the
@@ -1413,7 +1511,11 @@ export class Runner extends RunnerAttempt {
     // healing opt-in, the caps and the same-rung-once rule, none of which a
     // wait spends: the phase parks `waiting` (`parkWaiting` — phase 45's budget,
     // phase 50's window) and its landing or its window resumes its own session.
-    if (situation.key === 'blocked-declared:external' && await this.pollParkDeclared(record)) return false;
+    // …and a declared LOCK block naming the holder's lock is the same wait
+    // (steady-console phase 8, #552): parked on that `lock:` ref, never queued
+    // into a fresh session that meets the same block.
+    if ((situation.key === 'blocked-declared:external' || situation.key === 'blocked-declared:lock')
+      && await this.pollParkDeclared(record)) return false;
     // The ladder is the run's healing opt-in (the launch dialog's "heal halts"
     // switch, on by default), with ONE exemption: a never-started phase
     // boarding fresh is not healing, it is the run doing its job — and it is
@@ -1586,7 +1688,8 @@ export class Runner extends RunnerAttempt {
       && was.remaining.join(',') === remaining.join(','));
     record.undriven = {
       since: record.undriven?.since ?? now,
-      board: board.states[phase] ?? 'unknown',
+      // `unreadable` when the board gave no word, never `unknown` (steady-console phase 3, #522's sweep).
+      board: boardWordOf(board, phase),
       situation: situation.key,
       why: deferredWhy(next),
       deferred: { at: same ? was!.at : now, situation: situation.key, next, remaining, reason: mine.reason },
@@ -2585,12 +2688,29 @@ export class Runner extends RunnerAttempt {
           : { prompt: `${engineText}\n\n${unblockBrief(facts)}`, brief };
       case 'continue':
         return { prompt: resumeBrief(facts, hint.instruction ?? resumeInstruction(facts)), brief, resume, ...(vetted ? { vetted } : {}) };
-      case 'closeout':
+      case 'closeout': {
+        // No closeout prompt from a board nobody read (steady-console phase 3,
+        // #522's sweep): it tells the session the board "still reads" a word
+        // that was never read — that its handoff was never written. The board
+        // is read once more; still unreadable, the session is resumed with the
+        // resume brief, which claims nothing about the board, and says why.
+        let read = board;
+        if (boardWordOf(read, phase) === 'unreadable') read = await this.board();
+        if (boardWordOf(read, phase) === 'unreadable') {
+          const reason = `the board could not be read (${boardUnreadWhy(read)}) — the session is resumed with the resume brief, `
+            + 'not the closeout prompt, which would name a board word nobody read';
+          this.record('phase.brief-degraded', { asked: 'closeout', reason, board: 'unreadable' }, phase);
+          return {
+            prompt: resumeBrief(facts, hint.instruction ?? resumeInstruction(facts)),
+            brief: 'continue', resume, ...(vetted ? { vetted } : {}), degraded: reason,
+          };
+        }
         return {
-          prompt: closeoutPrompt(state.slug, phase, board.states[phase] ?? 'unknown',
+          prompt: closeoutPrompt(state.slug, phase, boardWordOf(read, phase),
             state.gitMode === 'new-branch' ? `pe/${state.slug}` : undefined),
           brief, resume, ...(vetted ? { vetted } : {}), maxTurns: CLOSEOUT_MAX_TURNS,
         };
+      }
     }
   }
 
@@ -2876,6 +2996,7 @@ export class Runner extends RunnerAttempt {
     for (const lane of this.lanes.values()) this.clearLeaseTimer(lane);
     for (const phase of [...this.parkPokes.keys()]) this.clearParkPoke(phase);
     for (const phase of [...this.wallProbes.keys()]) this.clearWallProbe(phase);
+    this.dropStormProbes();
     this.clearLadderRecheck();
   }
 
@@ -2932,6 +3053,12 @@ export class Runner extends RunnerAttempt {
     // `needs-you` row and a lane ranked as if something had broken. Nothing
     // had — the silence IS the feature.
     lane.signals.frozen = Boolean(lane.frozen);
+    // …and on a person's: a tool approval, a relayed question in its window, a
+    // verification card (steady-console phase 15, N-37). The session is held on
+    // the card; the watchdog stands down until it comes down.
+    const person = this.personCardsOn(lane.phase);
+    if (person) lane.signals.awaitingPerson = person;
+    else delete lane.signals.awaitingPerson;
 
     if (lane.gitAt === undefined || now - lane.gitAt >= LIVENESS_GIT_EVERY_MS) {
       lane.gitAt = now;
@@ -3058,8 +3185,13 @@ export class Runner extends RunnerAttempt {
       // cleared and returned got no second line however long the gap.
       delete lane.localNudgeRefused;
       delete lane.automaticParkDeclined;
+      // Why, when the console knows (steady-console phase 15): the wait's own
+      // condition came true (#523), or a person's card stood the lane down (N-37).
+      const why = before?.signal === 'external-wait' && lane.signals.landedAt === now ? 'landed'
+        : lane.signals.awaitingPerson ? 'awaiting-person' : null;
       this.record('phase.liveness', {
         cleared: before?.signal ?? null,
+        ...(why ? { reason: why } : {}),
         turnsSinceLastTool: lane.signals.turnsSinceLastTool,
         commitsSinceStart: lane.signals.commitsSinceStart,
         treeDirty: lane.signals.treeDirty,
@@ -3290,9 +3422,19 @@ export class Runner extends RunnerAttempt {
    * event arrived, because nothing else clears that field and the arm outranks
    * `blocked-declared`. One phase's wall is not the account's.
    *
-   * `parkedUntil` is the CLI's reported reset when there is one; for
-   * `overloaded` there is no window to report, and ten minutes is the shortest
-   * wait that is worth a resume rather than a spin.
+   * `parkedUntil` is the CLI's reported reset ONLY for a usage wall
+   * (steady-console phase 10, #530): a `rate_limit` retry, or the run's last
+   * `limits` event `rejected`. `state.limits.resetsAt` is whatever that event
+   * carried, often the seven-day window's, and it used to be the clock for
+   * every storm: on 2026-11-02 a network outage (`unknown`, no HTTP status)
+   * parked two booting phases until a reset six days out, on an account at 20 %
+   * of its week. Any other storm — an outage, `overloaded`, a 5xx — parks
+   * `RETRY_STORM_PARK_MS`, the shortest wait worth a resume rather than a spin,
+   * in words that never say the window resets (they would make the classifier
+   * read a usage wall that is not there). Such a park listens to the
+   * connectivity probe and is released the moment it hears the API again
+   * (`releaseRetryStorm`); a storm with no HTTP response at all IS an outage,
+   * so it reports one to the probe, which then looks every minute.
    */
   private retryStormRemedy(lane: Lane, stall: StallState, now: number): void {
     const state = this.state;
@@ -3349,13 +3491,18 @@ export class Runner extends RunnerAttempt {
     if (remedy.retryParkedAt) return;
 
     const resetsAt = state.limits?.resetsAt;
-    // The CLI reports it in epoch SECONDS. `overloaded` is capacity, which has
-    // no window to report at all, so it gets a short fixed one instead.
-    const wall = typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt * 1000 > now
+    // A usage wall, by the CLI's own word (#530) — the only storm the window's
+    // reset is a clock for. The live wall reads the same two category words.
+    const usageWall = category === 'rate_limit' || category === 'rate_limit_error'
+      || state.limits?.status === 'rejected';
+    // The CLI reports the reset in epoch SECONDS.
+    const reset = usageWall && typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt * 1000 > now
       ? resetsAt * 1000
-      : now + RETRY_STORM_PARK_MS;
-    const until = new Date(wall).toISOString();
+      : null;
+    const until = new Date(reset ?? now + RETRY_STORM_PARK_MS).toISOString();
+    const errorStatus = lane.signals.lastRetryStatus;
     remedy.retryParkedAt = new Date(now).toISOString();
+    remedy.retryParkUntil = until;
     // The classifier is steered through the PHASE's note, not through a
     // fabricated run-level `limits.status`.
     //
@@ -3369,9 +3516,9 @@ export class Runner extends RunnerAttempt {
     // wall is not the account's.
     //
     // `USAGE_RE` (`runner/situation.ts`) reads the note, and "the window resets"
-    // is the phrase it matches — true of BOTH walls, which the alternatives are
-    // not: "rate limited" is false of a 529 and "usage limit" is false of
-    // capacity. The park's window is a real window and it really does reset.
+    // is the phrase it matches. It is said of a usage wall only (#530): of an
+    // outage or of capacity it was false, and it made the classifier read a
+    // usage wall on an account with most of its window left.
     const why = `nothing but API retries${category ? ` (${category})` : ''} — ${stall.detail}`;
     // The checkpoint FIRST, and the park written over what it leaves behind.
     //
@@ -3389,22 +3536,92 @@ export class Runner extends RunnerAttempt {
     record.status = 'waiting';
     record.parkedUntil = until;
     syncWaitClock(this.state!);
-    record.parkReason = `${why}. Waiting until ${until}, when the window resets.`;
+    record.parkReason = usageWall
+      ? `${why}. Waiting until ${until}, when the window resets.`
+      : `${why}. Parked ${Math.round(RETRY_STORM_PARK_MS / 60_000)} minutes, until ${until}: no usage wall was `
+        + 'reported, so this is the network or the API\'s capacity, not the account\'s quota. It boards again '
+        + 'then, or sooner the moment the API answers.';
     record.note = record.parkReason;
     // When this park began, on its own field — not `endedAt`, which meant three
     // things (WAI-4). It is the console's park, not a declared wait: it writes
     // no declaration, spends nothing from the wait budget, and boards again with
     // the engine's own prompt rather than "the wait window you declared".
-    record.parkedFrom = new Date(now).toISOString();
+    record.parkedFrom = remedy.retryParkedAt;
     delete record.stall;
+    // The outage's own end (#530). Listening BEFORE the probe is told, so no
+    // answer can land unheard (`waitOutOutage`'s order). A usage wall is no
+    // outage's to release: only its window reopens it.
+    const probe = usageWall ? null : this.connectivityProbe();
+    let heard: 'armed' | 'listening' | undefined;
+    if (probe) {
+      this.dropStormProbes(phase);
+      this.stormProbes.set(phase, probe.onRecovered(() => { this.releaseRetryStorm(phase, 'probe'); }));
+      if (errorStatus === null) probe.noteUnreachable();
+      heard = errorStatus === null ? 'armed' : 'listening';
+    }
     this.record('phase.retry-storm-parked', {
       until, detail: stall.detail, since: stall.since, attempt, category: category ?? null,
       resetsAt: typeof resetsAt === 'number' ? resetsAt : null,
+      clock: reset !== null ? 'reset' : 'fixed',
+      ...(errorStatus !== undefined ? { errorStatus } : {}),
+      ...(heard ? { probe: heard } : {}),
     }, phase);
     this.emit('watchdog', { phase, action: 'retry-parked', attempt, until, detail: stall.detail });
     this.emit('phase', { phase, status: 'waiting', note: record.parkReason, parkedUntil: until });
     this.armParkPoke(phase, until);
     this.persist();
+  }
+
+  /**
+   * Release a retry-storm park, once (steady-console phase 10, #530), journalled
+   * `phase.retry-storm-released {by}`:
+   *
+   *  - `probe` — the connectivity probe heard the API again. The park's clock
+   *    and the run's are brought to now, the wall-lift's shape (`rereadWalls`):
+   *    a live loop is poked, and a run settled `waiting` is resumed by the
+   *    service from its clock, re-armed off the `run` emit. Never for a run a
+   *    person paused, stopped or halted — the clock would resume it.
+   *  - `clock` — its time ran out and the loop is boarding it; only said.
+   *
+   * Only while the park stands (`onRetryStormPark`): a phase a person retried,
+   * a park since replaced or a phase that boarded again is not this release's.
+   * Answers whether it released.
+   */
+  protected releaseRetryStorm(phase: number, by: 'probe' | 'clock'): boolean {
+    const state = this.state;
+    const record = state?.phases[String(phase)];
+    const remedy = record?.stallRemedy;
+    if (!state || !record || !remedy || !onRetryStormPark(record) || remedy.retryReleased) return false;
+    if (by === 'probe' && (state.halt || state.pause
+      || !(state.status === 'running' || state.status === 'queued' || state.status === 'waiting'))) return false;
+    this.dropStormProbes(phase);
+    const now = this.now().getTime();
+    const at = new Date(now).toISOString();
+    const was = record.parkedUntil!;
+    remedy.retryReleased = { at, by, was };
+    const parkedAt = remedy.retryParkedAt ?? null;
+    this.record('phase.retry-storm-released', {
+      by, until: was, parkedAt, heldMs: parkedAt ? Math.max(0, now - Date.parse(parkedAt)) : null,
+    }, phase);
+    if (by === 'clock') return true;
+    record.parkedUntil = at;
+    remedy.retryParkUntil = at;
+    syncWaitClock(state);
+    record.parkReason = `${record.parkReason ?? 'nothing but API retries'} Released at ${at}: the API answers again.`;
+    record.note = record.parkReason;
+    this.emit('phase', { phase, status: 'waiting', note: record.parkReason, parkedUntil: at });
+    this.armParkPoke(phase, at);
+    this.deps.scheduler?.poll();
+    this.persist();
+    this.emit('run', { state });
+    return true;
+  }
+
+  protected dropStormProbes(phase?: number): void {
+    for (const key of phase === undefined ? [...this.stormProbes.keys()] : [phase]) {
+      this.stormProbes.get(key)?.();
+      this.stormProbes.delete(key);
+    }
   }
 
   /**
@@ -3620,6 +3837,11 @@ export class Runner extends RunnerAttempt {
     const nudges = record.stallRemedy?.localNudges ?? 0;
     const openedAt = Date.parse(stall.since);
     const age = Number.isFinite(openedAt) ? now - openedAt : 0;
+    // A nudge per WAIT (steady-console phase 15, N-12), never one per record:
+    // zarekar P5's one nudge went on an earlier wait, so the 45-minute wait on
+    // its QA sentinel was told nothing before its checkpoint.
+    const nudgedAt = Date.parse(record.stallRemedy?.localNudgedAt ?? '');
+    const nudgedThisWait = Number.isFinite(nudgedAt) && Number.isFinite(openedAt) && nudgedAt >= openedAt;
 
     // Rung 2 — it is still inside the turn well past the local budget. At that
     // point the distinction has stopped paying: park it like any other wait,
@@ -3633,11 +3855,32 @@ export class Runner extends RunnerAttempt {
     // `silent`, so the silent ladder could not rescue it either. That lane
     // parked at five minutes BEFORE this split existed and would have waited
     // for ever after it. The budget is the session's, not the nudge's.
+    //
+    // …but the local budget alone never ends a session whose OWN work is alive
+    // (steady-console phase 15, N-12): an agent it started, a background Bash
+    // that works rather than waits, a pid it announced. The checkpoint would
+    // end that work with the session's group — zarekar P5 lost its QA agent so.
+    // The session is told once in this wait, the keep is journalled once, and
+    // the card stays (`overBudget`) for a person; the tick after the last of it
+    // ends, the park applies as before.
     if (age >= thresholds.stallLocalJobMs) {
-      this.externalWaitPark(lane, stall, thresholds);
+      const work = ownLiveWork(lane.signals, (pid) => pidAlive(pid));
+      if (!work.tasks.length && !work.pids.length) {
+        this.externalWaitPark(lane, stall, thresholds);
+        return;
+      }
+      if (lane.ownWorkKeptFor !== stall.since) {
+        lane.ownWorkKeptFor = stall.since;
+        this.record('phase.own-work-kept', {
+          detail: stall.detail, since: stall.since, ageMs: age,
+          tasks: work.tasks.map((task) => task.description ?? task.id), pids: work.pids,
+          thresholdMs: thresholds.stallLocalJobMs,
+        }, phase);
+      }
+      if (nudgedThisWait) return;
+    } else if (nudgedThisWait) {
       return;
     }
-    if (nudges) return;
     // …and not before the window the wait procedure itself grants this session
     // on its own job. The `external-wait` signal opens at `stallExternalWaitMs`
     // (5 min by default); rule 3 allows one foreground call per TEN. Nudging in
@@ -3740,6 +3983,9 @@ export class Runner extends RunnerAttempt {
    * later and pushed an URGENT card about a phase that had finished.
    */
   protected endLaneStall(phase: number): void {
+    // Both lane ends call this just before `lanes.delete`, which is the one
+    // moment the held OpenTelemetry rejects can still be read (N-39).
+    this.settleOtelRejects(phase);
     const state = this.state;
     const record = state?.phases[String(phase)];
     const lane = this.lanes.get(phase);
@@ -4028,8 +4274,51 @@ export class Runner extends RunnerAttempt {
    */
   noteOtelEvent(phase: number | null, event: string, data: Record<string, unknown>): void {
     const at = phase ?? this.state?.activePhase ?? null;
-    if (at === null || !/^phase\.otel-/.test(event)) return;
+    if (at === null) return;
+    // A rejected tool is the reason of a denial, not a line (steady-console
+    // phase 7, N-39, #617): held on the lane until the stream's or the result's
+    // denial claims it; `settleOtelRejects` writes what nothing claimed.
+    if (event === OTEL_REJECT_HAND_OFF) {
+      const tool = typeof data.tool === 'string' && data.tool ? data.tool : 'tool';
+      const source = typeof data.source === 'string' && data.source ? data.source : 'unknown';
+      const lane = this.lanes.get(at);
+      // A lane already gone: the export arrives in batches and can land after
+      // its session ended, so nothing is left to claim it — it is the line.
+      if (!lane) { this.recordOtelDenial(at, tool, source, this.now().toISOString()); return; }
+      const ahead = lane.deniedAhead?.get(tool) ?? 0;
+      if (ahead > 0) { lane.deniedAhead!.set(tool, ahead - 1); return; }
+      const held = lane.otelRejects ??= [];
+      held.push({ tool, source, at: this.now().toISOString() });
+      if (held.length > OTEL_REJECTS_HELD_MAX) held.shift();
+      return;
+    }
+    if (!/^phase\.otel-/.test(event)) return;
     this.record(event, data, at);
+  }
+
+  /**
+   * The line for a reject nothing claimed: `source: otel`, the reject's own
+   * source as the reason, and the moment it arrived as its `at` — not the
+   * lane's end that wrote it (N-33).
+   */
+  private recordOtelDenial(phase: number, tool: string, reason: string, at?: string): void {
+    this.record('phase.permission-denied', { tool, source: 'otel', reason, reasonType: 'otel', ...(at ? { at } : {}) }, phase);
+  }
+
+  /** Take the oldest held reject for `tool` off the lane, or null. */
+  private claimOtelReject(phase: number, tool: string): { tool: string; source: string; at?: string } | null {
+    const held = this.lanes.get(phase)?.otelRejects;
+    const at = held ? held.findIndex((entry) => entry.tool === tool) : -1;
+    return held && at >= 0 ? held.splice(at, 1)[0]! : null;
+  }
+
+  /** The lane's end: every held reject no denial claimed is written, once (steady-console phase 7, N-39). */
+  protected settleOtelRejects(phase: number): void {
+    const lane = this.lanes.get(phase);
+    const held = lane?.otelRejects;
+    if (!lane || !held?.length) return;
+    lane.otelRejects = [];
+    for (const entry of held) this.recordOtelDenial(phase, entry.tool, entry.source, entry.at);
   }
 
   /**
@@ -4254,9 +4543,13 @@ export class Runner extends RunnerAttempt {
       .filter((r) => !asked || asked.has(r.phase));
     if (!waiting.length && !onRefs.length) return false;
     const refs = [...new Set(onRefs.flatMap((r) => stillLiveRefs(r).map((target) => target.ref)))];
-    const soonest = waiting.length
-      ? [...waiting].map((r) => r.parkedUntil!).sort()[0]!
-      : new Date(Date.parse(nowIso) + REF_WAIT_LOOK_AGAIN_MS).toISOString();
+    // …and a wait on refs alone whose declaration names a `date:` backstop
+    // still ahead wakes the run there (steady-console phase 3, #540) — the
+    // clock `soonestWaitingClock` gives a run that parks beside it.
+    const backstops = onRefs.map((r) => declaredBackstop(r, Date.parse(nowIso)))
+      .filter((clock): clock is string => Boolean(clock));
+    const soonest = [...waiting.map((r) => r.parkedUntil!), ...backstops].sort()[0]
+      ?? new Date(Date.parse(nowIso) + REF_WAIT_LOOK_AGAIN_MS).toISOString();
     const all = [...waiting, ...onRefs];
     const names = all.map((r) => r.phase).sort((a, b) => a - b).join(', ');
     state.stoppedBy = 'system';
@@ -4268,7 +4561,8 @@ export class Runner extends RunnerAttempt {
       + `${names} parked (${all.map((r) => r.parkReason).filter(Boolean).join('; ') || 'declared waits'}); `
       + (waiting.length
         ? `resumes at ${soonest}${refs.length ? `, or when ${refs.join(' or ')} lands` : ''}.`
-        : `resumes when ${refs.join(' or ')} lands — its wait budget is spent, so the ref is its clock.`)
+        : `resumes when ${refs.join(' or ')} lands — its wait budget is spent, so the ref is its clock`
+          + `${backstops.length ? `, and its backstop ${soonest} brings it up` : ''}.`)
       // The stop a sibling phase ended on stands beside the wait (#53): its
       // errand is its own phase's, and the run says so rather than hiding it.
       + (beside ? ` Meanwhile phase ${beside.phase} stopped and stands as it is: ${beside.reason}` : '');
@@ -4295,15 +4589,17 @@ export class Runner extends RunnerAttempt {
     return engineRun(
       { scriptsDir: this.deps.scriptsDir, root: state.root, mcpServers: this.deps.mcpIds?.(), ...(skills ? { skills } : {}) },
       'phase-graph.sh', [state.slug, ...args],
-      undefined, env ? { env } : undefined,
+      // A runner read: the drive loop deciding what to run takes the next free
+      // slot ahead of every queued page read (steady-console phase 6, N-59).
+      undefined, { class: 'runner', ...(env ? { env } : {}) },
     );
   }
 
-  protected script(script: string, args: string[]) {
+  protected script(script: string, args: string[], extra: Pick<EngineExtra, 'retryTimeout'> = {}) {
     const state = this.state!;
     return engineRun(
       { scriptsDir: this.deps.scriptsDir, root: state.root, mcpServers: this.deps.mcpIds?.() },
-      script, args,
+      script, args, undefined, { class: 'runner', ...extra },
     );
   }
 
@@ -4379,12 +4675,63 @@ export class Runner extends RunnerAttempt {
     return this.lockMirrors;
   }
 
+  /**
+   * Wait until no lock mirror is in flight, at most `maxMs` — true when the
+   * chain settled. A mirror asked for while this waits joins the chain, so the
+   * wait follows the chain's tail rather than the one it found. Never throws:
+   * the chain swallows its own failures. What a red post-finish lint waits on
+   * before its second read (steady-console phase 4, #487): the console's own
+   * commit in the docs root, a moment the measured halts sat beside.
+   */
+  protected async lockMirrorsSettled(maxMs: number): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, maxMs);
+    for (;;) {
+      const tail = this.lockMirrors;
+      const left = deadline - Date.now();
+      if (left <= 0) return false;
+      let timer: NodeJS.Timeout | undefined;
+      const landed = await Promise.race([
+        tail.then(() => true),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), left); timer.unref?.(); }),
+      ]);
+      clearTimeout(timer);
+      if (!landed) return false;
+      if (this.lockMirrors === tail) return true;
+    }
+  }
+
+  /**
+   * The lane spoke, so its silent episode is over (steady-console phase 23,
+   * N-14): the card comes down at the output that ended it, with the line the
+   * tick's own clear writes and `reason: 'output'`. The latches that were per
+   * episode go with it, as they do there.
+   */
+  private endSilentEpisode(lane: Lane): void {
+    const record = phaseRecord(this.state!, lane.phase);
+    lane.signals.stall = null;
+    delete record.stall;
+    delete lane.localNudgeRefused;
+    delete lane.automaticParkDeclined;
+    record.liveness = livenessOf(lane.phase, lane.signals, stallThresholds(this.deps.stallThresholds?.()));
+    this.record('phase.liveness', {
+      cleared: 'silent', reason: 'output',
+      turnsSinceLastTool: lane.signals.turnsSinceLastTool,
+      commitsSinceStart: lane.signals.commitsSinceStart,
+      treeDirty: lane.signals.treeDirty,
+    }, lane.phase);
+    this.emit('liveness', { phase: lane.phase, liveness: record.liveness, stall: null, attempt: record.attempts ?? 0 });
+    this.persist();
+  }
+
   protected onStream(phase: number, event: StreamEvent): void {
     // Liveness first and unconditionally: every event is evidence the session
     // is alive, including the ones nothing below cares about.
     const lane = this.lanes.get(phase);
     if (lane) {
       applyEvent(lane.signals, event, this.now().getTime(), this.verifyEnv());
+      // A silent episode ends at the lane's first productive output, here and
+      // not at the next tick (steady-console phase 23, N-14).
+      if (this.state && endsSilentEpisode(lane.signals.stall ?? this.state.phases[String(phase)]?.stall, event)) this.endSilentEpisode(lane);
       // #28: the attempt window's first tool call — `timeToFirstToolMs`.
       if (event.kind === 'tool' && this.state) noteFirstTool(phaseRecord(this.state, phase), this.now().toISOString());
       // The moment the session became unreachable, and why (control-tower
@@ -4465,6 +4812,18 @@ export class Runner extends RunnerAttempt {
     // The session's reply to an operator's question, beside the question (TRS-6).
     if (event.kind === 'answer') this.noteAnswer(phase, event);
     if (event.kind === 'permission-denied') {
+      // The OpenTelemetry reject of the same tool, if one is held, is this
+      // denial's other witness (steady-console phase 7, N-39, #617): the stream
+      // already carries a reason, so the held one is consumed silently; the
+      // result carries none, so the reject's `source` becomes it.
+      const held = this.claimOtelReject(phase, event.tool);
+      const otelReason = !event.reason && held ? { reason: held.source, reasonType: 'otel' } : null;
+      // No reject yet: the one that follows is this line's witness, not a line.
+      const denyLane = this.lanes.get(phase);
+      if (!held && denyLane && (denyLane.deniedAhead?.size ?? 0) < OTEL_REJECTS_HELD_MAX) {
+        const ahead = (denyLane.deniedAhead ??= new Map<string, number>());
+        ahead.set(event.tool, (ahead.get(event.tool) ?? 0) + 1);
+      }
       this.record('phase.permission-denied', {
         tool: event.tool,
         source: event.source,
@@ -4472,12 +4831,27 @@ export class Runner extends RunnerAttempt {
         ...(event.target ? { target: event.target } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(event.reasonType ? { reasonType: event.reasonType } : {}),
+        ...(otelReason ?? {}),
+        // The denial's own time (steady-console phase 9, N-33, #611): a ledger
+        // denial is written at the turn's end, minutes after it happened; the
+        // line's `time` stays the write.
+        ...(event.at ? { at: event.at } : {}),
       }, phase);
       // …and the wall it is, on the lane's record (control-tower phase 135):
       // a tool outside the allow list, an MCP tool not granted, the CLI's copy
-      // of a deny rule — what a permission declaration then cites (G5).
-      const wall = wallOfCliDenial(event, this.now().toISOString());
+      // of a deny rule — what a permission declaration then cites (G5). Dated
+      // as its line is.
+      const wall = wallOfCliDenial(event, event.at ?? this.now().toISOString());
       if (wall) this.noteWall(phase, wall);
+    }
+    // A hook this console serves could not be reached (steady-console phase 9,
+    // #536): the CLI blocked the call for want of an answer. Journalled apart
+    // from every denial — never `phase.hook`'s `error` (the reader holds that
+    // back), never `phase.tool-refused`, `phase.permission-denied` or a wall.
+    if (event.kind === 'hook-transport') {
+      this.record('phase.hook-transport-error', {
+        tool: event.tool, hook: event.hook, error: event.error, toolUseId: event.toolUseId,
+      }, phase);
     }
     if (event.kind === 'tool-result' && event.refused) {
       this.record('phase.tool-refused', {
@@ -4485,6 +4859,17 @@ export class Runner extends RunnerAttempt {
         ...(event.target ? { target: event.target } : {}),
         detail: event.detail ?? '',
       }, phase);
+      // A refusal the stream never announced (#558): the words the session
+      // read are the wall's only witness until the turn's ledger, and the
+      // session may declare before the turn ends — so its wall is recorded
+      // now, as the denial's own would be. The ledger's denial, when it comes,
+      // is the same wall met again.
+      if (event.unannounced && event.tool) {
+        const wall = wallOfCliDenial({
+          tool: event.tool, ...(event.target ? { target: event.target } : {}), ...(event.detail ? { reason: event.detail } : {}),
+        }, event.at ?? this.now().toISOString());
+        if (wall) this.noteWall(phase, wall);
+      }
     }
 
     // The task channel, tailed on the events that mean a tool call finished or
@@ -4851,12 +5236,15 @@ export class Runner extends RunnerAttempt {
   }
 
   /**
-   * The brake's release rule, applied to every usage reading of the run's
-   * account: a reading of the brake's own window under `WARN_PCT` releases it
-   * (`below-warn`), and the first reading after its reset clears the lapsed
-   * entry (`reset` — the scheduler already stopped honouring it at the reset;
-   * this is where the run's journal learns so). A reading of ANOTHER window
-   * says nothing about this one and releases nothing.
+   * The brake's release rule (`brakeReleaseOf`, steady-console phase 10, #565),
+   * applied to every usage reading a session of the run reports: a reading of
+   * the brake's own window under `WARN_PCT` (`below-warn`), resetting before
+   * the brake's clock (`reset`) or `BRAKE_RELEASE_DROP_PCT` points under the
+   * reading that engaged it (`dropped`) releases it; the first reading after
+   * its clock clears the lapsed entry (`reset` — the scheduler already stopped
+   * honouring it; this is where the run's journal learns so). A reading of
+   * ANOTHER window says nothing about this one and releases nothing. The
+   * poller's and a refresh's readings take the same rule in the service.
    */
   private noteUsageReading(event: Extract<StreamEvent, { kind: 'limits' }>, account: string | undefined): void {
     const state = this.state;
@@ -4867,16 +5255,50 @@ export class Runner extends RunnerAttempt {
     const now = this.now().getTime();
     const engaged = scheduler.brakeOf(account);
     if (!engaged) {
-      const lapsed = scheduler.releaseBrake(account);
-      if (lapsed) this.record('run.usage-brake-released', { accountId, reason: 'reset', heldMs: now - lapsed.since });
+      const lapsed = scheduler.releaseBrake(account, { reason: 'reset', source: 'session' });
+      if (lapsed) this.record('run.usage-brake-released', { accountId, reason: 'reset', source: 'session', heldMs: now - lapsed.since });
       return;
     }
-    if (engaged.window && event.window && engaged.window !== event.window) return;
-    if (typeof event.utilizationPct !== 'number' || event.utilizationPct >= WARN_PCT) return;
-    scheduler.releaseBrake(account);
-    this.record('run.usage-brake-released', {
-      accountId, reason: 'below-warn', utilizationPct: event.utilizationPct, heldMs: now - engaged.since,
+    const reason = brakeReleaseOf(engaged, {
+      ...(event.window ? { window: event.window } : {}),
+      pct: event.utilizationPct ?? null,
+      resetsAt: typeof event.resetsAt === 'number' && Number.isFinite(event.resetsAt) ? event.resetsAt * 1000 : null,
+      at: now,
     });
+    if (!reason) return;
+    scheduler.releaseBrake(account, { reason, source: 'session' });
+    this.record('run.usage-brake-released', {
+      accountId, reason, source: 'session',
+      ...(typeof event.utilizationPct === 'number' ? { utilizationPct: event.utilizationPct } : {}),
+      heldMs: now - engaged.since,
+    });
+  }
+
+  /**
+   * A brake on `accountId` was released by a reading no session of this run
+   * made — the poller's or a person's refresh (steady-console phase 10, #565).
+   * Journalled `run.usage-brake-released {reason, source}` here when this run
+   * has a lane on that account or an entry queued for it — the run it held —
+   * and nowhere else. Answers whether it journalled.
+   */
+  noteBrakeReleased(
+    accountId: string, reason: BrakeReleaseReason, source: BrakeReleaseSource,
+    extra: { utilizationPct?: number; window?: string; heldMs?: number } = {},
+  ): boolean {
+    const state = this.state;
+    if (!state) return false;
+    const key = accountId || 'default';
+    const laneOn = [...this.lanes.values()].some((lane) => (lane.accountId ?? state.accountId ?? 'default') === key);
+    const entryOn = (this.deps.scheduler?.snapshot().entries ?? [])
+      .some((entry) => entry.runId === state.id && (entry.accountId ?? 'default') === key);
+    if (!laneOn && !entryOn) return false;
+    this.record('run.usage-brake-released', {
+      accountId: key, reason, source,
+      ...(extra.window ? { window: extra.window } : {}),
+      ...(typeof extra.utilizationPct === 'number' ? { utilizationPct: extra.utilizationPct } : {}),
+      ...(typeof extra.heldMs === 'number' ? { heldMs: extra.heldMs } : {}),
+    });
+    return true;
   }
 
   /**
@@ -5371,10 +5793,15 @@ export class Runner extends RunnerAttempt {
     const budget = kind === 'budget' && !capWall.reached ? runBudgetFact(state)
       : kind === 'failure-streak' ? streakFact(state, phase ?? null)
         : undefined;
+    // A red lint's problem lines (steady-console phase 4, #487): kept on the
+    // halt and its journal line, where the halt that only kept its summary
+    // left the operator to find them by re-running a lint that read clean.
+    const issues = extra.issues?.length ? keptLintLines(extra.issues) : undefined;
     state.halt = {
       at: new Date().toISOString(), reason, phase, kind, ...(accounts ? { accounts } : {}),
       // What a credential refusal stood on (#57): the halt card says why.
       ...(extra.evidence ? { evidence: extra.evidence } : {}),
+      ...(issues ? { issues } : {}),
       ...(budget ? { budget } : {}),
     };
     // Wake any lane sleeping on a retry backoff or a usage window: each
@@ -5389,7 +5816,9 @@ export class Runner extends RunnerAttempt {
     // One field the console can always read for "why did this stop", whichever
     // of the several endings it was.
     state.finishedReason = reason;
-    this.record('run.halt', { reason, phase, kind, ...(extra.evidence ? { evidence: extra.evidence } : {}) });
+    this.record('run.halt', {
+      reason, phase, kind, ...(extra.evidence ? { evidence: extra.evidence } : {}), ...(issues ? { issues } : {}),
+    });
     if (budget) this.emit('budget', { phase: phase ?? null, state: 'spent', fact: budget });
     // A halt drains the siblings, so its queue is cancelled with it. Issue #6
     // asked this of `halting` in the same breath as `pausing`, and for the same
@@ -5483,6 +5912,49 @@ export class Runner extends RunnerAttempt {
   }
 
   /**
+   * Every phase WAITING IN THE QUEUE as the console goes away is stamped to be
+   * put back in it (steady-console phase 3, #553) — persisted by the checkpoint
+   * itself, because the queue's own withdrawal (`phase.queue-closed` withdrawn,
+   * `stop`) races the exit and the boot used to find a `queued` record it could
+   * only call `pending`: a landing that had been boarding sat unboarded behind
+   * an in-progress board until the next watch pass, and the run parked
+   * "nothing is ready" over it for a minute. What the boarding WAS rides on the
+   * stamp; a recovery waiting in the queue leaves its own words as a hint,
+   * since nothing else on the record says what it was going to do.
+   */
+  protected stampRequeues(intent: string): number[] {
+    const state = this.state;
+    if (!state) return [];
+    const at = this.now().toISOString();
+    const stamped: number[] = [];
+    for (const record of Object.values(state.phases)) {
+      if (!record.queuedAt || this.lanes.get(record.phase)?.pid != null) continue;
+      const recovery = this.recoveryQueued?.phase === record.phase ? this.recoveryQueued.options : null;
+      const session = record.sessionId ?? record.resumeSessionId;
+      if (recovery && !record.boardingHint && session && (recovery.mode === 'resume' || recovery.mode === 'closeout')) {
+        record.boardingHint = {
+          situation: record.situation?.key ?? 'readopt',
+          rung: recovery.mode === 'resume' ? 'resume-own-session' : 'closeout-own-session',
+          brief: recovery.mode === 'resume' ? 'continue' : 'closeout',
+          sessionId: session,
+          ...(recovery.instruction ? { instruction: recovery.instruction } : {}),
+          at, by: 'boot-readopt',
+        };
+      }
+      const endingPark = Boolean(record.declared?.landed)
+        || (Boolean(record.parkedUntil) && Date.parse(record.parkedUntil!) <= Date.parse(at));
+      record.requeue = {
+        at, intent,
+        as: record.boardingHint ? (recovery ? 'recovery' : 'hint') : endingPark ? 'park' : 'ready',
+        ...(record.queueSince ? { since: record.queueSince } : {}),
+        ...(record.queueReserving ? { reserving: true as const } : {}),
+      };
+      stamped.push(record.phase);
+    }
+    return stamped;
+  }
+
+  /**
    * Shutdown: write the checkpoint and let the child settle. The console's
    * shutdown budget is generous for exactly this reason — a phase killed
    * halfway through leaves a repo nobody can reason about.
@@ -5504,9 +5976,11 @@ export class Runner extends RunnerAttempt {
       return { phase, pid: lane?.pid ?? null, sessionId: this.state?.phases[String(phase)]?.sessionId ?? null };
     });
     const clock = waitClockOf(this.state) ?? null;
+    const requeue = this.stampRequeues(intent);
     this.record('run.console-shutdown', {
       pids: lanes.map((lane) => lane.pid).filter(Boolean),
       phases: this.livePhases(),
+      ...(requeue.length ? { requeue } : {}),
       intent,
       ...(context?.reason ? { reason: context.reason } : {}),
       ...(context?.mode ? { mode: context.mode } : {}),
@@ -5516,7 +5990,9 @@ export class Runner extends RunnerAttempt {
       waitUntil: clock,
       discards: clock ? `the wait clock due ${clock}` : null,
     });
-    this.persist();
+    // Durably, now (#553): the process exits behind this line, and a
+    // debounced save is a save the exit can beat — the requeue stamp with it.
+    this.persistNow();
     if (!this.livePhases().length && !this.childPid) return;
     this.shuttingDown = true;
 

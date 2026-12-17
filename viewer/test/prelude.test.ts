@@ -22,7 +22,7 @@ import { MANIFEST_BLOCKING } from '../shared/policy-model.js';
 import {
   PreludeRefusal, manifestRows, preludeFor, probeAccounts, probeCredentials, probeDelivery, probeMcp, probeTrees, resolvedManifest,
   gitStrategyLines, probeGitStrategy, readPlanBranch, gitOverrideInstruction, GitStrategyRefusal, GIT_STRATEGY_ACKS, scopedSteps, doorOpens, doorSteps, itemOf, planStepInput,
-  doorPolicyFacts,
+  doorPolicyFacts, dueAfterOf,
   type AccountFacts, type PreludeDeps, type PreludeOptions, type PreludeStep,
 } from '../server/prelude.ts';
 import { HumanStepLedger, sanitiseStep } from '../server/human-steps.ts';
@@ -1022,5 +1022,31 @@ test('turn-by-turn 2: itemOf matches by the (E-N…) ref first — a 7.0 item ti
   assert.equal(itemOf(step, [held({ kind: 'decision' })], 'demo'), undefined, 'the kind still has to agree');
   // No ref on either side: the exact title, as before.
   assert.equal(itemOf(doorStep(), [{ id: 'hs-t', slug: 'demo', birth: 'plan', phase: 2, kind: 'browser-login', title: 'Sign in to Vercel' }], 'demo'), 'hs-t');
+});
+
+
+/**
+ * steady-console phase 23, #486 — a bullet that names what it unblocks and no
+ * `due:` is held until that phase is next: its start is the phases the
+ * earliest one it unblocks waits on, still open at the door.
+ */
+test('#486: dueAfterOf — an unblocks: bullet waits for the phase it unblocks to be next; unblocks: 1 is due at once', () => {
+  const graph: Record<number, number[]> = { 1: [], 3: [1], 5: [3], 6: [3], 7: [5, 6] };
+  const depsOf = (phase: number) => graph[phase];
+  const bullet = { unblocks: [7] };
+  assert.deepEqual(dueAfterOf(bullet, depsOf, [1, 2]), [5, 6], 'declared at launch while phase 3 runs: held for 5 and 6');
+  assert.deepEqual(dueAfterOf(bullet, depsOf, [1, 2, 3, 5]), [6], 'only what is still open');
+  assert.deepEqual(dueAfterOf(bullet, depsOf, [1, 2, 3, 5, 6]), [], 'phase 7 is next: due at once');
+  assert.deepEqual(dueAfterOf({ unblocks: [1] }, depsOf, []), [], 'unblocks: 1 waits on nothing — due at once');
+  assert.deepEqual(dueAfterOf({ unblocks: [9, 7] }, depsOf, [1]), [5, 6], 'the EARLIEST phase it unblocks decides');
+  assert.equal(dueAfterOf({ unblocks: [7], due: 'phase:demo/6' }, depsOf, []), undefined, 'a due: is its own start');
+  assert.equal(dueAfterOf({}, depsOf, []), undefined, 'no unblocks: asked at the door, as before');
+  assert.equal(dueAfterOf({ unblocks: [42] }, depsOf, []), undefined, 'a phase the graph does not have: asked at the door');
+
+  const step = { phase: 6, kind: 'operator-act', what: 'Press Start on the console run (E-2)', where: 'any', state: 'needed', unblocks: [7], dueAfter: [5, 6] } as unknown as PreludeStep;
+  const input = planStepInput(step);
+  assert.deepEqual(input.due_after, [5, 6], 'the door hands the ledger its start');
+  assert.equal(sanitiseStep(input, 'plan')!.step.dueAfter?.join(','), '5,6');
+  assert.equal(sanitiseStep({ ...input }, 'session')!.step.dueAfter, undefined, "a plan's word only");
 });
 

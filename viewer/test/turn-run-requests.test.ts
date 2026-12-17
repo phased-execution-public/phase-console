@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
 import { harness, journal, loadRun, SLUG, type Harness, type RunState } from './turn-harness.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { RUN_ACTS, RUN_ACT_META, verbNamed } = await import('../shared/verb-model.js');
 const { AUTHORITY_ROUTES, AUTHORITY_VERBS, NEVER_GRANT } = await import('../shared/door-model.js').then((m) => ({
@@ -49,7 +50,7 @@ describe('RR-1: the run acts are operator verbs by name', () => {
       assert.ok(RUN_ACT_META[act].title && RUN_ACT_META[act].ifApproved && RUN_ACT_META[act].ifDenied, `${act} has its words`);
     }
     if (Array.isArray(NEVER_GRANT)) for (const act of RUN_ACTS) assert.ok(!NEVER_GRANT.includes(act));
-    const bash = execFileSync('/bin/bash', ['-c', `. "${join(REPO, 'scripts', 'turn.env')}"; printf '%s' "$RUN_ACTS"`], { encoding: 'utf8' });
+    const bash = execFileSync(vettedBash(), ['-c', `. "${join(REPO, 'scripts', 'turn.env')}"; printf '%s' "$RUN_ACTS"`], { encoding: 'utf8' });
     assert.equal(bash, RUN_ACTS.join(' '));
   });
 });
@@ -376,8 +377,16 @@ describe('RR-10: an answer pressed while the lane that parked on it winds down i
       const presses: boolean[] = [];
       const realLive = svc.liveRunner.bind(h.svc);
       svc.liveRunner = (slug: string) => (lane ? { laneHeld: () => lane, current: () => null } : realLive(slug));
-      svc.pressResume = async () => { presses.push(lane); return lane ? { ok: false, error: 'phase 3 is running now' } : { ok: true }; };
-      setTimeout(() => { lane = false; }, 600);
+      // The lane leaves on the console's SECOND look, never after a duration:
+      // the first look after the refused press still finds it standing, the
+      // second finds it gone — the order is the test's and never the clock's
+      // (#445; a wall-clock wind-down outlasted the answer's own work on a
+      // loaded machine, and the first press found the lane already gone).
+      svc.pressResume = async () => {
+        if (presses.length === 1) lane = false;
+        presses.push(lane);
+        return lane ? { ok: false, error: 'phase 3 is running now' } : { ok: true };
+      };
       const answered = await h.svc.answerRunRequest(SLUG, { phase: 3, answer: 'deny' }, { by: 'supervisor' });
       assert.equal(answered.ok, true, JSON.stringify(answered));
       assert.deepEqual(presses, [true, false], 'refused while the lane stood, pressed again once it left');

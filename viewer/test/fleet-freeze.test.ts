@@ -171,7 +171,7 @@ const MECHANISMS: {
     // lanes binds only the plans whose scope meets theirs. Since one-pool
     // phase 39 (#380) the gate is the FIRST check of `skipChain` (pinned by
     // the "skip chain asks the freeze first" test below), handed this hold.
-    guard: 'fleet: (slug) => this.fleetHolderOf(hold, slug), load: () => load, now, first: true,',
+    guard: 'fleet: (slug, phase) => this.fleetHolderOf(hold, slug, phase), load: () => load, now, first: true,',
   },
   {
     id: 'scheduler:would-block',
@@ -179,7 +179,7 @@ const MECHANISMS: {
     where: 'server/runner/scheduler.ts',
     // Through the same `skipChain` as `poll` (one-pool phase 39): the freeze
     // leads it, and the first skip that holds is the whole answer.
-    guard: '{ fleet: (slug) => this.fleetHolder(slug), load: () => this.loadHolder(), lead, now: this.now(), first: true, repo: false },\n    );\n    if (skip) return [skip.holder];',
+    guard: '{ fleet: (slug, phase) => this.fleetHolder(slug, phase), load: () => this.loadHolder(), lead, now: this.now(), first: true, repo: false },\n    );\n    if (skip) return [skip.holder];',
   },
   {
     id: 'scheduler:release',
@@ -352,7 +352,7 @@ test('inventory: the skip chain asks the freeze first — poll and would-block r
   const text = source('server/runner/scheduler.ts');
   const body = text.slice(text.indexOf('private skipChain('));
   const first = /const checks:[^\n]*\n\s*(\{ key: '[a-z-]+'[^\n]*)/.exec(body)?.[1];
-  assert.equal(first, "{ key: 'fleet', code: () => 'hold', ask: () => ctx.fleet(entry.slug) },",
+  assert.equal(first, "{ key: 'fleet', code: () => 'hold', ask: () => ctx.fleet(entry.slug, entry.phase ?? null) },",
     'skipChain no longer opens its checks with the fleet freeze');
 });
 
@@ -387,7 +387,7 @@ const START_SITES: { file: string; count: number; note: string }[] = [
   },
   {
     file: 'server/service-runs.ts',
-    count: 11 + SEAM_SITES,
+    count: 12 + SEAM_SITES,
     note: 'retryPhase (an operator door that nonetheless QUEUES — it funnels into a phase, and '
       + "every phase goes through admit()) · recoverPlan (goes through: its halt path uses the "
       + "EXEMPT `button` trigger — and refuses 409 first under a hold that binds the plan, #93) · "
@@ -406,7 +406,9 @@ const START_SITES: { file: string; count: number; note: string }[] = [
       + '`pressActor`, and a phase-scoped raise goes through `pressRetry` instead) · a person\'s '
       + 'Release of a held run whose run-request waiter parked behind the hold (`releaseRun`, '
       + 'turn-by-turn phase 11 — an operator door: the release is a person\'s press, started under '
-      + '`pressActor`, and resumes the board the hold kept reserved)' + SEAM_NOTE,
+      + '`pressActor`, and resumes the board the hold kept reserved) · Recover & continue on a run parked '
+      + '`unlanded` whose landing proof passes (`recoverPlan`\'s unlanded step, steady-console phase 22, '
+      + '#519 — an operator door behind recoverPlan\'s own 409 under a hold that binds the plan)' + SEAM_NOTE,
   },
   {
     file: 'server/service-recovery.ts',
@@ -895,6 +897,30 @@ test('converge: a fleetHold dep that throws is read as NOT frozen', async () => 
   assert.deepEqual(passes, ['boot'], 'the console keeps working rather than stopping for a reason nobody can see');
 });
 
+test('converge: a freeze over ten passes of three plans writes ONE converge.frozen line per hold (steady-console phase 7, N-39)', async () => {
+  const { recent } = await import('../server/log.ts');
+  const frozenLines = (): { at?: unknown; by?: unknown }[] =>
+    recent(2000).filter((entry) => entry.event === 'converge.frozen').map((entry) => entry.data ?? {});
+  const before = frozenLines().length;
+  const clock = new FakeClock();
+  let hold: { at: string; by?: string } | null = { at: '2026-12-07T09:00:00Z', by: 'n39-mo' };
+  const s = new ConvergeScheduler({
+    run: async (): Promise<ConvergeReport | null> => null,
+    slugs: () => ['alpha', 'beta', 'gamma'],
+    clock,
+    fleetHold: () => hold,
+  });
+  for (let pass = 0; pass < 10; pass += 1) {
+    for (const slug of ['alpha', 'beta', 'gamma']) await s.converge(slug, 'timer');
+  }
+  assert.equal(frozenLines().length - before, 1, 'thirty skipped passes through one hold are one line, written at the first');
+  hold = { at: '2026-12-07T11:00:00Z', by: 'n39-mo' };
+  for (const slug of ['alpha', 'beta', 'gamma']) await s.converge(slug, 'timer');
+  const lines = frozenLines().slice(before);
+  assert.equal(lines.length, 2, 'a new hold writes a new line');
+  assert.equal(lines[1]!.at, '2026-12-07T11:00:00Z');
+});
+
 /* ================================================================== *
  * D. The marker on disk
  * ================================================================== */
@@ -1141,3 +1167,46 @@ phases: 2
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+/* ================================================================== *
+ * G. A release gate's hold spares what is not a start of work (steady-console phase 21, #434)
+ * ================================================================== */
+
+const GATE = {
+  at: '2026-12-12T10:00:00.000Z', by: 'gates', scope: 'machine' as const, kind: 'gates' as const,
+  owner: { slug: 'demo', phase: 3 }, until: '2999-01-01T00:00:00.000Z', repo: '/x/.git',
+};
+
+/** A runner's `fleetFrozen`, asked with nothing of a runner's machinery but the hold and its plan. */
+async function frozenFor(slug: string, hold: unknown, start?: 'lane' | 'paperwork' | 'check' | 'heavy', phase?: number | null) {
+  const { Runner } = await import('../server/runner/runner.ts');
+  const runner = Object.create(Runner.prototype) as { deps: unknown; state: unknown; fleetFrozen(start?: string, phase?: number | null): unknown };
+  runner.deps = { fleetHold: () => hold };
+  runner.state = { slug };
+  return runner.fleetFrozen(start, phase);
+}
+
+test('gates hold: another plan’s QA verdict, closeout, landing, pull request, reviewer, evaluator and ultrareview start — a lane does not', async () => {
+  for (const start of ['paperwork'] as const) {
+    assert.equal(await frozenFor('site', GATE, start), null, 'the seven short read-only sessions are not held');
+  }
+  assert.ok(await frozenFor('site', GATE), 'a lane start of another plan is');
+  assert.equal(await frozenFor('demo', GATE, 'lane', 3), null, 'the gate’s own phase is not');
+  assert.equal(await frozenFor('demo', GATE), null, 'nor a start of its plan that names no phase: the scheduler decides it per entry');
+  assert.ok(await frozenFor('demo', GATE, 'lane', 4), 'another phase of it is');
+  assert.ok(await frozenFor('site', { at: GATE.at, by: 'mo' }, 'paperwork'), 'under an operator’s hold paperwork waits as it always did');
+  assert.ok(await frozenFor('demo', { at: GATE.at, by: 'mo' }, 'lane', 3), 'and so does the plan an operator froze');
+});
+
+test('gates hold: each of the seven paperwork sites asks with start paperwork — and the wake-ups are never dropped by it', () => {
+  const sites: [string, number][] = [['server/runner/runner-attempt.ts', 2], ['server/runner/runner-loop.ts', 3]];
+  for (const [file, count] of sites) {
+    const text = source(file);
+    assert.equal(text.split("this.fleetFrozen('paperwork')").length - 1, count, `${file} asks ${count} times with 'paperwork'`);
+  }
+  for (const file of ['server/runner/runner-base.ts', 'server/runner/runner.ts']) {
+    assert.match(source(file), /fleetFrozen\('paperwork'\)/, `${file}'s wake-up asks as a non-start`);
+  }
+  assert.match(source('server/service-recovery.ts'), /admit: \(slug\) => \{[^}]*fleetHoldFor\(slug, \{ start: 'check' \}\)/s, 'the judgement check asks as a check');
+});
+

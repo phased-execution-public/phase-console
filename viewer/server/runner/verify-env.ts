@@ -60,6 +60,15 @@ export type VerifyEnv = {
   setupLeadsSource: string;
   /** The same alternation compiled, non-global (the first hit is the evidence). */
   setupLeads: RegExp;
+  /**
+   * The F56 `shared-phase-too-wide` ceilings (steady-console phase 31, #527) —
+   * a shared-checkout phase naming more repositories than this, or carrying
+   * more §Verification commands than `wideVerify`, is advised to split. The
+   * engine's lint and phase 32's Solve check read the same numbers.
+   */
+  wideRepos: number;
+  /** The §Verification-command ceiling, `wideRepos`'s twin. */
+  wideVerify: number;
 };
 
 /**
@@ -186,6 +195,8 @@ export const VERIFY_ENV_FALLBACK: VerifyEnv = {
   externalWaitAllow: new RegExp(EXTERNAL_WAIT_ALLOW_FALLBACK, 'g'),
   setupLeadsSource: SETUP_LEADS_FALLBACK,
   setupLeads: new RegExp(SETUP_LEADS_FALLBACK),
+  wideRepos: 3,
+  wideVerify: 25,
 };
 
 const cache = new Map<string, VerifyEnv>();
@@ -210,6 +221,13 @@ function readRaw(text: string, key: string): string | null {
 function readList(text: string, key: string): Set<string> | null {
   const raw = readRaw(text, key);
   return raw === null ? null : new Set(raw.split(/\s+/).filter(Boolean));
+}
+
+/** Parse one `KEY=3` line into a whole number, or null when the file lacks it. */
+function readNumber(text: string, key: string): number | null {
+  const raw = readRaw(text, key);
+  if (raw === null || !/^[0-9]+$/.test(raw)) return null;
+  return Number(raw);
 }
 
 /**
@@ -241,6 +259,8 @@ export function loadVerifyEnv(scriptsDir: string): VerifyEnv {
       externalWaitAllow: compile(allowSource, VERIFY_ENV_FALLBACK.externalWaitAllow, 'g'),
       setupLeadsSource: setupSource,
       setupLeads: compile(setupSource, VERIFY_ENV_FALLBACK.setupLeads),
+      wideRepos: readNumber(text, 'WIDE_PHASE_REPOS_MAX') ?? VERIFY_ENV_FALLBACK.wideRepos,
+      wideVerify: readNumber(text, 'WIDE_PHASE_VERIFY_MAX') ?? VERIFY_ENV_FALLBACK.wideVerify,
     };
   } catch { /* an older scripts dir without the file — the fallback holds */ }
   cache.set(scriptsDir, env);

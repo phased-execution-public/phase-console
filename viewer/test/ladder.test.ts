@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 
 import { SITUATIONS, SITUATION_ACTOR, SUB_KINDS, situationKey } from '../shared/situation-model.js';
 import {
-  MAX_RUNG_INTERRUPTIONS, RUNG_DRIVERS, RUNG_DRIVER_LABELS, VEHICLE_DRIVERS, countedRungs, drivableBy, operatorOnlyTables,
+  MAX_RUNG_INTERRUPTIONS, RUNG_DRIVERS, RUNG_DRIVER_LABELS, RUNG_FAILURE_CAUSES, VEHICLE_DRIVERS, countedRungs, drivableBy, operatorOnlyTables,
   triedRungKeys, untriedRungs,
 } from '../shared/ladder-model.js';
 import {
@@ -69,6 +69,11 @@ test('the measured specimens climb the right first rung', () => {
   assert.equal(rungsFor('qa-pending')[0].params?.mode, 'qa-verdict');
   assert.equal(rungsFor('qa-failed')[0].vehicle, 'resume-own-session');
   assert.equal(rungsFor('qa-failed')[0].params?.mode, 'qa-fix');
+  // A login change is a person's (steady-console N-1): no rung at all, so the
+  // healer cannot re-board a phase into the park it came from; the identity
+  // park's errand names the two choices.
+  assert.deepEqual(rungsFor('identity-changed'), []);
+  assert.match(errandFor('identity-changed', []).how, /continue on the new login|profile of the identity/i);
   assert.equal(rungsFor('qa-failed')[1].vehicle, 'fix-agent', 'a fresh agent when the session is gone');
   // A sub-kind without its own table falls back to the id's.
   assert.equal(rungsFor('blocked-declared:nonsense').length, 0, 'blocked-declared itself has no generic rung');
@@ -1074,4 +1079,34 @@ test('phase 25: the owner rung is taken once per failure, then the ladder climbs
   // The table itself is untouched by the owner rung.
   assert.equal(rungsFor('verify-red')[0].vehicle, 'resume-own-session');
   assert.ok(!Object.values(RUNGS_BY_SITUATION).some((rungs) => rungs.some((rung) => rung.vehicle === 'resume-owner')));
+});
+
+test('N-34: withdrawals one run-level halt caused are a streak per rung key and halt kind, counted like interruptions — with no halt behind them, or refused by a guard, they count nothing', () => {
+  const at = (m: number) => new Date(Date.UTC(2026, 11, 6, 12, m)).toISOString();
+  const w = (m: number, haltKind?: string, cause = 'never-ran') => ({
+    situation: 'never-started', rung: 'reboard-fresh', at: at(m), outcome: 'withdrawn', cause, ...(haltKind ? { haltKind } : {}),
+  }) as unknown as RungRecord;
+  assert.equal(MAX_RUNG_INTERRUPTIONS, 2);
+  assert.equal(countedRungs([w(1, 'plan-unreadable')]).length, 0, 'one withdrawal is a restart under the rung, not a streak');
+  assert.equal(countedRungs([w(1, 'plan-unreadable'), w(2, 'plan-unreadable')]).length, 2, 'two in a row under one halt: both count');
+  assert.equal(countedRungs([w(1, 'plan-unreadable'), w(2, 'mcp-preflight')]).length, 0, 'a streak is per halt kind');
+  assert.equal(countedRungs([w(1), w(2), w(3)]).length, 0, 'with no halt behind them they count nothing');
+  assert.equal(countedRungs([w(1, 'plan-unreadable', 'guard'), w(2, 'plan-unreadable', 'guard')]).length, 0, 'a guard\'s refusal never counts (#514)');
+  const ran = { situation: 'never-started', rung: 'reboard-fresh', at: at(2), outcome: 'failed', cause: 'merit' } as unknown as RungRecord;
+  assert.deepEqual(countedRungs([w(1, 'plan-unreadable'), ran, w(3, 'plan-unreadable')]), [ran], 'a record of the rung that ran ends the streak');
+
+  // The cap binds: three withdrawn under one halt, and the next climb is refused on the budget.
+  const three = [w(1, 'plan-unreadable'), w(2, 'plan-unreadable'), w(3, 'plan-unreadable')];
+  const spent = nextRung({ situation: 'never-started', history: three });
+  assert.equal(spent.ok, false);
+  assert.equal(!spent.ok && spent.refusal, 'ladder-budget-spent');
+  assert.match(!spent.ok ? spent.reason ?? '' : '', /3 of 3 rungs/);
+  // Two count too — the rung is tried, the one-rung table exhausted.
+  const tried = nextRung({ situation: 'never-started', history: three.slice(0, 2) });
+  assert.equal(tried.ok, false);
+  assert.equal(!tried.ok && tried.exhausted, true);
+  // With no halt behind them, the rung is still there to climb.
+  const free = nextRung({ situation: 'never-started', history: [w(1), w(2), w(3)] });
+  assert.equal(free.ok && free.rung.vehicle, 'reboard-fresh');
+  assert.ok(RUNG_FAILURE_CAUSES.includes('guard'));
 });

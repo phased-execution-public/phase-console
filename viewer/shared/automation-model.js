@@ -118,6 +118,10 @@ export const AUTOMATION_MAP = Object.freeze({
   checkModel: ['check', 'model'],
   checkEffort: ['check', 'effort'],
   turnEscalateAfter: ['check', 'escalateAfter'],
+  // CI's verdict for a `# ci:` line (steady-console phase 47, #699): off by
+  // default, and the operator's router beside it.
+  ciVerdicts: ['check', 'ciVerdicts'],
+  ciRouter: ['check', 'ciRouter'],
 
   // The five whose combinations used to fail silently, plus the worktree three.
   gitMode: ['git', 'mode'],

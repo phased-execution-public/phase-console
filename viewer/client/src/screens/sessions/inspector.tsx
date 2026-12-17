@@ -33,9 +33,11 @@ import {
   SESSION_BADGES,
   SESSION_GROUPS,
   attentionWords,
+  terminalLine,
   terminalWord,
   type SessionRow,
 } from './model';
+import { Holdings } from './repos-cell';
 import { SessionVitals } from './vitals';
 
 /** A task list in words: "3 of 7 done, Wiring the runner" — the doing task in its own words. */
@@ -154,6 +156,8 @@ export function RowOverview({ row }: { row: SessionRow }) {
               'Since',
               row.attention?.since ? <RelativeTime key="since" at={Date.parse(row.attention.since)} /> : null,
             ],
+            // Which of a person's terminals, by the names the machine gives it (N-25).
+            ['On the machine', row.terminal ? <Mono key="tty" value={terminalLine(row.terminal)} /> : null],
             // Two ids, and the difference is load-bearing: `id` is a pty THIS
             // console owns and can close; `sessionId` a Claude conversation.
             ['Terminal', row.id ? <Mono key="id" value={row.id} copyable /> : null],
@@ -168,6 +172,16 @@ export function RowOverview({ row }: { row: SessionRow }) {
       </Section>
 
       <RunsOn row={row} />
+
+      {row.holdsNothing ? (
+        <Section heading="What this session holds">
+          <p className="text-body text-ink-muted">Nothing: a console's read-only session cannot write.</p>
+        </Section>
+      ) : row.repos?.length ? (
+        <Section heading="What this session holds">
+          <Holdings row={row} />
+        </Section>
+      ) : null}
 
       <Section heading="Clocks">
         {/* `startedAt` is the LAST thing that happened, `createdAt` when it began. */}

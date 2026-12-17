@@ -37,6 +37,7 @@ import type {
   RunLedger,
   RunNoteBody,
   RunNoteResult,
+  RunPauseAnswer,
   RunResumeAnswer,
   RunRetryAnswer,
   RunSettings,
@@ -191,6 +192,7 @@ export type {
   RunRequestBody,
   RunResolution,
   RunResolveBody,
+  RunPauseAnswer,
   RunResumeAnswer,
   RunRetryAnswer,
   RunRetryBody,
@@ -284,7 +286,8 @@ export const runStrip = (slug: string) =>
 
 export const runsApi = {
   /* ---- autopilot ---- */
-  runs: () => request<RunState[]>('/api/runs'),
+  /** One plan's runs, whole (N-15) — a bare `GET /api/runs` is the slim list. */
+  runs: (slug: string) => request<RunState[]>(`/api/runs?view=full&slug=${q(slug)}`),
   run: (slug: string) => request<RunDetail>(`/api/run/${q(slug)}`),
   runJournal: (slug: string, id?: number, limit?: number) =>
     request<JournalEntry[]>(
@@ -398,7 +401,7 @@ export const runsApi = {
     const query = params.toString();
     return request<PreludeAnswer>(`/api/run/${q(slug)}/prelude${query ? `?${query}` : ''}`);
   },
-  runPause: (slug: string) => post<RunEnvelope>(`/api/run/${q(slug)}/pause`),
+  runPause: (slug: string) => post<RunPauseAnswer>(`/api/run/${q(slug)}/pause`),
   /**
    * One cloud review of this run's branch, now — billed to the operator's own
    * account, one review per press. The answer is the review's own result: a
@@ -514,6 +517,14 @@ export const runsApi = {
       phase,
       line,
       reason,
+      ...(expectRunId ? { expectRunId } : {}),
+    }),
+  /** *Take the waiver back* (steady-console phase 26): the line runs again at the phase's next verification. */
+  runVerifyUnwaive: (slug: string, phase: number, line: string, expectRunId?: string) =>
+    post<VerifyWaiveAnswer>(`/api/run/${q(slug)}/verify-waive`, {
+      phase,
+      line,
+      revoke: true,
       ...(expectRunId ? { expectRunId } : {}),
     }),
   /** "Done — continue": a person did the errand the phase is parked on (control-tower phase 88, #124). */

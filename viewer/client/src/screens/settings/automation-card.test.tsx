@@ -73,6 +73,9 @@ const ALWAYS = [
   'checkModel',
   'checkEffort',
   'turnEscalateAfter',
+  // CI's verdict for a `# ci:` line, and the router (steady-console phase 47, #699).
+  'ciVerdicts',
+  'ciRouter',
   'repoGuard',
   'radarSerialize',
   'deleteMergedRunBranches',
@@ -187,6 +190,7 @@ describe('the keys around it', () => {
         'watchCmdRefs',
         'watchMintedCmdRefs',
         'checkJudgement',
+        'ciVerdicts',
         'repoGuard',
         'radarSerialize',
         'deleteMergedRunBranches',
@@ -197,6 +201,8 @@ describe('the keys around it', () => {
       watchCmdRefs: 'true',
       watchMintedCmdRefs: 'false',
       checkJudgement: 'true',
+      // Off on every console until its owner turns it on (#699).
+      ciVerdicts: 'false',
       repoGuard: 'true',
       radarSerialize: 'false',
       deleteMergedRunBranches: 'true',

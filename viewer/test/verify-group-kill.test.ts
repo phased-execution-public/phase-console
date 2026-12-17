@@ -21,8 +21,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-
-const { verifyPhase } = await import('../server/runner/verify.ts');
+import { vettedBash } from '../server/vetted-bash.ts';
+import { verifyPhase } from '../server/runner/verify.ts';
+import { realProcessTable, setListenersReader, setProcessTableReader, type ProcessRow } from '../server/pid.ts';
+import { log } from '../server/log.ts';
 
 /** `kill(pid, 0)` — is anything there? */
 function alive(pid: number): boolean {
@@ -95,7 +97,7 @@ test('RG-1: a session\'s orphaned `node --test` and its own group are ended with
   // of its own (`set -m`, as Claude Code's Bash tool does) and leaves a
   // `sleep` in the leader's group.
   const { spawn } = await import('node:child_process');
-  const leader = spawn('bash', ['-c', [
+  const leader = spawn(vettedBash(), ['-c', [
     `sleep 120 & echo $! > ${JSON.stringify(memberPid)}`,
     'set -m',
     `node --test ${JSON.stringify(join(dir, 'hang.test.mjs'))} >${JSON.stringify(join(dir, 'runner.out'))} 2>&1 & echo $! > ${JSON.stringify(runnerPid)}`,
@@ -128,6 +130,96 @@ test('RG-1: a session\'s orphaned `node --test` and its own group are ended with
   } finally {
     for (const pid of strays) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
     try { process.kill(-leader.pid!, 'SIGKILL'); } catch { /* gone */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** A port nobody holds, from the kernel. */
+async function freePort(): Promise<number> {
+  const { createServer } = await import('node:net');
+  return new Promise((done) => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as { port: number }).port;
+      server.close(() => done(port));
+    });
+  });
+}
+
+/** Does anything accept a connection on the port? */
+async function listening(port: number): Promise<boolean> {
+  const { connect } = await import('node:net');
+  return new Promise((done) => {
+    const socket = connect({ port, host: '127.0.0.1' });
+    socket.once('connect', () => { socket.destroy(); done(true); });
+    socket.once('error', () => done(false));
+  });
+}
+
+test('GK-1 (#480): a cut line that started a listener in a process group of its own leaves nothing listening', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pc-verify-setsid-'));
+  const port = await freePort();
+  try {
+    // The shape of a Playwright `webServer` that called `setsid`: the server is
+    // the line's descendant by parent pid, in a group (and session) of its own.
+    writeFileSync(join(dir, 'serve.mjs'), [
+      "import { spawn } from 'node:child_process';",
+      `const server = spawn(process.execPath, ['-e', "require('node:net').createServer().listen(${port}, '127.0.0.1'); setInterval(() => {}, 1e6)"], { detached: true, stdio: 'ignore' });`,
+      "server.unref();",
+      'setInterval(() => {}, 1e6);',
+      '',
+    ].join('\n'));
+    writeFileSync(join(dir, 'line.sh'), `#!/usr/bin/env bash\n"${process.execPath}" ./serve.mjs\n`);
+    // Cut, and — nothing left holding a port — retried once at twice its limit, cut again.
+    const summary = await verifyPhase('- `bash ./line.sh`', { cwd: dir, timeoutMs: 2_000 });
+    const row = summary.ran.at(-1)!;
+    assert.equal(row.timedOut, true, 'its clock cut it');
+    assert.equal(summary.ran.length, 2, 'with no survivor on a port the cut line is retried as before');
+    await settle(300);
+    assert.equal(await listening(port), false, `nothing listens on ${port} after the cut: ${JSON.stringify(row.survivors ?? [])}`);
+    assert.equal(row.survivors, undefined, 'and nothing survived to be named');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('GK-2 (#480): a descendant still alive after SIGKILL is on the row as survivors[0] with pid, command and ports, logged verify.survivors; the line is not retried and the park words name it, not "twice"', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pc-verify-survivor-'));
+  const fake: ProcessRow = { pid: 999_991, ppid: 0, pgid: 999_991, startedMs: Date.parse('2026-12-12T10:00:00Z'), command: 'node ./dev-server.mjs --port 3101' };
+  let leader = 0;
+  // The seam keeps one descendant of the line alive past every signal — a
+  // process the kernel would not end — and holding port 3101.
+  setProcessTableReader(async () => {
+    const rows = (await realProcessTable()) ?? [];
+    return leader ? [...rows, { ...fake, ppid: leader }] : rows;
+  });
+  setListenersReader(() => (leader ? [{ port: 3101, pid: fake.pid, command: 'node' }] : []));
+  const logged: { event: string; data: unknown }[] = [];
+  const warn = log.warn;
+  (log as { warn: typeof log.warn }).warn = ((event: string, data?: unknown) => { logged.push({ event, data }); }) as typeof log.warn;
+  let retried = 0;
+  try {
+    writeFileSync(join(dir, 'hang.sh'), '#!/usr/bin/env bash\nsleep 60\n');
+    const summary = await verifyPhase('- `bash ./hang.sh`', {
+      cwd: dir, timeoutMs: 1_500,
+      onChild: (pid: number) => { leader = pid; },
+      onRetry: () => { retried += 1; },
+    });
+    assert.equal(retried, 0, 'a cut row whose survivor holds a port is not retried');
+    assert.equal(summary.ran.length, 1, 'one row');
+    const row = summary.ran[0]!;
+    assert.equal(row.timedOut, true);
+    assert.deepEqual(row.survivors?.[0], { pid: fake.pid, command: fake.command, ports: [3101] }, 'the survivor, named');
+    assert.match(row.output, /left 1 process alive after its cut: 999991 node \.\/dev-server\.mjs --port 3101 on port 3101/);
+    const said = logged.find((entry) => entry.event === 'verify.survivors');
+    assert.ok(said, 'verify.survivors logged');
+    assert.deepEqual((said!.data as { survivors: unknown[] }).survivors, [{ pid: fake.pid, command: fake.command, ports: [3101] }]);
+    assert.match(summary.reason, /timed out after 1\.5 s — its clock cut it, not a red; it left 999991 node \.\/dev-server\.mjs --port 3101 on port 3101 alive, so it was not run again/);
+    assert.doesNotMatch(summary.reason, /twice/);
+  } finally {
+    setProcessTableReader(null);
+    setListenersReader(null);
+    (log as { warn: typeof log.warn }).warn = warn;
     rmSync(dir, { recursive: true, force: true });
   }
 });

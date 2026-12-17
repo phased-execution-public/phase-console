@@ -301,7 +301,8 @@ held to the script's flag list by `test/agent.test.ts`) one numbered question at
 Settings ▸ Permissions raises an acknowledgeable banner (`policy.advisory`, once per boot; `GET
 /api/policy` → `advisory`) when the merged ask list is empty or a shipped deny rule is struck, and
 `editPolicy` refuses a rule that would never match — an empty prefix, a tool the CLI does not
-provide (`shared/cli-tools.js`, plus the tools this console has seen).
+provide (`shared/cli-tools.js`, plus the tools this console has seen), or an added entry that parses to
+nothing (a hyphen is part of a rule's name only after `mcp__`, and such an entry is refused by name).
 
 **Liveness — is the lane actually working?** A wedged `Bash` call, a session reasoning in circles and
 a session about to commit all read `running` with a spinner. Every live lane now exposes
@@ -1404,6 +1405,9 @@ Sign a second Claude account in (a managed `CLAUDE_CONFIG_DIR` profile — the c
 terminal on `claude auth login`, then reads back the email), or paste a long-lived token from
 `claude setup-token` and name it. Secrets go to the keychain (or a 0600 file), never into
 `accounts.json`, never to the browser, and the console never writes the CLI's own credentials.
+A sign-in the console opened is one terminal per account: the account's row shows it (**Continue
+sign-in**, **Cancel sign-in**), a second press goes back to it, and however it ends — exited or
+closed — the login is read back.
 Accounts can be **renamed** (the display name only — the id underneath is a journal key and never
 changes) and **removed**: removal takes this console's registration, the profile directory and, on
 macOS, the CLI's hashed keychain item that existed only for that directory — never the machine
@@ -1414,7 +1418,12 @@ login that goes from good to expired or signed out (after the CLI's own refresh 
 raises a *Sign in again* notification, badges the account in Settings and the meters, and the run
 page's sign-in card names the right account with the right command — a run pinned to a profile is
 preflighted **as that profile**, so an expired one refuses before spending a session rather than
-burning one per phase discovering it.
+burning one per phase discovering it. A login also has a hard end that no renewal moves — the
+refresh token's own expiry, about four weeks after the sign-in: the row reads *signed in until
+{date}*, the login reads `expiring` from `LOGIN_END_WARN_MS` (5 days) before it, and one *Login ends
+soon* notice is raised per account and end date (`accounts.login-ends-soon`). On macOS the machine
+login is read from the keychain item filed under the OS user, so a second item under the same
+service name is never taken for a signed-out login.
 
 **What the console learns about a login outlives the console that learned it.**
 `accounts/learned.json` under the machine's state home — one file for every console, 0600, written
@@ -1434,9 +1443,16 @@ its model's own, and a phase parked on a wall is re-probed on a back-off (`WALL_
 `credential-refused`, which only a person's press relaunches. The verdict comes only from the API's own
 channel — the CLI's error messages, the result's error kinds, stderr — or from a session that spent
 nothing; words a working session printed retire nothing. Every retirement keeps its evidence (the
-channel, the words that matched, the session and phase), shown under the breaker. A classifier's
-retirement that a later green read contradicts is demoted to `suspect` — still out of the rank — and a
-green check, a spend, or the contradiction standing for `SUSPECT_CLEAR_MS` (30 min) clears it. A retired account is refused at start by
+channel, the kind or the words that matched, the sentence the API sent with the kind, the session and
+phase), shown under the breaker. A refusal whose own words name a payment is `billing` whatever kind
+it arrived under: its remedy is the bill, never a sign-in. A verdict is filed on the account the
+session that met it was spending — after a switch at the lanes' boundary that is not the run's — and
+a run that has already left that account carries on where it is (`phase.left-account-verdict`). A
+classifier's retirement that a later green read contradicts is demoted to `suspect` — still out of
+the rank — and a green check, a spend, or the contradiction standing for `SUSPECT_CLEAR_MS` (30 min)
+clears it. A sign-in a person finishes from the console on an account held that way is answered at
+once by the same one-turn check — accepted, the account is `entitled` again; refused, it is retired
+on fresh evidence — and only that press starts it: a Refresh never spends. A retired account is refused at start by
 name and at every boarding (`run.admission-refused`) until `POST /api/accounts/:id/clear-retired`
 (`--allow-accounts`) clears the organisation and every sibling — a new organisation on the same
 credential reopens it by itself. A removed account leaves a tombstone, so a journal that names it
@@ -1488,7 +1504,8 @@ at 80% and when it runs out, with the arithmetic and a raise beside it (control-
 Settings ▸ Accounts draws each account as one line — its login, its 5-hour window, when it was read —
 that opens in place to every window with its reset, the walls this machine learned, the breaker's word
 and its evidence, its place in the rank and its credits, with **Probe entitlement**, **Clear retired**
-on a retired account (behind a confirm), **Rename** and **Remove**. The tombstones wait under *Removed,
+on a retired or `suspect` account (behind a confirm), **Rename** and **Remove**. **Refresh every
+account** reads each profile's login back, `LOGIN_REREAD_AT_ONCE` at a time, before the meters. The tombstones wait under *Removed,
 still remembered*, and *What this machine holds* lists every credential a plan names, held or not.
 Without `--allow-accounts` it is read-only.
 
@@ -1650,7 +1667,7 @@ tailscale serve --bg --https=443 http://127.0.0.1:4123
 
 | Flag | Meaning |
 |---|---|
-| `--remote <host>` | Also answer to this hostname, fronted by an authenticating proxy. Repeatable. Turns on strict `Host` checking. |
+| `--remote <host>` | Also answer to this hostname, fronted by an authenticating proxy. Repeatable. A request to it needs an allowlisted login. |
 | `--remote-user <login>` | A login allowed to arrive that way. Repeatable, or `PHASE_CONSOLE_REMOTE_USERS`. Required by `--remote`; without one the console refuses to start. |
 
 Neither flag is needed when the machine profile says it: `remoteHost` and `remoteUsers` in
@@ -1658,12 +1675,16 @@ Neither flag is needed when the machine profile says it: `remoteHost` and `remot
 variable first, then this console's own override in that file, then the machine's value — and so are
 `notifyCommand`, `webhooks`, `categories` and `quietHours`.
 
-Naming a hostname means exactly two kinds of request are served: a loopback `Host` with no identity
-header (you, at this machine) and the named hostname with an allowlisted login (you, through the
-proxy). Everything else is refused — including a proxied request asking for a loopback `Host`, which
-is how someone on the network would otherwise skip the identity check, and any unknown `Host`, which
-is what a DNS-rebinding page arrives with. With no `--remote` at all, nothing here applies and every
-request is treated exactly as it was before.
+The `Host` is checked in every mode. With no `--remote`, a console answers to its loopback names
+alone — `127.0.0.1`, `localhost` and `[::1]` — and refuses any other `Host` with a 421. That is what a
+DNS-rebinding page arrives with, and its name is the one thing such a page cannot fake: it is
+same-origin to itself, so it sends the console header and a matching `Origin` as easily as the
+console's own page does. A write's `Origin` is held to the same names.
+
+Naming a hostname adds it, and then exactly two kinds of request are served: a loopback `Host` with no
+identity header (you, at this machine) and the named hostname with an allowlisted login (you, through
+the proxy). Everything else is refused — including a proxied request asking for a loopback `Host`,
+which is how someone on the network would otherwise skip the identity check.
 
 **The identity header is only worth anything because the app stays on loopback.** If it listened on a
 network interface, anyone could send the header themselves. `--remote` deliberately does not widen

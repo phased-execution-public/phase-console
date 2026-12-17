@@ -42,8 +42,9 @@ vi.mock('@/data/http', async (importOriginal) =>
 );
 
 import { MACHINE_LOGIN_COMMAND } from './account-repair';
+import { AccountsSection } from './accounts';
 import {
-  AccountsSection,
+  resetWords,
   accountKindWords,
   accountsSituation,
   duplicateIdentities,
@@ -51,7 +52,7 @@ import {
   orderedWindows,
   replaceByWords,
   staleWords,
-} from './accounts';
+} from './accounts-words';
 
 /* ---------------- the clock and the accounts ---------------- */
 
@@ -103,7 +104,7 @@ function token(over: Partial<AccountView> = {}): AccountView {
 
 /** The server's sentence offering the unattended path to a login that lapses. */
 const OFFER =
-  'For runs left alone for days, add a long-lived token for this login: run claude setup-token, sign in as the same person, and paste it under Add an account.';
+  'For runs left alone for days, add a long-lived token for this login: run claude setup-token, sign in as the same person, and paste the token under Settings ▸ Accounts ▸ Add an account ▸ Paste a setup token.';
 
 interface Answer {
   /** The flag as `GET /api/accounts` says it; `undefined` is an older server that says nothing. */
@@ -155,24 +156,56 @@ async function mount() {
 /** One account's line, by id. */
 const rowOf = (id: string): HTMLElement => document.querySelector<HTMLElement>(`[data-account="${id}"]`)!;
 
-/** Open an account's line in place. */
-const open = (id: string) =>
-  fireEvent.click(within(rowOf(id)).getByRole('button', { name: /^Show details of / }));
+/** Open every fold of an opened strip that is still shut. */
+const openFolds = (id: string) => {
+  // The fold heads alone: a confirm's trigger inside a fold says `aria-expanded` too.
+  for (const head of rowOf(id).querySelectorAll<HTMLElement>(
+    '[data-boxed] > h3 > button[aria-expanded="false"]',
+  ))
+    fireEvent.click(head);
+};
 
-/** One fact of an opened account: the value beside its label. */
+/** Open an account's strip in place, and every fold of it. */
+const open = (id: string) => {
+  fireEvent.click(within(rowOf(id)).getByRole('button', { name: /^Show details of / }));
+  openFolds(id);
+};
+
+/** The fold each of the page's former facts is in. */
+const FOLD_OF: Readonly<Record<string, string>> = {
+  Windows: 'windows',
+  Login: 'login',
+  Entitlement: 'entitlement',
+  Rank: 'pool',
+  Credits: 'credits',
+  Identity: 'identity',
+};
+
+/** One fact of an opened account: the value beside its label, or the fold that holds it. */
 function fact(id: string, label: string): HTMLElement {
+  openFolds(id);
   const term = [...rowOf(id).querySelectorAll('dt')].find((dt) => dt.textContent === label);
-  if (!term) throw new Error(`${id} shows no ${label}`);
-  return term.nextElementSibling as HTMLElement;
+  if (term) return term.nextElementSibling as HTMLElement;
+  const fold = rowOf(id).querySelector<HTMLElement>(`[data-section="${FOLD_OF[label]}"]`);
+  if (!fold) throw new Error(`${id} shows no ${label}`);
+  return fold.lastElementChild as HTMLElement;
 }
 
 /** One window of an opened account, by its bucket key. */
 const windowOf = (id: string, key: string): HTMLElement =>
   rowOf(id).querySelector<HTMLElement>(`[data-window="${key}"]`)!;
 
-/** A group of the section, by its id. */
-const group = (id: string): HTMLElement =>
-  document.querySelector<HTMLElement>(`[data-settings-group="${id}"]`)!;
+/** One window's meter on the row. */
+const meterOf = (id: string, key: string): HTMLElement =>
+  within(rowOf(id).querySelector<HTMLElement>(`[data-meter="${key}"]`)!).getByRole('meter');
+
+/** A group of the section, by its id — the ways to add stand in the sheet its button opens. */
+const group = (id: string): HTMLElement => {
+  const found = () => document.querySelector<HTMLElement>(`[data-settings-group="${id}"]`);
+  if (!found() && id === 'add-account')
+    fireEvent.click(screen.getByRole('button', { name: 'Add an account' }));
+  return found()!;
+};
 
 /** The buttons in a part of the page, by their words, in order. */
 const buttons = (part: HTMLElement): string[] =>
@@ -290,13 +323,22 @@ describe('the words the section draws', () => {
       duplicateIdentities([
         machine({ email: 'one@example.com' }),
         work({ id: 'info', email: ' One@Example.com ' }),
+        work({ id: 'info-2', email: 'one@example.com' }),
         work({ email: 'two@example.com' }),
         // Two tokens with no email are two unknowns, not one identity.
         token(),
         token({ id: 'acct-other' }),
       ]),
-    ).toEqual([{ email: 'one@example.com', ids: ['default', 'info'] }]);
+    ).toEqual([{ email: 'one@example.com', ids: ['info', 'info-2'] }]);
     expect(duplicateIdentities([machine(), work()])).toEqual([]);
+    // The machine login signed in as a registered profile is one account with two names (steady-console
+    // phase 27, #547) — never a duplicate.
+    expect(
+      duplicateIdentities([
+        machine({ email: 'one@example.com' }),
+        work({ id: 'info', email: 'one@example.com' }),
+      ]),
+    ).toEqual([]);
   });
 
   it('leads with how many accounts there are and the 5-hour window closest to its wall', () => {
@@ -367,18 +409,19 @@ describe('the section’s lead', () => {
 });
 
 describe('two entries, one identity', () => {
-  // The ordinary way here: sign the machine's own login in as the account
-  // also registered as a profile. Each entry reads correctly alone.
+  // Two named registrations of one login — the machine login signed in as a profile is no longer one
+  // (steady-console phase 27, #547: one account with two names). Each entry reads correctly alone.
   const PAIR = [
-    machine({ name: 'default', email: 'one@example.com' }),
-    work({ id: 'info', name: 'info', email: 'One@Example.com' }),
+    machine({ name: 'default', email: 'two@example.com' }),
+    work({ id: 'info', name: 'info', email: 'one@example.com' }),
+    work({ id: 'info-2', name: 'info again', email: 'One@Example.com' }),
   ];
 
   it('says so — the pair looks like failover and is not', async () => {
     serve(PAIR);
     await mount();
     const banner = screen.getByTestId('duplicate-identity');
-    expect(banner).toHaveTextContent('default and info are the same Claude account (one@example.com).');
+    expect(banner).toHaveTextContent('info and info-2 are the same Claude account (one@example.com).');
     expect(banner).toHaveTextContent(
       'They share one set of windows, so switching between them buys no headroom — a run set to switch at a limit moves onto the wall it just hit.',
     );
@@ -386,19 +429,19 @@ describe('two entries, one identity', () => {
 
   it('removes the registration that adds nothing, behind a confirm — never the machine login', async () => {
     serve(PAIR);
-    server.reads['DELETE /api/accounts/info'] = { removed: true };
+    server.reads['DELETE /api/accounts/info-2'] = { removed: true };
     await mount();
     fireEvent.click(
-      within(screen.getByTestId('duplicate-identity')).getByRole('button', { name: 'Remove info' }),
+      within(screen.getByTestId('duplicate-identity')).getByRole('button', { name: 'Remove info again' }),
     );
     const ask = await screen.findByRole('alertdialog');
-    expect(ask).toHaveTextContent('Remove info?');
+    expect(ask).toHaveTextContent('Remove info again?');
     expect(ask).toHaveTextContent(
       'It is the same Claude login as the other entry, so no run loses headroom. What this machine has learned about the login stays.',
     );
     expect(writes()).toEqual([]);
-    fireEvent.click(within(ask).getByRole('button', { name: 'Remove info' }));
-    await waitFor(() => expect(sent(server, 'DELETE', '/api/accounts/info')).toHaveLength(1));
+    fireEvent.click(within(ask).getByRole('button', { name: 'Remove info again' }));
+    await waitFor(() => expect(sent(server, 'DELETE', '/api/accounts/info-2')).toHaveLength(1));
     expect(writes()).toHaveLength(1);
     await waitFor(() => expect(reads('/api/accounts')).toBe(2));
   });
@@ -413,6 +456,16 @@ describe('two entries, one identity', () => {
     const banner = screen.getByTestId('duplicate-identity');
     expect(banner).toHaveTextContent('info and info-2 are the same Claude account (one@example.com).');
     expect(within(banner).getByRole('button', { name: 'Remove info again' })).toBeEnabled();
+  });
+
+  it('stays quiet for the machine login signed in as a registered profile — one account, two names (#547)', async () => {
+    serve([
+      machine({ email: 'one@example.com' }),
+      work({ id: 'info', name: 'info', email: 'one@example.com' }),
+    ]);
+    await mount();
+    expect(screen.getByTestId('account-list')).toBeInTheDocument();
+    expect(screen.queryByTestId('duplicate-identity')).toBeNull();
   });
 
   it('stays quiet when the logins genuinely differ', async () => {
@@ -439,22 +492,24 @@ describe('one line per account', () => {
     await mount();
     expect(
       [...document.querySelectorAll('[data-account]')].map((row) => row.getAttribute('data-account')),
-    ).toEqual(['default', 'work', 'acct-ci']);
+      // Needs you first: the signed-out login stands above the two that can take work.
+    ).toEqual(['work', 'default', 'acct-ci']);
 
     const mine = rowOf('default');
-    expect(mine.querySelector('[data-status]')).toHaveAttribute('data-status', 'ok');
-    expect(mine.querySelector('[data-status]')).toHaveTextContent('Signed in');
+    expect(mine.querySelector('[data-status]')).toHaveAttribute('data-status', 'ready');
+    expect(mine.querySelector('[data-status]')).toHaveTextContent('Ready');
     // The machine login is named by its email, once.
     expect(within(mine).getAllByText('me@example.com')).toHaveLength(1);
-    expect(mine).toHaveTextContent('5-hour 42 %');
+    expect(meterOf('default', 'five_hour')).toHaveAttribute('aria-valuetext', '42 %');
     expect(mine).toHaveTextContent('read 2 minutes ago');
 
     const theirs = rowOf('work');
-    expect(theirs.querySelector('[data-status]')).toHaveAttribute('data-status', 'expired');
-    expect(theirs.querySelector('[data-status]')).toHaveTextContent('Expired');
+    expect(theirs.querySelector('[data-status]')).toHaveAttribute('data-status', 'signed-out');
+    expect(theirs.querySelector('[data-status]')).toHaveTextContent('Signed out');
     expect(within(theirs).getByText('work')).toBeInTheDocument();
     expect(within(theirs).getByText('work@example.com')).toBeInTheDocument();
-    expect(theirs).toHaveTextContent('5-hour 82 %');
+    // A signed-out login meters nothing: one sentence says why.
+    expect(theirs).toHaveTextContent('Its login expired.');
     expect(theirs).toHaveTextContent('pays for demo');
     expect(theirs).toHaveTextContent('read 1 minute ago');
 
@@ -462,14 +517,16 @@ describe('one line per account', () => {
     const ci = rowOf('acct-ci');
     expect(within(ci).getByText('ci')).toBeInTheDocument();
     expect(within(ci).getByText('ci@example.com')).toBeInTheDocument();
-    expect(ci).toHaveTextContent('5-hour 7 %');
+    expect(meterOf('acct-ci', 'five_hour')).toHaveAttribute('aria-valuetext', '7 %');
     expect(ci).toHaveTextContent('read 3 hours ago');
     expect(ci).not.toHaveTextContent('pays for');
 
-    for (const id of ['default', 'work', 'acct-ci']) {
+    for (const id of ['default', 'work', 'acct-ci']) expect(rowOf(id)).not.toHaveAttribute('data-expanded');
+    // Every one is re-read by itself: on its strip, or in its Windows fold where the door is another.
+    for (const id of ['default', 'acct-ci'])
       expect(within(rowOf(id)).getByRole('button', { name: 'Refresh' })).toBeEnabled();
-      expect(rowOf(id)).not.toHaveAttribute('data-expanded');
-    }
+    open('work');
+    expect(within(rowOf('work')).getByRole('button', { name: 'Refresh' })).toBeEnabled();
   });
 
   it('says why an account has no 5-hour figure, and draws no read time for one never read', async () => {
@@ -542,13 +599,13 @@ describe('an account, opened: its windows', () => {
       [...windows.querySelectorAll('[data-window]')].map((one) => one.getAttribute('data-window')),
     ).toEqual(['five_hour', 'seven_day', 'seven_day_fable', 'some_new_tier']);
     const words = (key: string) => windowOf('default', key).textContent;
-    expect(words('five_hour')).toBe('5-hour window42 %resets in 2h 30m');
-    expect(words('seven_day')).toBe('weekly, all models96 %resets in 26h');
-    expect(words('seven_day_fable')).toBe('weekly, fable82 %resets in 72h');
-    expect(words('some_new_tier')).toBe('some new tier12 %resets in 5h');
+    expect(words('five_hour')).toBe('42 % used, resets in 2h 30m');
+    expect(words('seven_day')).toBe(`96 % used, ${resetWords(at(26 * HOUR), NOW)}`);
+    expect(words('seven_day_fable')).toBe(`82 % used, ${resetWords(at(3 * DAY), NOW)}`);
+    expect(words('some_new_tier')).toBe('12 % used, resets in 5h');
 
     // Each is a meter a screen reader hears whole, painted on the thresholds the server announces at.
-    const meter = (key: string) => within(windowOf('default', key)).getByRole('meter');
+    const meter = (key: string) => meterOf('default', key);
     expect(meter('five_hour')).toHaveAccessibleName('me@example.com: 5-hour window');
     expect(meter('five_hour')).toHaveAttribute('aria-valuetext', '42 %');
     expect(meter('five_hour')).toHaveClass('state-done');
@@ -686,15 +743,12 @@ describe('an account, opened: its windows', () => {
       }),
     ]);
     await mount();
-    const five = within(windowOf('work', 'five_hour')).getByRole('meter');
+    const five = meterOf('work', 'five_hour');
     expect(five).toHaveAttribute('aria-valuetext', 'on credit');
     expect(five).toHaveClass('state-running');
     expect(windowOf('work', 'five_hour')).toHaveTextContent('on credit');
     expect(windowOf('work', 'five_hour')).not.toHaveTextContent('100 %');
-    expect(within(windowOf('work', 'seven_day')).getByRole('meter')).toHaveAttribute(
-      'aria-valuetext',
-      '60 %',
-    );
+    expect(meterOf('work', 'seven_day')).toHaveAttribute('aria-valuetext', '60 %');
   });
 });
 
@@ -710,12 +764,13 @@ describe('an account, opened: who it is', () => {
       }),
     ]);
     await mount();
+    openFolds('acct-ci');
     const identity = screen.getByTestId('identity');
     expect(identity).toHaveTextContent('A long-lived setup token');
-    expect(identity).toHaveTextContent('Resolves to ci@example.com, Example Org now.');
-    expect(identity).toHaveTextContent('max plan');
+    expect(fact('acct-ci', 'Resolves to')).toHaveTextContent('ci@example.com, Example Org now.');
+    expect(fact('acct-ci', 'Plan')).toHaveTextContent('Max');
     expect(within(identity).getByText('acct-ci')).toBeInTheDocument();
-    expect(identity).toHaveTextContent('organisation 3f9a1c20');
+    expect(fact('acct-ci', 'Organisation')).toHaveTextContent('3f9a1c20');
     // The fingerprint, short, saying what it is for.
     expect(within(identity).getByText('fp-012345678')).toHaveAttribute(
       'title',
@@ -730,13 +785,13 @@ describe('an account, opened: who it is', () => {
     open('work');
     const mine = within(rowOf('default')).getByTestId('identity');
     expect(mine).toHaveTextContent('This machine’s own claude login');
-    expect(mine).toHaveTextContent('Resolves to me@example.com now.');
-    expect(mine).toHaveTextContent('max plan');
+    expect(fact('default', 'Resolves to')).toHaveTextContent('me@example.com now.');
+    expect(fact('default', 'Plan')).toHaveTextContent('Max');
     const theirs = within(rowOf('work')).getByTestId('identity');
     expect(theirs).toHaveTextContent('A profile signed in from this console');
     expect(theirs).not.toHaveTextContent('Resolves to');
-    expect(theirs).not.toHaveTextContent('plan');
-    expect(theirs).not.toHaveTextContent('organisation');
+    expect(theirs).not.toHaveTextContent('Plan');
+    expect(theirs).not.toHaveTextContent('Organisation');
   });
 });
 
@@ -755,7 +810,7 @@ describe('the repair beside the diagnosis', () => {
     expect(buttons(fact('prof', 'Login'))).toEqual(['Sign in']);
     expect(buttons(fact('gone', 'Login'))).toEqual(['Sign in again']);
     expect(buttons(fact('acct-ci', 'Login'))).toEqual(['Replace token']);
-    expect(buttons(fact('work', 'Login'))).toEqual([]);
+    expect(buttons(fact('work', 'Login'))).toEqual(['Sign out']);
     // The diagnosis is beside the verb, in the login's own words.
     expect(fact('default', 'Login').querySelector('[data-status]')).toHaveAttribute('data-status', 'expired');
     expect(fact('gone', 'Login')).toHaveTextContent('Signed out');
@@ -910,6 +965,91 @@ describe('the repair beside the diagnosis', () => {
     // A token is registered, so the unattended path is no longer offered.
     expect(screen.queryByTestId('unattended-offer')).toBeNull();
   });
+
+  it('says when a login ends, and offers the sign-in while there are still days to make it', async () => {
+    serve([
+      machine({ loginState: 'ok', loginEndsAt: at(20 * DAY) }),
+      work({ authState: 'expiring', loginState: 'expiring', loginEndsAt: at(3 * DAY) }),
+      work({
+        id: 'over',
+        name: 'over',
+        email: 'over@example.com',
+        authState: 'expired',
+        loginState: 'expired',
+        loginEndsAt: at(-2 * DAY),
+      }),
+      token({ authState: 'expiring', loginState: 'expiring', tokenExpiresAt: at(10 * DAY) }),
+    ]);
+    await mount();
+    for (const id of ['default', 'work', 'over', 'acct-ci']) open(id);
+    // Weeks left: the date, and nothing to press.
+    expect(fact('default', 'Login')).toHaveTextContent(`signed in until ${replaceByWords(at(20 * DAY))}`);
+    expect(buttons(fact('default', 'Login'))).toEqual([]);
+    // Days left: the same date beside the word, and the verb that moves it.
+    expect(fact('work', 'Login').querySelector('[data-status]')).toHaveAttribute('data-status', 'expiring');
+    expect(fact('work', 'Login')).toHaveTextContent(`signed in until ${replaceByWords(at(3 * DAY))}`);
+    expect(buttons(fact('work', 'Login'))).toEqual(['Sign in again', 'Sign out']);
+    // Past it: it ended, said as that.
+    expect(fact('over', 'Login')).toHaveTextContent(`ended ${replaceByWords(at(-2 * DAY))}`);
+    expect(fact('over', 'Login')).not.toHaveTextContent('signed in until');
+    // A token's year has its own sentence, and its own verb early.
+    expect(fact('acct-ci', 'Login')).not.toHaveTextContent('signed in until');
+    expect(buttons(fact('acct-ci', 'Login'))).toEqual(['Replace token']);
+  });
+
+  it('shows a sign-in that is already open, leads back to it and cancels it — never a second one', async () => {
+    serve([
+      machine(),
+      work({
+        id: 'prof',
+        name: 'prof',
+        email: 'prof@example.com',
+        signedIn: false,
+        authState: 'unknown',
+        signingIn: { sessionId: 'pty-7', since: at(-5 * MIN) },
+      }),
+    ]);
+    server.reads['DELETE /api/terminal'] = { closed: true, state: {} };
+    await mount();
+    open('prof');
+    const login = fact('prof', 'Login');
+    expect(within(login).getByTestId('sign-in-open')).toHaveTextContent(
+      'Sign-in open, started 5 minutes ago',
+    );
+    // The terminal that is open is the one to finish: no button starts another.
+    expect(buttons(login)).toEqual(['Continue sign-in', 'Cancel sign-in']);
+
+    fireEvent.click(within(login).getByRole('button', { name: 'Continue sign-in' }));
+    expect(window.location.hash).toBe('#/sessions/pty-7');
+    expect(writes()).toEqual([]);
+
+    fireEvent.click(within(fact('prof', 'Login')).getByRole('button', { name: 'Cancel sign-in' }));
+    await waitFor(() => expect(writes()).toEqual([{ method: 'DELETE', path: '/api/terminal?id=pty-7' }]));
+    expect(await screen.findByText('Sign-in closed. Whatever it finished is read back.')).toBeInTheDocument();
+  });
+
+  it('says so when a press only went back to a sign-in that was already open', async () => {
+    serve([machine(), work({ id: 'prof', name: 'prof', email: 'prof@example.com', signedIn: false })]);
+    server.reads['POST /api/accounts/login'] = {
+      accountId: 'prof',
+      command: 'claude auth login',
+      mode: 'embedded',
+      reused: true,
+      terminal: { sessionId: 'pty-7', token: 't', expiresAt: NOW + HOUR },
+    };
+    await mount();
+    open('prof');
+    fireEvent.click(within(fact('prof', 'Login')).getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByText('Back to the sign-in that was already open.')).toBeInTheDocument();
+    expect(window.location.hash).toBe('#/sessions/pty-7');
+  });
+
+  it('reads the login’s own word under the breaker’s: a login ending soon is still offered its sign-in', async () => {
+    serve([work({ authState: 'unusable', loginState: 'expiring', loginEndsAt: at(2 * DAY) })]);
+    await mount();
+    expect(buttons(fact('work', 'Login'))).toEqual(['Sign in again', 'Sign out']);
+    expect(fact('work', 'Login')).toHaveTextContent(`signed in until ${replaceByWords(at(2 * DAY))}`);
+  });
 });
 
 describe('renaming and removing', () => {
@@ -1055,7 +1195,7 @@ describe('adding an account', () => {
         name: 'Cancel',
       }),
     );
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Add a token account' })).toBeNull());
 
     paste();
     const dialog = await screen.findByRole('dialog', { name: 'Add a token account' });
@@ -1078,16 +1218,17 @@ describe('adding an account', () => {
     expect(
       await screen.findByText('Account added. Its meters appear once the endpoint answers.'),
     ).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Add a token account' })).toBeNull());
     await waitFor(() => expect(reads('/api/accounts')).toBe(2));
   });
 
   it('offers the unattended path where every account is a login that lapses, beside the paste that takes it', async () => {
     serve([machine({ unattended: OFFER })]);
     await mount();
+    const add = group('add-account');
     const offer = screen.getByTestId('unattended-offer');
     expect(offer).toHaveTextContent(OFFER);
-    expect(group('add-account')).toContainElement(offer);
+    expect(add).toContainElement(offer);
     fireEvent.click(within(group('add-account')).getByRole('button', { name: 'Paste a token' }));
     expect(await screen.findByRole('dialog', { name: 'Add a token account' })).toBeInTheDocument();
   });
@@ -1099,6 +1240,7 @@ describe('without --allow-accounts', () => {
       [
         machine({ authState: 'expired', email: 'one@example.com' }),
         work({ id: 'info', name: 'info', email: 'One@Example.com' }),
+        work({ id: 'info-2', name: 'info again', email: 'one@example.com' }),
         token({ authState: 'signed-out' }),
       ],
       { allowAccounts: false },
@@ -1110,21 +1252,18 @@ describe('without --allow-accounts', () => {
     );
 
     // Reading never needs the flag.
-    expect(rowOf('default')).toHaveTextContent('5-hour 42 %');
+    expect(rowOf('default')).toHaveTextContent('Its login expired.');
     expect(screen.getByRole('button', { name: 'Refresh every account' })).toBeEnabled();
+    // Each is re-read by itself too: on its strip, or in its Windows fold where the door is another.
     for (const id of ['default', 'info', 'acct-ci']) {
-      expect(within(rowOf(id)).getByRole('button', { name: 'Refresh' })).toBeEnabled();
       open(id);
+      expect(within(rowOf(id)).getByRole('button', { name: 'Refresh' })).toBeEnabled();
     }
     expect(within(fact('default', 'Login')).getByRole('button', { name: 'Copy the command' })).toBeEnabled();
 
     // Every press that changes what a run may spend is held, and says why.
-    const add = group('add-account');
-    const held = [
-      within(add).getByLabelText('Sign another account in'),
-      within(add).getByRole('button', { name: 'Sign in' }),
-      within(add).getByRole('button', { name: 'Paste a token' }),
-      within(screen.getByTestId('duplicate-identity')).getByRole('button', { name: 'Remove info' }),
+    const page = [
+      within(screen.getByTestId('duplicate-identity')).getByRole('button', { name: 'Remove info again' }),
       within(fact('default', 'Login')).getByRole('button', { name: 'Sign in again' }),
       within(fact('acct-ci', 'Login')).getByRole('button', { name: 'Replace token' }),
       ...['default', 'info', 'acct-ci'].map((id) =>
@@ -1132,11 +1271,8 @@ describe('without --allow-accounts', () => {
       ),
       ...['info', 'acct-ci'].map((id) => within(rowOf(id)).getByRole('button', { name: 'Remove' })),
     ];
-    for (const control of held) expect(control).toBeDisabled();
-    expect(within(add).getByRole('button', { name: 'Paste a token' })).toHaveAttribute(
-      'title',
-      'Start the console with --allow-accounts to change an account.',
-    );
+    for (const control of page) expect(control).toBeDisabled();
+    for (const control of page) fireEvent.click(control);
     expect(within(fact('info', 'Name')).getByRole('button', { name: 'Rename' })).toHaveAttribute(
       'title',
       'Start the console with --allow-accounts to change an account.',
@@ -1145,11 +1281,22 @@ describe('without --allow-accounts', () => {
       'title',
       'Start the console with --allow-accounts to repair an account.',
     );
+    const add = group('add-account');
+    const held = [
+      within(add).getByLabelText('Sign another account in'),
+      within(add).getByRole('button', { name: 'Sign in' }),
+      within(add).getByRole('button', { name: 'Paste a token' }),
+    ];
+    for (const control of held) expect(control).toBeDisabled();
+    expect(within(add).getByRole('button', { name: 'Paste a token' })).toHaveAttribute(
+      'title',
+      'Start the console with --allow-accounts to change an account.',
+    );
 
     // A held press sends nothing and opens nothing.
     for (const control of held) fireEvent.click(control);
     expect(screen.queryByRole('alertdialog')).toBeNull();
-    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Add a token account' })).toBeNull();
     expect(writes()).toEqual([]);
   });
 

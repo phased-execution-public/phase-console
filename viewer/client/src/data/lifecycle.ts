@@ -41,7 +41,7 @@ export const LIFECYCLE_WORDS: Readonly<Record<LifecycleVerb, { label: string; ti
  */
 export interface LifecycleContext {
   queued?: boolean;
-  resumed?: { act: 'pause-cancelled' | 'relaunched' };
+  resumed?: { act: 'pause-cancelled' | 'relaunched' | 'halt-lifted' };
 }
 
 /** A run's freeze, wherever it is recorded — the run's slot, or the lane's. */
@@ -129,6 +129,14 @@ export function lifecycleToast(
     case 'resume':
       if (context.resumed?.act === 'relaunched') {
         return { message: `${slug} started again — with its own settings, from where it paused`, tone: 'ok' };
+      }
+      // A halt on a plan the engine could not read, lifted because it reads
+      // again (steady-console phase 3, #504): the run drives on as it was.
+      if (context.resumed?.act === 'halt-lifted') {
+        return {
+          message: `${slug}'s plan reads again — the halt is lifted and the run carries on`,
+          tone: 'ok',
+        };
       }
       return after?.status === 'pausing'
         ? {

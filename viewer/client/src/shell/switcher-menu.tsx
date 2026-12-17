@@ -31,6 +31,24 @@ function consoleUrl(port: number): string {
   return `${window.location.protocol}//${window.location.hostname}:${port}/`;
 }
 
+/**
+ * This page is served under the fleet's `/c/<id>/` mount (Tailscale Serve maps
+ * only 443 to the supervisor), so another console's page is a PATH on this
+ * origin — `host:port` would never load from another device (#712).
+ */
+function underFleetMount(): boolean {
+  return window.location.pathname.startsWith('/c/');
+}
+
+/**
+ * Another console's page under the mount — the same math as
+ * `data/fleet`'s `consolePathOf(id, '/')`, kept here so the FREE tree (which
+ * never imports the fleet module) navigates it the same way (#712).
+ */
+function mountedConsoleHref(id: string): string {
+  return `/c/${encodeURIComponent(id)}/`;
+}
+
 
 /**
  * The switcher's menu: this console first, every other console of the machine
@@ -112,7 +130,11 @@ export default function SwitcherMenu({
                 key={row.id}
                 disabled={row.port == null}
                 onSelect={() => {
-                  if (row.port != null) window.location.assign(consoleUrl(row.port));
+                  if (row.port != null) {
+                    window.location.assign(
+                      underFleetMount() ? mountedConsoleHref(row.id) : consoleUrl(row.port),
+                    );
+                  }
                 }}
               >
                 <span className="min-w-0 flex-1">

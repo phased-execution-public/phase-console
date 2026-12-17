@@ -229,10 +229,21 @@ test('D8 (measured-console phase 27): Context7 is pinned at or above 2.1.3 and m
   assert.equal(context7.untrustedOutput, true);
   assert.deepEqual(pinOf('context7', context7.args), { min: '2.1.3', held: true });
   assert.deepEqual(pinOf('context7', ['-y', '@upstash/context7-mcp@latest']), { min: '2.1.3', held: false }, 'a registration that drifted off the pin says so');
-  assert.equal(pinOf('github', []), undefined, 'the catalog pins nothing else');
+  assert.equal(pinOf('github', []), undefined, 'the catalog pins only the two stdio packages that carry versions');
   assert.ok(untrustedOutputOf('context7') && !untrustedOutputOf('playwright'));
   const playwright = CURATED.find((entry) => entry.id === 'playwright')!;
   assert.ok(playwright.args?.includes('--isolated'), 'one browser profile per session, so two lanes never share one');
   assert.ok(CURATED.filter((entry) => entry.pin).every((entry) => entry.args?.includes(`${entry.pin!.package}@>=${entry.pin!.min}`)),
     'every pin is in the command it ships');
+});
+
+test('N-24 (steady-console phase 33): chrome-devtools runs pinned at or above 1.15.0 and redacts network headers by default', () => {
+  const devtools = CURATED.find((entry) => entry.id === 'chrome-devtools')!;
+  assert.equal(devtools.transport, 'stdio');
+  assert.deepEqual(devtools.args, ['-y', 'chrome-devtools-mcp@>=1.15.0', '--redactNetworkHeaders'],
+    'the pinned package, with headers redacted — a trace must never leak an Authorization line');
+  assert.deepEqual(devtools.pin, { package: 'chrome-devtools-mcp', min: '1.15.0' });
+  assert.deepEqual(pinOf('chrome-devtools', devtools.args), { min: '1.15.0', held: true });
+  assert.deepEqual(pinOf('chrome-devtools', ['-y', 'chrome-devtools-mcp@latest']), { min: '1.15.0', held: false },
+    'a registration of chrome-devtools-mcp@latest is read as not held — an operator\'s own is never rewritten');
 });

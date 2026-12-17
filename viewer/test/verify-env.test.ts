@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { hardenedPath, verifyPhase } from '../server/runner/verify.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 test('hardenedPath appends only missing-and-existing standard dirs, never prepends', () => {
   const thin = hardenedPath('/nonexistent-toolchain/bin');
@@ -75,6 +76,12 @@ test('the TS loader, the TS fallbacks and scripts/verify.env agree exactly', asy
   // do here — this one is a single regex source and a character out of place
   // changes what it matches without changing anything a set could see.
   assert.equal(loaded.externalWaitSource, VERIFY_ENV_FALLBACK.externalWaitSource);
+  // The F56 ceilings (steady-console phase 31, #527): the lint's thresholds,
+  // the loader's reading and the TS fallback are one number each.
+  assert.equal(loaded.wideRepos, 3);
+  assert.equal(loaded.wideVerify, 25);
+  assert.equal(VERIFY_ENV_FALLBACK.wideRepos, loaded.wideRepos);
+  assert.equal(VERIFY_ENV_FALLBACK.wideVerify, loaded.wideVerify);
 });
 
 test('the external-clock vocabulary is the SAME string bash reads', async () => {
@@ -88,7 +95,7 @@ test('the external-clock vocabulary is the SAME string bash reads', async () => 
   const { execFileSync } = await import('node:child_process');
   const scripts = join(SKILL_DIR, 'scripts');
 
-  const fromBash = execFileSync('bash', [
+  const fromBash = execFileSync(vettedBash(), [
     '-c', `. "${scripts}/verify.env"; printf '%s' "$EXTERNAL_WAIT"`,
   ], { encoding: 'utf8' });
   assert.equal(fromBash, loadVerifyEnv(scripts).externalWaitSource);
@@ -136,7 +143,7 @@ test('every construct in the shared vocabulary is legal in BOTH dialects', async
   ];
   for (const [input, want] of cases) {
     assert.equal(js.test(input), want, `JS disagrees about: ${input}`);
-    const code = execFileSync('bash', [
+    const code = execFileSync(vettedBash(), [
       '-c',
       `. "${scripts}/verify.env"; printf '%s' ${JSON.stringify(input)} | grep -qE "$EXTERNAL_WAIT" && echo 1 || echo 0`,
     ], { encoding: 'utf8' }).trim();
@@ -167,7 +174,7 @@ test('the AUD-34 corpus: bash and JS agree, command by command, on which ones wa
   for (const item of corpus.items) {
     const js = externalWaitMatch(env, item.command);
     assert.equal(js !== null, item.wait, `JS: #${item.id} read ${js === null ? 'no wait' : `\`${js}\``}`);
-    const bash = execFileSync('bash', ['-c', `. "${scripts}/verify.env"; external_wait_hit`], {
+    const bash = execFileSync(vettedBash(), ['-c', `. "${scripts}/verify.env"; external_wait_hit`], {
       input: item.command, encoding: 'utf8',
     }).trim();
     assert.equal(bash !== '', item.wait, `bash: #${item.id} read ${bash === '' ? 'no wait' : `\`${bash}\``}`);

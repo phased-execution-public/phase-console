@@ -10,6 +10,7 @@
 import { EVIDENCE_GIT, evidenceTreeOf, wallCommand } from './permissions/walls.ts';
 import { forcedPush, grantEndWords, type GrantRow } from './permissions/grants.ts';
 import { GRANT_SCOPE_WORDS, HAND_OFF_OPTION_ID, TURN_OPEN_GROUPS } from '../shared/turn-model.js';
+import { createHash } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { execFile } from 'node:child_process';
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
@@ -46,7 +47,7 @@ import {
   readText, readBoardText, type Board, type QaMode, type SessionPlan, type LintResult,
   type GateStatus,
 } from './engine.ts';
-import { QA_DIRECTIVES } from '../shared/plan-vocab.js';
+import { QA_DIRECTIVES, hiddenPlansOf } from '../shared/plan-vocab.js';
 import { humanStepModeFor, QA_CONFIRM } from '../shared/run-settings.js';
 import { deferableDeclaration, resumedCommand } from './runner/defer-step.ts';
 import { MCP_LOGIN_ENDS, MCP_LOGIN_WINDOW_MS, RELOGIN_CONFIRM } from '../shared/ops-vocab.js';
@@ -77,6 +78,10 @@ import {
 } from './analysis/spend.ts';
 import { renderMetrics, type MetricsProcess } from './analysis/metrics.ts';
 import { etagOf, type Encoding } from './http/compress.ts';
+import { PageMemos, type PageEntity, type PageMemo } from './http/page-reads.ts';
+import { runIndexRevision } from './runner/run-index.ts';
+import { slimRun, type SlimRun } from './runs-projection.ts';
+import { revisionOf, turnRevOf } from './service-live.ts';
 import { getHeapStatistics } from 'node:v8';
 import { activeHandles, eventLoopDelay } from './runtime-probe.ts';
 import {
@@ -154,6 +159,15 @@ import { Terminals, type SessionEvent, type SessionInfo, type SessionKind } from
 import { foldInboxTasks, type TaskItem } from './runner/tasks.ts';
 import { Journal } from './runner/journal.ts';
 import { HEALTH_SERIES_DAYS, type HealthPoint, type HealthSeriesView } from './health-series.ts';
+
+/**
+ * Whom a hand-off reached (steady-console phase 46, #692): the run's pinned note
+ * and the supervisor's chat, as every Your turn press says them, and in words
+ * (`to`) — never empty on an `ok` hand-off — with every note pinned and the
+ * answer file written. Free code reads it, so it stays outside every `!pro` region.
+ */
+export type HandOffTold = { note: string | null; chat: string | null; notes?: string[]; to: string[]; wrote?: string };
+import { vettedBash, withVettedShell } from './vetted-bash.ts';
 import { journalFile } from './runner/run-paths.ts';
 import { projectLedger, summariseLedgers, type LedgerSummary, type RunLedger } from './analysis/ledger.ts';
 import {
@@ -167,9 +181,10 @@ import {
 } from './runner/freeze.ts';
 import type { BackgroundTask, LaneLiveness } from './runner/liveness.ts';
 import { inTurnWait, selfMatchingProbe, waitScope } from './runner/liveness.ts';
-import { backgroundExitRefusal, fastGateRefusal, pollLoopNotice, selfMatchReason, stopBlock, waitProcedure } from './runner/runner-core.ts';
+import { backgroundExitRefusal, fastGateRefusal, handoffLintRefusal, pollLoopNotice, selfMatchReason, stopBlock, waitProcedure } from './runner/runner-core.ts';
 import { isStatusCapable, type PollVerdict } from '../shared/poll-loop.js';
 import { appendAck as appendRulingAck, ingestRulings, readRulings, rulingsFile, type Ruling } from './runner/rulings.ts';
+import { canRaise, runSummaries } from './runner/run-index.ts';
 import {
   autoResolveRun, childrenOf, latestRun, listRuns, loadRun, newRun, phaseRecord, pidAlive,
   reconcileRecordsAgainstBoard, resetForRetry, resolveRunsAgainst, retirePhaseHalt, runsGeneration, saveRun,
@@ -178,6 +193,7 @@ import {
   journalOf,
   runIsOver,
   setRunState,
+  accountPool,
 } from './runner/state.ts';
 import {
   consumeOutcome, inboxOutcomePhase, outcomeFileFor, outcomeInboxDir, readOutcome, type PhaseOutcome,
@@ -189,7 +205,7 @@ import { checkAuth, checkAuthFor, forgetAuth, openLoginTerminal, openCommandTerm
 import { hashedOrgId } from './accounts/learned.ts';
 import {
   AccountInUseError, Accounts, DEFAULT_ACCOUNT_ID, profileConfigDir,
-  type AccountView, type EntitlementProbeResult, type HeadroomVerdict, type TombstoneView,
+  type AccountView, type EntitlementProbeResult, type HeadroomVerdict, type SignOutResult, type TombstoneView,
 } from './accounts/index.ts';
 import { realExec, type Exec } from './accounts/credentials.ts';
 import { Mcp, type McpServerView } from './mcp/index.ts';
@@ -214,7 +230,7 @@ import {
   signInCall, signInJournalCommand, signInRefusal, type SignInCall,
   editPolicy, planPolicyPath, effectivePlanPolicyPath, notifyOutOfBand, carvedPolicy, suggestedRule,
   autoApproveFor, neverAutoApproves, hitsHidden, matchedAskRule, publishingRule, questionRule, questionsOf, planRule, reshapeReason,
-  gateForgeCall, GATE_FORGE_RULE, protectedFileCall, PROTECTED_FILE_RULE,
+  gateForgeCall, GATE_FORGE_RULE, protectedFileVerdict, PROTECTED_FILE_RULE,
   consoleForgeCall, consoleForgeException, consoleForgeRefusal, consolePorts, CONSOLE_FORGE_RULE, type ConsoleForge,
   parseRule, inertRules, HOOK_TOOLS, WRAPPERS_NOT_STRIPPED, EXTEND_CHOICES_MIN,
   PERMISSION_PROFILES, PROFILE_LABELS,
@@ -225,13 +241,14 @@ import type { CommandJudge } from './turn/guard.ts';
 import { manifestVerdict } from './runner/manifest-verdict.ts';
 
 import {
-  AUTO_GRANT_REASONS, ETA_POOL_MS, EVENT_BUFFER, HOOK_EVENTS_PER_MINUTE, HookPayloadError, HookRateError, INBOX_SOURCES, MAX_TIMER_MS, OUTCOME_INBOX_DEBOUNCE_MS, OUTCOME_INBOX_MAX_AGE_MS, PhaseClaimedError, RecoveryBusyError, UNSUPERVISED_WAIT_DEFAULT_MS, autoRecoveryClass, bucketLabel, describeExit, describeToolInput, effortOf, gitPorcelain, gitRead, lockView, modelAlias, recoveryActions, recoveryOwner, seedSkills, situationOfHalt, titleOf, type AutoRecoverResult, type Cached, type ControlResult, type DriveVehicle, type EtaPool, type EvidenceView, type LiveEvent, type LiveListener, type LockRelease, type PhaseDiagnosis, type PhaseLockView, type PhaseView, type PlanDetail, type PlanSummary, type QaOutcome, type RecoveryAction, type RouteView,
+  AUTO_GRANT_REASONS, ETA_POOL_MS, EVENT_BUFFER, HOOK_EVENTS_PER_MINUTE, HookPayloadError, HookRateError, INBOX_SOURCES, MAX_TIMER_MS, OUTCOME_INBOX_DEBOUNCE_MS, OUTCOME_INBOX_MAX_AGE_MS, PhaseClaimedError, RecoveryBusyError, UNSUPERVISED_WAIT_DEFAULT_MS, autoRecoveryClass, bucketLabel, describeExit, describeToolInput, effortOf, describeGitUnreadable, gitPorcelain, gitRead, lockView, modelAlias, recoveryActions, recoveryOwner, seedSkills, situationOfHalt, titleOf, type AutoRecoverResult, type Cached, type ControlResult, type DriveVehicle, type EtaPool, type EvidenceView, type LiveEvent, type LiveListener, type LockRelease, type PhaseDiagnosis, type PhaseLockView, type PhaseView, type PlanDetail, type PlanSummary, type QaOutcome, type RecoveryAction, type RouteView,
 } from './service-core.ts';
 import { ServiceRecovery } from './service-recovery.ts';
 import { qaAnchorPhase } from './service-runs.ts';
 import { trimOldest, NOTIFIED_CAP } from './service-base.ts';
 import type { Presence } from '../shared/run-lifecycle.js';
-import { SETTLED_WELL } from '../shared/run-lifecycle.js';
+import { SETTLED_WELL, pausedWaitOf } from '../shared/run-lifecycle.js';
+import { isLiveStatus } from '../shared/status-vocab.js';
 import { managedRoots, stagingHome, stagingNames } from './runner/worktree.ts';
 // The four launch-default vocabularies (phase 15) are read on a FREE line —
 // the settings door stores the words in both trees, and their owners ship in
@@ -248,6 +265,7 @@ import type { HandledRow } from './turn/handled.ts';
 import { PlanItems, type HeadsUp } from './turn/plan-items.ts';
 import { FirstSeen, FIRST_SEEN_FILE } from './turn/first-seen.ts';
 import { bodyCarriesSecret, type HumanStep, type StepAnswer } from './human-steps.ts';
+import { proofWords } from '../shared/proof-words.js';
 import type { InboxView as WireInboxView } from '../shared/wire/turn.js';
 
 export {
@@ -300,6 +318,30 @@ const SPEND_POOL_MAX_MS = 60_000;
  */
 export const INBOX_MAX_AGE_MS = 10_000;
 
+/**
+ * How long ONE inbox build waits on a read of the engine — a plan's board, its
+ * QA regime, the portfolio over them — before it builds on what the console
+ * last knew and lets the read finish behind it (#681). When such a read lands
+ * the inbox moves and the page is told, so the rows follow within a beat. The
+ * first Your turn after a restart waited for the engine to read every plan:
+ * 74.7 s on the hub's 213.
+ */
+export const INBOX_SOURCE_WAIT_MS = 300;
+
+/** How long reads that landed behind a build are gathered before the page is told once. */
+export const INBOX_LATE_DEBOUNCE_MS = 1_000;
+
+/**
+ * How long a PAGE's read of the inbox or of Your turn waits for a rebuild
+ * before it is answered from the last build (#681, #652): the page gets the
+ * list it was already showing, at once, and is told when the rebuild lands.
+ * A press never takes this path — it reads the build it would act on.
+ */
+export const INBOX_SOON_MS = 400;
+
+/** A build older than this is never served in place of a rebuild: the page waits for the real one. */
+export const INBOX_SOON_MAX_AGE_MS = 10 * 60_000;
+
 /** The longest reason *I can't do this* keeps — a sentence or two, said on the item and to its run. */
 export const TURN_CANNOT_REASON_MAX = 500;
 
@@ -309,10 +351,27 @@ export type InboxEntity = {
   body: Buffer;
   /** Each coding packed at most once, on first ask. */
   packed: Partial<Record<Encoding, Promise<Buffer>>>;
+  /** The page revision it was built at (`x-phase-console-rev`, steady-console phase 43). */
+  rev?: string;
 };
 
-/** One memoised inbox: the view, the key it was built at, and when. */
-type InboxMemo = { key: string; at: number; view: InboxView; entity?: InboxEntity };
+/** One memoised inbox: the view, the key it was built at, its page revision, and when. */
+type InboxMemo = { key: string; rev: string; at: number; view: InboxView; entity?: InboxEntity };
+
+/** A page answer's validator and the page revision it stands at — what a 304 decided before any build carries. */
+export type PageHeld = { etag: string; rev: string };
+
+/** A page answer's body as the route sends it, its validator, its codings, its page revision — and the value it encodes, for the route's wire type. */
+export type PageAnswer<T = unknown> = PageEntity & { rev: string; value: T };
+
+/** One JSON body per build, hashed once; a rebuild that came out the same keeps the codings already packed. */
+function pageEntityOf<T>(value: T, previous: PageMemo<T> | undefined): PageEntity {
+  const body = Buffer.from(JSON.stringify(value) ?? 'null', 'utf8');
+  const etag = etagOf(body);
+  return previous?.entity.etag === etag ? previous.entity : { etag, body, packed: {} };
+}
+
+const seenShape = (seen: string | null | undefined): string => (seen && Number.isFinite(Date.parse(seen)) ? new Date(Date.parse(seen)).toISOString() : '');
 
 /** What a QA directive may be set to — `shared/plan-vocab.js` `QA_DIRECTIVES`. */
 export type QaDirective = (typeof QA_DIRECTIVES)[number];
@@ -325,6 +384,20 @@ export type QaModeSetOutcome = {
   plan?: QaMode;
   /** The named phase's own regime after the write, when the switch was per phase. */
   phase?: { phase: number; regime: QaMode };
+};
+
+/** What the sign-in door answers (`Service.beginAccountLogin`). */
+export type AccountLoginAnswer = {
+  accountId: string;
+  command: string;
+  mode: 'embedded' | 'external' | 'command' | 'replace-token' | 'warn';
+  terminal?: { sessionId: string; token: string; expiresAt: number };
+  /** `embedded` only: the sign-in already open for this account was handed back — nothing new was started. */
+  reused?: boolean;
+  detail?: string;
+  /** `warn` only: what a re-login would do, and the live runs it would end. */
+  warning?: string;
+  runs?: string[];
 };
 
 /** `terminals.state()` with each QA reviewer's task list folded on — `GET /api/terminal`'s body. */
@@ -366,16 +439,57 @@ const GUIDE_COPY_MAX = 24_576;
 
 /**
  * A run's unpushed work as Your turn's heads-ups (measured-console phase 12,
- * #397): one per phase whose record names commits no push has carried to
- * `origin` — nothing checks it, and it goes the moment a read finds none.
+ * #397): ONE per run and repository (steady-console phase 25, #562), naming
+ * the newest record's count — the phase that read it last holds every commit
+ * the earlier ones made on that branch. Nothing checks it; it goes when the
+ * records do (`rereadUnpushed`: a head on `origin`, or a settled run's tree
+ * gone), and a closed plan's run raises none (#563).
  */
-export function unpushedHeadsUp(state: RunState | null | undefined): HeadsUp[] {
-  if (!state) return [];
-  return Object.entries(state.phases ?? {}).flatMap(([phase, record]) => {
-    const trees = record?.unpushed?.trees ?? [];
-    if (!trees.length) return [];
-    const said = trees.map((tree) => `${tree.ahead} commit${tree.ahead === 1 ? '' : 's'} on ${tree.branch} in ${tree.repo}`).join(', ');
-    return [{ slug: state.slug, id: `unpushed-p${phase}`, what: `Phase ${phase} left unpushed work in its checkout: ${said} — not on origin until a push lands` }];
+export function unpushedHeadsUp(state: RunState | null | undefined, closed = false): HeadsUp[] {
+  if (!state || closed) return [];
+  const newest = new Map<string, { phase: number; at: number; repo: string; branch: string; ahead: number }>();
+  for (const [key, record] of Object.entries(state.phases ?? {})) {
+    const unpushed = record?.unpushed;
+    if (!unpushed?.trees?.length) continue;
+    const at = Date.parse(unpushed.at);
+    const phase = Number(key);
+    for (const tree of unpushed.trees) {
+      const id = `${tree.repo}\n${tree.branch}`;
+      const was = newest.get(id);
+      const later = !was || (Number.isFinite(at) && (!Number.isFinite(was.at) || at > was.at)) || (at === was.at && phase > was.phase);
+      if (later) newest.set(id, { phase, at, repo: tree.repo, branch: tree.branch, ahead: tree.ahead });
+    }
+  }
+  return [...newest.entries()].map(([id, tree]) => ({
+    slug: state.slug,
+    id: `unpushed-${createHash('sha256').update(id).digest('hex').slice(0, 12)}`,
+    what: `${tree.ahead} commit${tree.ahead === 1 ? '' : 's'} on ${tree.branch} in ${tree.repo} ${tree.ahead === 1 ? 'is' : 'are'} not on origin `
+      + `— Phase ${tree.phase} read ${tree.ahead === 1 ? 'it' : 'them'} unpushed; this goes when a push lands`,
+  }));
+}
+
+/**
+ * A §Verification line this run's verdicts left unverified phase after phase
+ * (steady-console phase 17, N-32) — inherited or unproven every time, so no
+ * phase has proven it: ONE heads-up per line, naming the line, the phases and
+ * where its first red was read (a baseline or a verdict, and when). It goes
+ * when the line reads green — in a verdict or the terminal — or is waived; a
+ * fourth phase adds no second item. A closed plan's run shows none (`closed`).
+ */
+export function unverifiedHeadsUp(state: RunState | null | undefined, closed = false): HeadsUp[] {
+  if (!state?.unverifiedLines || closed) return [];
+  return Object.entries(state.unverifiedLines).flatMap(([key, line]) => {
+    if (!line.raised) return [];
+    const said = line.command.length > 60 ? `${line.command.slice(0, 59).trimEnd()}…` : line.command;
+    const phases = line.phases.length > 1
+      ? `${line.phases.slice(0, -1).join(', ')} and ${line.phases[line.phases.length - 1]}` : String(line.phases[0]);
+    const at = line.first.at.replace('T', ' ').slice(0, 16);
+    return [{
+      slug: state.slug,
+      id: `unverified-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`,
+      what: `A §Verification line went unverified ${line.phases.length} phases running: \`${said}\` — inherited or `
+        + `unproven in phases ${phases}; its first red was read on phase ${line.first.phase}'s ${line.first.source} at ${at}Z`,
+    }];
   });
 }
 
@@ -396,7 +510,22 @@ function deniedCommandField(command: unknown): { command?: string } {
   const kept = wallCommand(command);
   return kept ? { command: kept } : {};
 }
+
+/** The declared exits that leave a handoff, and so pass the handoff lint at Stop (steady-console phase 4, #496). */
+const LEAVES_A_HANDOFF: ReadonlySet<string> = new Set(['complete', 'partial', 'waiting-external', 'blocked', 'needs-human']);
+
 export class Service extends ServiceRecovery {
+  /**
+   * The page answers memoised by their inputs (steady-console phase 43, #652
+   * item 4): Your turn per `seen`, the plan list per `?hidden`, the runs list.
+   * Each answers a conditional GET with a 304 from its inputs alone, and one
+   * build of each kind runs at a time (`http/page-reads.ts`).
+   */
+  private turnMemos = new PageMemos<TurnAnswer>('turn', INBOX_MAX_AGE_MS, pageEntityOf);
+  private plansMemos = new PageMemos<PlanSummary[]>('plans', INBOX_MAX_AGE_MS, pageEntityOf);
+  private runsMemos = new PageMemos<SlimRun[]>('runs', INBOX_MAX_AGE_MS, pageEntityOf);
+  /** A plan list was answered without its boards: it is told when they land (#684). */
+  private plansServedKnown = false;
   /** The attention inbox, memoised per shape (`all` or not) — see `attention`. */
   private inboxMemo = new Map<boolean, InboxMemo>();
   /** The build in flight per shape, and the key it is building. */
@@ -1108,18 +1237,36 @@ export class Service extends ServiceRecovery {
    * no pty to be had (node-pty missing, headless), the same command is opened
    * in Terminal.app or handed back for the operator to paste; `completeLogin`
    * then runs on the next accounts read instead of on an exit event.
+   *
+   * One sign-in per account (#543): a press while one is still open hands back
+   * that terminal (`reused`) instead of starting a second `claude auth login`
+   * for the same profile. Two presses at once are one after the other
+   * (`loginOpening`), so the second finds the terminal the first opened. A
+   * press that names no account registers a new profile, and waits for nobody.
+   *
+   * `actor` is who pressed (#541), kept while the embedded terminal is open:
+   * when it exits well on an account the breaker still sets aside, that press
+   * is what licenses the one check `finishSignIn` runs. The other two shapes
+   * have no exit to hang it on, and a caller that names nobody is read back
+   * and never checked.
    */
-  async beginAccountLogin(options: { accountId?: string; name?: string; confirm?: unknown }): Promise<{
-    accountId: string;
-    command: string;
-    mode: 'embedded' | 'external' | 'command' | 'replace-token' | 'warn';
-    terminal?: { sessionId: string; token: string; expiresAt: number };
-    detail?: string;
-    /** `warn` only: what a re-login would do, and the live runs it would end. */
-    warning?: string;
-    runs?: string[];
-  }> {
+  async beginAccountLogin(options: { accountId?: string; name?: string; confirm?: unknown }, actor?: Actor): Promise<AccountLoginAnswer> {
     this.assertAccountsAllowed();
+    const id = options.accountId;
+    if (!id) return this.openAccountLogin(options, actor);
+    const before = this.loginOpening.get(id) ?? Promise.resolve();
+    const mine = before.then(() => this.openAccountLogin(options, actor));
+    // What the next press waits on: this one settled, however it ended.
+    const settled = mine.then(() => undefined, () => undefined);
+    this.loginOpening.set(id, settled);
+    try {
+      return await mine;
+    } finally {
+      if (this.loginOpening.get(id) === settled) this.loginOpening.delete(id);
+    }
+  }
+
+  private async openAccountLogin(options: { accountId?: string; name?: string; confirm?: unknown }, actor?: Actor): Promise<AccountLoginAnswer> {
     let accountId = options.accountId;
     // Every kind has a way back now (control-tower phase 13, #33). A TOKEN is
     // not signed in — its credential is replaced, keeping its id — so the door
@@ -1128,6 +1275,24 @@ export class Service extends ServiceRecovery {
     if (accountId && !meta) throw new Error('No such account.');
     if (accountId && meta?.kind === 'token') {
       return { accountId, command: 'claude setup-token', mode: 'replace-token' };
+    }
+    // A sign-in already open for this account is the one to finish. It stands
+    // before the machine login's warning on purpose: going back to a terminal
+    // the person already opened starts nothing.
+    const open = accountId ? this.openLogin(accountId) : undefined;
+    if (accountId && open) {
+      const again = await this.terminals.mint(open.id);
+      if (again.ok) {
+        if (actor) this.loginPresses.set(accountId, actor);
+        const openDir = accountId === DEFAULT_ACCOUNT_ID ? null : profileConfigDir(accountId);
+        return {
+          accountId,
+          command: openDir ? `CLAUDE_CONFIG_DIR=${shellQuote(openDir)} claude auth login` : 'claude auth login',
+          mode: 'embedded',
+          terminal: { sessionId: again.sessionId, token: again.token, expiresAt: again.expiresAt },
+          reused: true,
+        };
+      }
     }
     // The MACHINE login signs in with the CLI's own `claude auth login` and no
     // CLAUDE_CONFIG_DIR — the CLI logging itself in is not a second writer of
@@ -1158,6 +1323,8 @@ export class Service extends ServiceRecovery {
     const dir = machine ? null : profileConfigDir(accountId);
     const command = dir ? `CLAUDE_CONFIG_DIR=${shellQuote(dir)} claude auth login` : 'claude auth login';
 
+    // Recorded before the terminal exists: its exit is what reads the press.
+    if (actor) this.loginPresses.set(accountId, actor);
     const minted = await this.terminals.mint(undefined, undefined, {
       kind: 'claude',
       file: 'claude',
@@ -1177,6 +1344,7 @@ export class Service extends ServiceRecovery {
         terminal: { sessionId: minted.sessionId, token: minted.token, expiresAt: minted.expiresAt },
       };
     }
+    this.loginPresses.delete(accountId);
 
     const external = openCommandTerminal(command);
     const detail = external.detail ?? minted.error;
@@ -1210,8 +1378,14 @@ export class Service extends ServiceRecovery {
     return views.find((v) => v.id === id);
   }
 
-  /** Every account at once — what a panel's "Refresh" asks for. */
+  /**
+   * Every account at once — what a panel's "Refresh" asks for. The logins
+   * first, as `refreshAccount` reads one: the two buttons share a name, and
+   * this one re-read only the meters, so a sign-in made outside the console
+   * was not seen by it.
+   */
   async refreshAllAccounts(): Promise<AccountView[]> {
+    await this.accounts.rereadProfileLogins();
     await this.accounts.refreshAllUsage();
     return this.accounts.list();
   }
@@ -1294,6 +1468,51 @@ export class Service extends ServiceRecovery {
    * act (it widens what every future run may spend), so it rides the same
    * `--allow-accounts` gate as add/remove.
    */
+  /**
+   * Sign a profile out (steady-console phase 27, #548): the CLI's own `claude auth logout` under
+   * the profile's config dir, the registration kept whole. A registration-class act — it ends a
+   * login every future run could have spent — so it rides `--allow-accounts` like add and remove.
+   */
+  async signOutAccount(id: string, actor: Actor): Promise<SignOutResult> {
+    this.assertAccountsAllowed();
+    return this.accounts.signOut(id, actor.by);
+  }
+
+  /**
+   * Set or clear an account's *Not used here* (steady-console phase 27, N-26): out of every pool and
+   * every Your turn item on this console while it stands; the login and the registration untouched.
+   * It moves where future runs may spend, so it rides `--allow-accounts` like the clearance.
+   */
+  async markAccountNotUsed(id: string, on: boolean, actor: Actor): Promise<AccountView | undefined> {
+    this.assertAccountsAllowed();
+    const view = await this.accounts.markNotUsed(id, on, actor.by);
+    // A cleared mark may be the room a queued entry waits on: admit on this scan.
+    if (view && !on) this.scheduler.poll();
+    return view;
+  }
+
+  /**
+   * The inbox's accounts and MCP servers, each with its `need` (steady-console phase 27, #546):
+   * `live` when a run that is live, or paused on its own clock (`pausedWaitOf`), pays with the
+   * account or names it in its pool — or, for a server, when that run's plan names it. A halted,
+   * parked, interrupted, finished or person-paused run needs nothing.
+   */
+  private needFacts(runs: readonly RunState[], accounts: readonly AccountView[], mcp: readonly McpServerView[]) {
+    const needed = new Set<string>();
+    const servers = new Set<string>();
+    for (const run of runs) {
+      if (!isLiveStatus(run.status) && !pausedWaitOf(run as never)) continue;
+      needed.add(run.accountId ?? DEFAULT_ACCOUNT_ID);
+      for (const id of accountPool(run) ?? []) needed.add(id);
+      const plan = this.store?.get(run.slug)?.plan;
+      for (const row of plan?.graph ?? []) for (const id of mcpServersFor(plan, row.phase)) servers.add(id);
+    }
+    return {
+      accounts: accounts.map((view) => ({ ...view, need: needed.has(view.id) ? 'live' as const : 'none' as const })),
+      mcp: mcp.map((view) => ({ ...view, need: servers.has(view.id) ? 'live' as const : 'none' as const })),
+    };
+  }
+
   async clearRetiredAccount(id: string, actor: Actor): Promise<AccountView | undefined> {
     this.assertAccountsAllowed();
     if (!this.accounts.has(id)) return undefined;
@@ -1314,9 +1533,24 @@ export class Service extends ServiceRecovery {
 
   /** The registry, already redacted by the facade. Never gated — this is display. */
   async listMcp(): Promise<McpServerView[]> {
-    // A person is reading the health answer, so the clock keeps its pace (#73).
-    // Only here and at Refresh: the clock's own announcement lists too.
-    this.mcp.consumed();
+    // A pure read of the cache: the inbox builds this every few seconds, and
+    // a read that moved the probe's pace is what kept it at five minutes
+    // (steady-console phase 7, N-62).
+    return this.mcp.list();
+  }
+
+  /**
+   * `GET /api/mcp`: the cached rows at once, and — when they are older than
+   * the TTL — a probe started off the request path whose rows arrive by the
+   * `mcp` event (steady-console phase 7, N-62). Through the existing
+   * `mcp-health-probe` door with `via: event`; a frozen console starts none.
+   */
+  async readMcp(): Promise<McpServerView[]> {
+    if (!this.fleetHold()) {
+      void this.mcp
+        .refresh({ via: 'event', ...(this.root ? { cwd: this.root.path } : {}) })
+        .catch((error: unknown) => log.warn('mcp.health.tick-failed', { error: (error as Error).message }));
+    }
     return this.mcp.list();
   }
 
@@ -1337,7 +1571,6 @@ export class Service extends ServiceRecovery {
    * that linted clean a moment ago may not now.
    */
   async refreshMcp(force = false): Promise<McpServerView[]> {
-    this.mcp.consumed();
     await this.mcp.refresh({ force, ...(this.root ? { cwd: this.root.path } : {}) });
     invalidate();
     const servers = await this.mcp.list();
@@ -1403,6 +1636,11 @@ export class Service extends ServiceRecovery {
       // used to be treated as unrelated. The operator has said this run does
       // not get that server; the run should stop waiting to be told again.
       if (!body.enabled) void this.healMcpParks(id);
+    }
+    // *Not used here* (steady-console phase 27, N-26): the server raises no sign-in item while
+    // it stands, and the stale pass closes the one already open on the next fold.
+    if (typeof body.notUsed === 'boolean') {
+      if (!this.mcp.markNotUsed(id, body.notUsed, 'operator')) return undefined;
     }
     if (typeof body.secret === 'string' && body.secretRef && typeof body.secretRef === 'object') {
       await this.mcp.setSecret(id, body.secretRef as never, body.secret);
@@ -2109,10 +2347,16 @@ export class Service extends ServiceRecovery {
     this.mcpEmitTimer.unref?.();
   }
 
-  protected emitAccounts(): void {
+  protected emitAccounts(cause: 'change' | 'tally' = 'change'): void {
+    if (cause === 'change') this.accountsChangePending = true;
     if (this.accountsEmitTimer) return;
     this.accountsEmitTimer = setTimeout(() => {
       this.accountsEmitTimer = null;
+      // A frame that moved only today's tally says so: every live lane's meter
+      // books a row at least each five minutes, and none of them is anything
+      // Your turn shows (steady-console phase 43, #652).
+      const tally = !this.accountsChangePending;
+      this.accountsChangePending = false;
       // Every accounts change is a fresh reading as far as a usage wall is
       // concerned (#78): a meter read under the wall, a spend that lifted it, a
       // switch to an account that can pay. Each runner re-reads the walls its
@@ -2123,7 +2367,7 @@ export class Service extends ServiceRecovery {
       void this.accounts.list()
         .then((accounts) => {
           let today: { day: string; accounts: Record<string, unknown> } | undefined;
-          this.emit('accounts', { accounts, ...(today ? { today } : {}) });
+          this.emit('accounts', { accounts, ...(today ? { today } : {}), ...(tally ? { tally: true } : {}) });
         })
         .catch((error) => log.warn('accounts.emit-failed', { error }));
     }, 150);
@@ -2151,8 +2395,8 @@ export class Service extends ServiceRecovery {
    * after `INBOX_MAX_AGE_MS`, for the inputs that announce no change of their
    * own (the clocks, a ledger a session appended to).
    */
-  async attention(all = false): Promise<InboxView> {
-    return (await this.inboxMemoFor(all)).view;
+  async attention(all = false, opts: { soon?: boolean } = {}): Promise<InboxView> {
+    return (await (opts.soon ? this.inboxMemoSoon(all) : this.inboxMemoFor(all))).view;
   }
 
   /**
@@ -2184,8 +2428,132 @@ export class Service extends ServiceRecovery {
     }));
   }
 
-  async turnAnswer(opts: { seen?: string | null } = {}): Promise<TurnAnswer> {
-    const inbox = await this.attention(true);
+  async turnAnswer(opts: { seen?: string | null; soon?: boolean } = {}): Promise<TurnAnswer> {
+    // `soon` is the PAGE's read (`GET /api/turn`): answered from the last
+    // build when a rebuild is slow (`inboxMemoSoon`). A press reads the build
+    // it acts on, and never passes it.
+    return this.turnFrom(await this.attention(true, { soon: opts.soon === true }), opts);
+  }
+
+  /**
+   * `GET /api/turn`'s answer (steady-console phase 43, #652 item 4): memoised
+   * per `seen` at the turn's inputs — the inbox's input revisions and the
+   * turn's own (`turnRevision`) — so an unchanged estate is answered from the
+   * memo, and a conditional read with a 304 before anything is built
+   * (`turnEtag`). Built on the inbox's last build when a rebuild is slow, and
+   * then kept at THAT build's inputs, so the next read after the rebuild lands
+   * builds again.
+   */
+  async turnEntity(seen: string | null | undefined, opts: { soon?: boolean } = {}): Promise<PageAnswer<TurnAnswer>> {
+    const shape = seenShape(seen);
+    const memo = await this.turnMemos.get(shape, () => this.turnKey(), () => this.pageRevs().turn, async () => {
+      // Through `attention`, the one read a press's `turnAnswer` makes too.
+      // The inputs it stood on are its memo's — only while the view IS that
+      // memo's; any other view (a build landed meanwhile, a wrapped read) is
+      // answered at no inputs and no revision — the next read builds again,
+      // and a page holding it skips no frame.
+      const view = await this.attention(true, { soon: opts.soon === true });
+      const value = this.turnFrom(view, { seen: shape || null });
+      const inbox = this.inboxMemo.get(true);
+      if (inbox?.view !== view) return { value, from: { key: '', rev: '' } };
+      return inbox.key === this.inboxKey(true) ? { value }
+        : { value, from: { key: `${inbox.key}|t${this.turnRevision}`, rev: turnRevOf(inbox.rev, this.turnRevision) } };
+    });
+    return { ...memo.entity, rev: memo.rev, value: memo.value };
+  }
+
+  /** The validator `GET /api/turn?seen=` would answer with now, or null when that takes a build (#652 item 4). */
+  turnEtag(seen: string | null | undefined): PageHeld | null {
+    const memo = this.turnMemos.current(seenShape(seen), this.turnKey());
+    return memo ? { etag: memo.entity.etag, rev: memo.rev } : null;
+  }
+
+  /** What Your turn is a function of: the inbox's inputs and the turn's own revision. */
+  private turnKey(): string {
+    return `${this.inboxKey(true)}|t${this.turnRevision}`;
+  }
+
+  /**
+   * `GET /api/plans` (steady-console phase 43, #684): this revision's list when
+   * it lands within `INBOX_SOON_MS`, else the list from what the console
+   * already knows (`summariesKnown` — each plan's last good board, or its
+   * roster row) at once, and one `boards` tick when the real build lands. It
+   * used to await every open plan's board: 3 minutes on the hub at load 110.
+   */
+  async plansEntity(withHidden = false): Promise<PageAnswer<PlanSummary[]>> {
+    const shape = withHidden ? 'hidden' : 'shown';
+    const fresh = this.plansMemos.get(shape, () => this.plansKey(withHidden), () => this.plansRev(withHidden), async () => ({
+      value: await this.summaries({ withHidden }),
+    }));
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), INBOX_SOON_MS); });
+    try {
+      const first = await Promise.race([fresh, late]);
+      if (first) return { ...first.entity, rev: first.rev, value: first.value };
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!this.plansServedKnown) {
+      this.plansServedKnown = true;
+      const landed = (): void => {
+        this.plansServedKnown = false;
+        this.emit('boards', { at: new Date().toISOString() });
+      };
+      void fresh.then(landed, landed);
+    }
+    const known = this.summariesKnown({ withHidden });
+    log.info('plans.answered-known', { plans: known.length, pending: known.filter((one) => one.boardPending).length });
+    // No revision: a page holding this list reads again on the tick.
+    return { ...pageEntityOf(known, undefined), rev: '', value: known };
+  }
+
+  /** The validator `GET /api/plans` would answer with now, or null when that takes a build (#652 item 4). */
+  plansEtag(withHidden = false): PageHeld | null {
+    const memo = this.plansMemos.current(withHidden ? 'hidden' : 'shown', this.plansKey(withHidden));
+    return memo ? { etag: memo.entity.etag, rev: memo.rev } : null;
+  }
+
+  /** What the plan list is a function of: each plan's revision, the hidden set, the run index, the boards read. */
+  private plansKey(withHidden: boolean): string {
+    const hidden = [...(this.prefs.hiddenPlans ?? [])].sort().join(',');
+    const plans = (this.store?.list() ?? []).map((record) => `${record.slug}@${record.revision}`).join(',');
+    return `${withHidden ? 'all' : 'shown'}|g${this.generation}|h${hidden}|i${runIndexRevision()}|b${this.boardsLanded}|${plans}`;
+  }
+
+  private plansRev(withHidden: boolean): string {
+    return revisionOf(`${this.pageRevs().inbox}|${this.plansKey(withHidden)}`);
+  }
+
+  /**
+   * `GET /api/runs`' slim list (steady-console phase 43): memoised at its
+   * inputs — the run index's revision and every run frame emitted since — so
+   * an unchanged estate costs no build and a conditional read a 304 before one.
+   */
+  async runsEntity(): Promise<PageAnswer<SlimRun[]>> {
+    const memo = await this.runsMemos.get('slim', () => this.runsKey(), () => revisionOf(this.runsKey()), async () => ({
+      value: (await this.allRuns()).map((one) => slimRun(one, this.runLiveness(one.slug, one), Date.now(), this.heldBoardDone(one.slug))),
+    }));
+    return { ...memo.entity, rev: memo.rev, value: memo.value };
+  }
+
+  /** The validator `GET /api/runs` would answer with now, or null when that takes a build (#652 item 4). */
+  runsEtag(): PageHeld | null {
+    const memo = this.runsMemos.current('slim', this.runsKey());
+    return memo ? { etag: memo.entity.etag, rev: memo.rev } : null;
+  }
+
+  private runsKey(): string {
+    // `b`: a board that lands moves each row's word over it (steady-console phase 23, N-14).
+    return `slim|g${this.generation}|i${runIndexRevision()}|w${this.runsRevision}|b${this.boardsLanded}`;
+  }
+
+  /** How many builds each page kind has started — `page-read-cost.test.ts` holds them still across a hundred 304s. */
+  pageBuilds(): { turn: number; plans: number; runs: number } {
+    return { turn: this.turnMemos.builds, plans: this.plansMemos.builds, runs: this.runsMemos.builds };
+  }
+
+  /** Your turn over one inbox build — the page's memo and a press's read fold the same way. */
+  private turnFrom(inbox: InboxView, opts: { seen?: string | null }): TurnAnswer {
     let steps: HumanStep[] = [];
     try { steps = this.humanStepsNow().all(); } catch { /* an unreadable ledger is an empty one */ }
     let requests: AuthorityRequest[] = [];
@@ -2205,10 +2573,23 @@ export class Service extends ServiceRecovery {
       planItem: (step) => this.planItems.wordsFor(step),
       // The open plans' heads-ups — errands rows no bullet names (turn-by-turn phase 4).
       headsUp: [
-        ...(this.store?.list() ?? []).filter((record) => !this.isClosedPlan(record.slug))
+        ...(this.store?.list() ?? []).filter((record) => !this.isClosedPlan(record.slug) && !this.isPlanHidden(record.slug))
           .flatMap((record) => { try { return this.planItems.headsUp(record.slug); } catch { return []; } }),
         // …and each run's unpushed work (measured-console phase 12, #397): until a push lands.
-        ...[...this.runners.values()].flatMap((runner) => { try { return unpushedHeadsUp(runner.current()); } catch { return []; } }),
+        // One per run and repository, and none for a closed plan (steady-console phase 25, #562 and #563).
+        ...[...this.runners.values()].flatMap((runner) => {
+          try {
+            const state = runner.current();
+            return state ? unpushedHeadsUp(state, this.isClosedPlan(state.slug)) : [];
+          } catch { return []; }
+        }),
+        // …and each open plan's run's lines its verdicts keep leaving unverified (N-32).
+        ...[...this.runners.values()].flatMap((runner) => {
+          try {
+            const state = runner.current();
+            return state ? unverifiedHeadsUp(state, this.isClosedPlan(state.slug)) : [];
+          } catch { return []; }
+        }),
       ],
       // What a person pressed on a projected item, for Done (turn-by-turn phase 5).
       settled: (() => { try { return this.settledNow().recent(TURN_DONE_MS, now); } catch { return []; } })(),
@@ -2265,6 +2646,8 @@ export class Service extends ServiceRecovery {
 
   /** A projected item settled by a person's press: its rows marked seen, and Done says how it ended. */
   private settleProjected(item: TurnItem, outcome: SettledRecord['outcome'], what: string, by: string): SettledRecord {
+    // Done reads the settled store: Your turn's memo is built again (#652 item 4).
+    this.turnRevision++;
     for (const row of item.rows) this.ackInbox(row, by);
     const settled: SettledRecord = {
       item: item.item, at: new Date().toISOString(), source: item.source, outcome, by, title: item.title, what,
@@ -2381,7 +2764,7 @@ export class Service extends ServiceRecovery {
   async handOffTurnItem(
     id: string, input: Record<string, unknown>, opts: { by: string; actor: Actor },
   ): Promise<
-    | { ok: true; item: string; how: 'answered' | 'recommended' | 'resumed' | 'told'; told: { note: string | null; chat: string | null } }
+    | { ok: true; item: string; how: 'answered' | 'recommended' | 'resumed' | 'told'; told: HandOffTold }
     | { ok: false; status: number; error: string }
   > {
     if (bodyCarriesSecret(input)) {
@@ -2421,20 +2804,27 @@ export class Service extends ServiceRecovery {
           return { ok: false, status: 409, error: 'This is the plan’s own decision and it recommends no option — choose one yourself.' };
         }
         const chose = await this.answerHumanStep(item.item, { option: recommended.id, ...(note ? { note } : {}) }, {
-          by: opts.by, actor: pressActor(opts.actor),
+          by: opts.by, actor: pressActor(opts.actor), handOff: true,
         });
         if (!chose.ok) return { ok: false, status: chose.status, error: chose.error };
+        const told = this.handOffTold(item.item, chose);
         log.info('turn.hand-off', {
           item: item.item, source: item.source, slug: item.slug ?? null, phase: item.phase ?? null, by: opts.by, how: 'recommended', option: recommended.id,
+          to: told?.to ?? [],
         });
-        return { ok: true, item: item.item, how: 'recommended', told: { note: null, chat: null } };
+        if (!told) return { ok: false, status: 409, error: Service.reachedNobody(item.item, this.humanStepsNow().get(item.item)) };
+        return { ok: true, item: item.item, how: 'recommended', told };
       }
       const answered = await this.answerHumanStep(item.item, {
         note: `Decide it yourself, ${yourself}.${note ? ` The owner's note: ${note}` : ''}`,
-      }, { by: opts.by, actor: pressActor(opts.actor) });
+      }, { by: opts.by, actor: pressActor(opts.actor), handOff: true });
       if (!answered.ok) return { ok: false, status: answered.status, error: answered.error };
-      log.info('turn.hand-off', { item: item.item, source: item.source, slug: item.slug ?? null, phase: item.phase ?? null, by: opts.by, how: 'answered' });
-      return { ok: true, item: item.item, how: 'answered', told: { note: null, chat: null } };
+      const told = this.handOffTold(item.item, answered);
+      log.info('turn.hand-off', {
+        item: item.item, source: item.source, slug: item.slug ?? null, phase: item.phase ?? null, by: opts.by, how: 'answered', to: told?.to ?? [],
+      });
+      if (!told) return { ok: false, status: 409, error: Service.reachedNobody(item.item, this.humanStepsNow().get(item.item)) };
+      return { ok: true, item: item.item, how: 'answered', told };
     }
     const situation = parseInboxItemId(item.rows[0] ?? item.item)?.subject ?? '';
     if (item.source === 'errand' && item.slug && item.phase != null && item.phase > 0) {
@@ -2446,11 +2836,13 @@ export class Service extends ServiceRecovery {
             + `${note ? ` Their note: ${note}` : ''}`);
       if (!resumed.ok) return { ok: false, status: resumed.status, error: resumed.error };
       const settled = this.settleProjected(item, 'closed', `Handed to the AI${note ? ` — ${note}` : ''}`, opts.by);
-      log.info('turn.hand-off', { item: item.item, source: item.source, slug: item.slug, phase: item.phase, by: opts.by, how: 'resumed' });
+      const to = [`the session of Phase ${item.phase} of ${item.slug}, resumed`];
+      log.info('turn.hand-off', { item: item.item, source: item.source, slug: item.slug, phase: item.phase, by: opts.by, how: 'resumed', to });
       this.emit('inbox', { at: settled.at });
-      return { ok: true, item: item.item, how: 'resumed', told: { note: null, chat: null } };
+      return { ok: true, item: item.item, how: 'resumed', told: { note: null, chat: null, to } };
     }
-    const settled = this.settleProjected(item, 'closed', `Handed to the AI${note ? ` — ${note}` : ''}`, opts.by);
+    // Told FIRST (#692): an item handed to nobody is not handed over, so it
+    // settles only once its run — or the supervisor — has heard.
     const told = await this.tellItemOwner(item, opts.actor, {
       note: `Handed to the AI on Your turn — “${item.title}”: decide or resolve it yourself, ${yourself}.`
         + `${note ? ` The owner's note: ${note}` : ''}`,
@@ -2460,9 +2852,52 @@ export class Service extends ServiceRecovery {
           + `policy, and tell me what you chose.${note ? ` My note: ${note}` : ''}`,
       },
     });
-    log.info('turn.hand-off', { item: item.item, source: item.source, slug: item.slug ?? null, phase: item.phase ?? null, by: opts.by, how: 'told', ...told });
+    const to = [
+      ...(told.note && item.slug ? [`the run of ${item.slug}, as a pinned note`] : []),
+      ...(told.chat ? ['the supervisor, in a chat'] : []),
+    ];
+    log.info('turn.hand-off', { item: item.item, source: item.source, slug: item.slug ?? null, phase: item.phase ?? null, by: opts.by, how: 'told', ...told, to });
+    if (!to.length) {
+      return {
+        ok: false, status: 409,
+        error: 'Nobody could be told, so it was not handed over — it has no run to pin a note on, and no supervisor took it. It stays on Your turn: answer it yourself.',
+      };
+    }
+    const settled = this.settleProjected(item, 'closed', `Handed to the AI${note ? ` — ${note}` : ''}`, opts.by);
     this.emit('inbox', { at: settled.at });
-    return { ok: true, item: item.item, how: 'told', told };
+    return { ok: true, item: item.item, how: 'told', told: { ...told, to } };
+  }
+
+  /**
+   * Whom a hand-off of a ledger decision reached (#692), from what the answer
+   * did — the line written where its proof reads, the plan's next session told
+   * by a pinned note, a parked session resumed, or the item proven by its own
+   * answer — or null when it reached nobody: the card came back as Redo, and a
+   * hand-off never answers success for that.
+   */
+  private handOffTold(id: string, result: Record<string, unknown>): HandOffTold | null {
+    const handed = result.told as { notes?: string[]; to?: string[] } | undefined;
+    if (handed?.to?.length) return { note: handed.notes?.[0] ?? null, chat: null, notes: handed.notes ?? [], to: handed.to };
+    const step = this.humanStepsNow().get(id);
+    const resumed = Array.isArray(result.resumes)
+      ? (result.resumes as { slug: string; phase: number; launched: boolean }[]).filter((lane) => lane.launched)
+      : [];
+    const to = resumed.map((lane) => `the session of Phase ${lane.phase} of ${lane.slug}, resumed with the answer`);
+    if (step?.state !== 'proven') return to.length ? { note: null, chat: null, to } : null;
+    const wrote = typeof result.wrote === 'string' ? result.wrote : undefined;
+    if (wrote) to.unshift(`${wrote}, the line its proof reads`);
+    // Kept on the phase it answers (#578): every boarding of it reads the answer.
+    if (step.phase > 0) to.push(`Phase ${step.phase} of ${step.slug}, which reads the answer at its next boot`);
+    if (!to.length) to.push('the item itself — it is proven');
+    return { note: null, chat: null, to, ...(wrote ? { wrote } : {}) };
+  }
+
+  /** Why a hand-off reached nobody, in words a person acts on (#692). */
+  private static reachedNobody(id: string, step: HumanStep | undefined): string {
+    const back = step?.state === 'returned' ? ' It is back on Your turn as Redo' : ' It stays on Your turn';
+    return `Handed to the AI, but it reached nobody — the console could not record the answer where its proof reads, `
+      + `and no session is left to record it.${back}: answer it yourself, or record the line its proof reads${step?.proof ? ` (${proofWords(step.proof)})` : ''}.`
+      + ` (${id})`;
   }
 
   /**
@@ -2514,11 +2949,11 @@ export class Service extends ServiceRecovery {
     };
   }
 
-  async attentionEntity(all = false): Promise<InboxEntity> {
-    const memo = await this.inboxMemoFor(all);
+  async attentionEntity(all = false, opts: { soon?: boolean } = {}): Promise<InboxEntity> {
+    const memo = await (opts.soon ? this.inboxMemoSoon(all) : this.inboxMemoFor(all));
     if (!memo.entity) {
       const body = Buffer.from(JSON.stringify(memo.view satisfies WireInboxView), 'utf8');
-      memo.entity = { etag: etagOf(body), body, packed: {} };
+      memo.entity = { etag: etagOf(body), body, packed: {}, rev: memo.rev };
     }
     return memo.entity;
   }
@@ -2536,8 +2971,7 @@ export class Service extends ServiceRecovery {
 
   /** What the inbox is a function of, as one comparable string. */
   private inboxKey(all: boolean): string {
-    const plans = (this.store?.list() ?? []).map((record) => `${record.slug}@${record.revision}`).join(',');
-    return `${all ? 'all' : 'open'}|g${this.generation}|r${this.inboxRevision}|${plans}`;
+    return `${all ? 'all' : 'open'}|${this.inboxInputs()}`;
   }
 
   /**
@@ -2558,11 +2992,13 @@ export class Service extends ServiceRecovery {
       // shape's memo is filled from the same build, at its own key, so a tab
       // asking `?all=1` beside one asking the open list costs nothing more.
       const otherKey = this.inboxKey(!all);
+      // The page revision these inputs stand at — what `x-phase-console-rev` says of this build.
+      const rev = this.pageRevs().inbox;
       const promise = this.buildAttention(all).then(({ view, other }) => {
         const at = Date.now();
-        const built: InboxMemo = { key, at, view };
+        const built: InboxMemo = { key, rev, at, view };
         this.inboxMemo.set(all, built);
-        if (this.inboxMemo.get(!all)?.key !== otherKey) this.inboxMemo.set(!all, { key: otherKey, at, view: other });
+        if (this.inboxMemo.get(!all)?.key !== otherKey) this.inboxMemo.set(!all, { key: otherKey, rev, at, view: other });
         return built;
       }).finally(() => {
         if (this.inboxFlight.get(all)?.promise === promise) this.inboxFlight.delete(all);
@@ -2571,6 +3007,80 @@ export class Service extends ServiceRecovery {
       return promise;
     }
   }
+
+  /** A page was answered from the last build while a rebuild ran: it is told when that rebuild lands. */
+  private inboxServedLast = false;
+
+  /** The last build was another root's: a page reading this one waits for its own. */
+  protected override forgetLastKnown(): void {
+    super.forgetLastKnown();
+    // `??=`-safe: the base constructor may open a root before these fields exist.
+    this.inboxMemo?.clear();
+    this.turnMemos?.clear();
+    this.plansMemos?.clear();
+    this.runsMemos?.clear();
+    this.inboxLastStalled = null;
+  }
+
+  /**
+   * The inbox for a PAGE (#681, #652): this revision's build when it lands
+   * within `INBOX_SOON_MS`, else the last build — the list the page is already
+   * showing — at once, with one `inbox` tick when the rebuild lands. A build
+   * waits on a dozen sources, and whichever of them is slow this minute (an
+   * engine read on a busy machine, a sign-in probe) held every page read for
+   * as long as it took: 40–75 s on the hub. With no build to show yet, or one
+   * older than `INBOX_SOON_MAX_AGE_MS`, the page waits for the real one.
+   */
+  private async inboxMemoSoon(all: boolean): Promise<InboxMemo> {
+    const held = this.inboxMemo.get(all);
+    const fresh = this.inboxMemoFor(all);
+    if (!held || Date.now() - held.at >= INBOX_SOON_MAX_AGE_MS) return fresh;
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), INBOX_SOON_MS); });
+    try {
+      const first = await Promise.race([fresh, late]);
+      if (first) return first;
+    } finally {
+      clearTimeout(timer);
+    }
+    this.inboxServedLast = true;
+    const landed = (): void => {
+      if (!this.inboxServedLast) return;
+      this.inboxServedLast = false;
+      this.tellInbox();
+    };
+    void fresh.then(landed, landed);
+    return held;
+  }
+
+  private inboxLateTimer: NodeJS.Timeout | null = null;
+
+  /**
+   * Reads a build did not wait for (`INBOX_SOURCE_WAIT_MS`): as each lands the
+   * inbox MOVES — the build that used what the console last knew is no longer
+   * the current one — and the page is told, once per `INBOX_LATE_DEBOUNCE_MS`
+   * however many land together.
+   */
+  private inboxAfter(reads: readonly { read: Promise<unknown>; moved: (value: unknown) => boolean }[]): void {
+    const landed = (): void => {
+      if (this.inboxLateTimer) return;
+      this.inboxLateTimer = setTimeout(() => {
+        this.inboxLateTimer = null;
+        this.emit('inbox', { at: new Date().toISOString() });
+      }, INBOX_LATE_DEBOUNCE_MS);
+      this.inboxLateTimer.unref?.();
+    };
+    // A read that lands saying what the build already showed moved nothing.
+    for (const { read, moved } of reads) void read.then((value) => { if (moved(value)) landed(); }, landed);
+  }
+
+  /** The portfolio's stalled plans as last computed, and the sign-in as last probed — what a build shows while either is being read again (#681). */
+  private inboxLastStalled: Portfolio['stalled'] | null = null;
+  private inboxLastAuth: AuthStatus | null = null;
+  /** The last board states each plan's inbox build read — a late board read that lands the same states moves nothing (#718). */
+  private inboxBoardsSeen = new Map<string, Record<number, string>>();
+  /** The last live grants each plan's inbox read saw (steady-console phase 26) — a build never waits on the engine. */
+  private inboxDelegationsSeen = new Map<string, import('./gate-delegations.ts').Delegation[]>();
 
   /**
    * The inbox's gate answers for one plan: the last set read, never a read of
@@ -2591,8 +3101,11 @@ export class Service extends ServiceRecovery {
     return new Map([...(held?.gates ?? []), ...seeded.gates]);
   }
 
+
   /** The inbox takes the answer a gate press read back — see `ServiceLive.gateRead`. */
   protected override gateRead(slug: string, phase: number, gate: GateStatus | null): void {
+    // A read-back the engine could not answer seeds nothing (#508): the inbox keeps what it had.
+    if (gate?.unreadable) return;
     const revision = this.store?.get(slug)?.revision;
     if (revision === undefined) return;
     const seeded = this.inboxGateSeeds.get(slug);
@@ -2607,7 +3120,14 @@ export class Service extends ServiceRecovery {
     this.inboxGateFills.add(fill);
     void (async () => {
       const gates = new Map<number, GateStatus | null>();
-      for (const phase of phases) gates.set(phase, await this.gateStatus(slug, phase).catch(() => null));
+      const prior = this.inboxGateAnswers.get(slug)?.gates;
+      for (const phase of phases) {
+        const read = await this.gateStatus(slug, phase).catch(() => null);
+        // A read the engine could not answer keeps the answer the inbox last
+        // had (steady-console phase 3, #508) — never a gate card for a verdict
+        // nobody read, and never a gate that was open drawn shut.
+        gates.set(phase, read?.unreadable ? (prior?.get(phase) ?? null) : read);
+      }
       const held = this.inboxGateAnswers.get(slug);
       if (held && held.revision > revision) return;
       this.inboxGateAnswers.set(slug, { revision, gates });
@@ -2625,14 +3145,61 @@ export class Service extends ServiceRecovery {
       try { return await get(); } catch (error) { log.warn('inbox.source-failed', { what, error }); return fallback; }
     };
 
-    const records = this.store?.list() ?? [];
+    // ONE clock for the whole build (#681). A read that has not answered by
+    // then is not waited for when the console already knows something to show
+    // in its place (`known`): the build goes on with that, the read finishes
+    // behind it, and when it lands the inbox moves and the page is told
+    // (`inboxAfter`). With nothing known the read IS the answer, and is awaited.
+    const deadline = Date.now() + INBOX_SOURCE_WAIT_MS;
+    const lates: { read: Promise<unknown>; moved: (value: unknown) => boolean }[] = [];
+    const LATE = Symbol('late');
+    // `same`: a late answer equal to what was shown moves nothing — a sign-in
+    // probe that says what it said a minute ago is not news. Absent, a late
+    // answer always moves the inbox (a board is this revision's or it is not).
+    const soon = async <T>(read: Promise<T>, known: () => T | undefined, same?: (landed: T, shown: T) => boolean): Promise<T> => {
+      let timer: NodeJS.Timeout | undefined;
+      const first = await Promise.race([
+        read,
+        new Promise<typeof LATE>((resolve) => { timer = setTimeout(() => resolve(LATE), Math.max(0, deadline - Date.now())); }),
+      ]).finally(() => clearTimeout(timer));
+      if (first !== LATE) return first as T;
+      const held = known();
+      if (held === undefined) return read;
+      lates.push({ read, moved: (value) => !same?.(value as T, held) });
+      return held;
+    };
+    const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+    // A plan the person hid raises nothing (steady-console phase 7, N-33, #611).
+    const records = (this.store?.list() ?? []).filter((record) => !this.isPlanHidden(record.slug));
     const [runs, accounts, auth, mcp, plans] = await Promise.all([
-      ok('runs', () => this.allRuns(), [] as RunState[]),
+      // A stored run is resolved only against a board that has LANDED: a
+      // stale board never closes a run (`resolveAgainstBoard`). A late board
+      // read that lands the SAME states the last build showed moves nothing —
+      // before, every late landing bumped the inbox revision and a page's
+      // hundred conditional reads answered 200 on an unchanged estate (#718).
+      ok('runs', () => this.inboxRuns((slug) => {
+        const shown = this.inboxBoardsSeen.get(slug);
+        return soon<Board | null>(
+          this.board(slug).then((board) => {
+            if (board) this.inboxBoardsSeen.set(slug, board.states);
+            return board;
+          }),
+          () => null,
+          (landed) => landed !== null && shown !== undefined && sameJson(shown, landed.states),
+        );
+      }), [] as RunState[]),
       ok('accounts', () => this.listAccounts(), [] as AccountView[]),
-      ok('auth', () => this.authStatus(), { loggedIn: false } as AuthStatus),
+      ok('auth', async () => {
+        // `checkedAt` is the probe's own clock, never a fact about the sign-in.
+        const status = await soon(this.authStatus(), () => this.inboxLastAuth ?? undefined,
+          (landed, shown) => sameJson({ ...landed, checkedAt: null }, { ...shown, checkedAt: null }));
+        this.inboxLastAuth = status;
+        return status;
+      }, { loggedIn: false } as AuthStatus),
       ok('mcp', () => this.listMcp(), [] as McpServerView[]),
       ok('plans', async () => Promise.all(records.map(async (record) => {
-        const ctx = await this.context(record);
+        const ctx = await soon(this.context(record), () => this.contextKnown(record));
         const phases = (record.plan?.graph ?? []).map((row) => {
           const detail = record.plan?.phases[row.phase];
           return {
@@ -2657,7 +3224,10 @@ export class Service extends ServiceRecovery {
         // revision. Asked only where the answer can change a row: a pending
         // verdict on a phase the board reads done, under a plan whose own
         // word would suppress it. Zero extra shells everywhere else.
-        const planQa = await this.qaMode(record.slug).catch(() => ({ mode: 'off' }));
+        // The regime `context()` has just read — the same cached read this
+        // asked a second time — or, on a build that did not wait, the last
+        // one the engine answered (`contextKnown`).
+        const planQa = ctx.qaMode;
         const qaModes: Record<number, string> = {};
         if (planQa.mode !== 'on') {
           await Promise.all((record.qa ?? [])
@@ -2665,7 +3235,7 @@ export class Service extends ServiceRecovery {
               && (ctx.board.states[row.phase] ?? 'waiting') === 'done'
               && record.plan?.phases[row.phase]?.qa)
             .map(async (row) => {
-              const m = await this.qaMode(record.slug, row.phase).catch(() => null);
+              const m = await soon<QaMode | null>(this.qaMode(record.slug, row.phase), () => null).catch(() => null);
               if (m) qaModes[row.phase] = m.mode;
             }));
         }
@@ -2692,6 +3262,18 @@ export class Service extends ServiceRecovery {
           qa: record.qa ?? [],
           issues: healthIssues(ctx),
           phases: phases.map((ph) => ({ ...ph, gate: gateBy.get(ph.phase) ?? undefined })),
+          // The plan's live gate delegations (steady-console phase 26): read only
+          // for a plan that holds a grant file, never waited on past `soon`.
+          delegations: await soon(
+            this.planDelegations(record.slug).then((grants) => {
+              const live = (grants ?? []).filter((grant) => grant.state === 'live');
+              if (grants) this.inboxDelegationsSeen.set(record.slug, live);
+              return live;
+            }),
+            () => this.inboxDelegationsSeen.get(record.slug) ?? [],
+            // A late read that lands the grants already shown moves nothing.
+            sameJson,
+          ).catch(() => this.inboxDelegationsSeen.get(record.slug) ?? []),
         };
       })), [] as unknown[]),
     ]);
@@ -2701,8 +3283,12 @@ export class Service extends ServiceRecovery {
     // plan's context anyway, so this costs the pure computation and not a
     // second pass over the store.
     const rulings = await ok('rulings', () => this.store?.list().flatMap((record) =>
-      (this.isClosedPlan(record.slug) ? [] : this.runRulings(record.slug))) ?? [], [] as Ruling[]);
-    const stalledPlans = await ok('stalled-plans', async () => (await this.portfolio()).stalled, []);
+      (this.isClosedPlan(record.slug) || this.isPlanHidden(record.slug) ? [] : this.runRulings(record.slug))) ?? [], [] as Ruling[]);
+    const stalledPlans = await ok('stalled-plans', async () => {
+      const stalled = await soon(this.portfolio().then((value) => value.stalled), () => this.inboxLastStalled ?? [], sameJson);
+      this.inboxLastStalled = stalled;
+      return stalled;
+    }, []);
 
     // What the policy table answered by itself (phase 19): each open plan's
     // newest run — its journal's `phase.policy-answered` lines and the
@@ -2753,16 +3339,24 @@ export class Service extends ServiceRecovery {
     const humanSteps = await ok('human-steps', () => this.humanStepsNow().open(), []);
 
     const facts = {
+      gateNoteMax: this.gateVocab.noteMax,
       runs, approvals: this.approvals.all(), plans, locks, lockPresence, fleet,
       sessions: sessionFacts,
       queue: this.queueSnapshot(),
-      accounts, auth, mcp,
+      // A hold that binds a plan asks none of its refs, so none is overdue (#481).
+      fleetHold: (() => { try { return this.fleetHold() ?? null; } catch { return null; } })(),
+      holdsPlan: (slug: string) => { try { return Boolean(this.fleetHoldFor(slug)); } catch { return true; } },
+      // What a live or waiting run needs (steady-console phase 27, #546): an item about an account
+      // or a server nothing needs sits under Coming up.
+      ...this.needFacts(runs, accounts, mcp),
+      auth,
       environment: this.environment.issues,
       ownerKeys: (() => { try { return ownerState().registry.changes(); } catch { return []; } })(),
       watcher: this.watcher.status(),
       // The skill copy each config dir loads, against this console (#151).
       skillCopy: await ok('skill-copy', () => this.skillCopy(), undefined),
       hookFaults: this.hookFaultFacts(),
+      keptTrees: this.keptTreesNow(),
       flags: {
         allowWrites: this.flags.allowWrites, allowRun: this.flags.allowRun,
         allowTerminal: this.flags.allowTerminal, allowAgent: this.flags.allowAgent,
@@ -2787,7 +3381,12 @@ export class Service extends ServiceRecovery {
           ...(entry.checkout ? { checkout: entry.checkout } : {}),
           ...(entry.isolationRefusal ? { isolationRefusal: entry.isolationRefusal } : {}),
           ...(entry.mounts ? { mounts: entry.mounts } : {}),
-          // …with the repository radar's clash zones joined on. The per-run
+          // The phases in flight: Serialize is offered only when the press
+          // can succeed (steady-console phase 10, #574).
+          ...(entry.inFlight?.length ? { inFlight: entry.inFlight } : {}),
+          // …with the repository radar's clash zones joined on — and each
+          // pair's `own` and `base` riding along as the probe measured them
+          // (#574: what the target's own branch changed). The per-run
           // probe measures the VERDICT; only the repository radar knows the
           // zones, because only it reads `.phase-console/clash-zones` and the
           // open plans' lines. Joined here by `pairKey`, through a map the Pro
@@ -2819,6 +3418,10 @@ export class Service extends ServiceRecovery {
     // again, and the other shape's own build on its first request.
     const full = buildInbox(facts, now, { all: true });
     const open: InboxView = { ...full, items: full.items.filter((item) => !item.ack) };
+    // What each card was about at this build (steady-console phase 10, #532):
+    // the fingerprint a person's ack is stamped with, so it answers THIS
+    // conflict and reads as new when the conflict changes.
+    this.inboxFingerprints = new Map(full.items.flatMap((item) => (item.fingerprint ? [[item.id, item.fingerprint] as const] : [])));
     // What the heartbeat tells a fleet reader: this console's asks, unacked,
     // at their last build (FLT-6) — never a second build of its own.
     this.needsYouCount = {
@@ -2830,6 +3433,8 @@ export class Service extends ServiceRecovery {
     // that makes a gone-and-came-back item read as new again.
     try { pruneAcks(INBOX_ACKS_DIR, full.items.map((item) => item.id)); }
     catch (error) { log.warn('inbox.prune-failed', { error }); }
+    // The reads this build did not wait for: the inbox moves as they land.
+    if (lates.length) this.inboxAfter(lates);
     return all ? { view: full, other: open } : { view: open, other: full };
   }
 
@@ -2857,7 +3462,11 @@ export class Service extends ServiceRecovery {
    */
   async settleAnsweredRow(id: string, answer: string, by: string): Promise<void> {
     try {
-      const inbox = await this.attention(true);
+      // The list the person pressed on — the last build when the ack that
+      // came with this press has just moved the inbox and the rebuild is slow
+      // (#659: an answered card cost a whole build, sixteen to twenty-three
+      // seconds each, and ninety-three of them took the console down).
+      const inbox = await this.attention(true, { soon: true });
       const row = inbox.items.find((item) => item.id === id);
       const option = row?.options?.find((one) => one.id === answer);
       if (!row?.turn || !option) return;
@@ -2880,7 +3489,7 @@ export class Service extends ServiceRecovery {
    */
   ackInbox(id: string, by: string): boolean {
     try {
-      writeAck(INBOX_ACKS_DIR, id, by);
+      writeAck(INBOX_ACKS_DIR, id, by, undefined, this.inboxFingerprints.get(id));
       // A RULING's acknowledgement belongs in the ledger too, as a further
       // appended line. The acks file is this instance's state and the ledger
       // is the plan's record: an ack that lived only in the first would vanish
@@ -2912,11 +3521,16 @@ export class Service extends ServiceRecovery {
    * appended line per ruling, because that file is the plan's record and a
    * batch is this console's convenience, not a fact about the plan.
    */
-  ackInboxMany(ids: string[], by: string): { id: string; ok: boolean; error?: string }[] {
+  ackInboxMany(ids: string[], by: string, opts: { quiet?: boolean } = {}): { id: string; ok: boolean; error?: string }[] {
     const unique = [...new Set(ids)];
     const results: { id: string; ok: boolean; error?: string }[] = [];
     try {
-      writeAckMany(INBOX_ACKS_DIR, unique, by);
+      const fingerprints: Record<string, string> = {};
+      for (const id of unique) {
+        const print = this.inboxFingerprints.get(id);
+        if (print) fingerprints[id] = print;
+      }
+      writeAckMany(INBOX_ACKS_DIR, unique, by, undefined, fingerprints);
     } catch (error) {
       log.warn('inbox.ack-many-failed', { count: unique.length, error });
       return unique.map((id) => ({ id, ok: false, error: 'could not be written' }));
@@ -2933,8 +3547,55 @@ export class Service extends ServiceRecovery {
         results.push({ id, ok: false, error: 'acknowledged, but the ruling ledger refused the line' });
       }
     }
-    if (unique.length) this.emit('inbox', { at: new Date().toISOString() });
+    if (unique.length && !opts.quiet) this.emit('inbox', { at: new Date().toISOString() });
     return results;
+  }
+
+  /**
+   * One answer to many cards (steady-console phase 46, #659) — `POST
+   * /api/inbox/ack {ids | run | pairClass, answer}`. On the hub, 93 conflict
+   * cards after a restart were answered one press at a time, each a build of
+   * its own, and the console went down for every lane. Here the selection is
+   * read from ONE build — the ids named, or every open conflict card of a run
+   * (`conflict.runs`), of a pair class (`conflict.pairClass`), or of both —
+   * acknowledged in one write, and, when `settle` (a person's door), each card
+   * whose options carry `answer` gets the settled record its own press would
+   * have written, so it moves to Done as Closed: one record per card, one
+   * `inbox` event for the lot.
+   */
+  async answerInboxMany(
+    selection: { ids?: readonly string[]; run?: string; pairClass?: string }, answer: string, by: string, opts: { settle: boolean },
+  ): Promise<{ results: { id: string; ok: boolean; error?: string }[]; acked: number; settled: number }> {
+    const inbox = await this.attention(true, { soon: true });
+    const named = selection.ids ? new Set(selection.ids) : null;
+    const rows = inbox.items.filter((row) => (named
+      ? named.has(row.id)
+      : row.kind === 'conflict' && row.severity === 'needs-you' && Boolean(row.conflict) && !row.ack
+        && (!selection.run || row.conflict!.runs.includes(selection.run))
+        && (!selection.pairClass || row.conflict!.pairClass === selection.pairClass)));
+    const ids = named ? [...named] : rows.map((row) => row.id);
+    if (!ids.length) return { results: [], acked: 0, settled: 0 };
+    const results = this.ackInboxMany(ids, by, { quiet: true });
+    const acked = new Set(results.filter((result) => result.ok).map((result) => result.id));
+    let settled = 0;
+    if (opts.settle) {
+      const at = new Date().toISOString();
+      for (const row of rows) {
+        const option = row.options?.find((one) => one.id === answer);
+        if (!acked.has(row.id) || !row.turn || !option) continue;
+        this.recordSettled({
+          item: row.turn.item, at, source: row.turn.source, outcome: 'closed', by, title: row.title, what: option.label,
+          ...(row.slug ? { slug: row.slug } : {}), ...(row.phase != null ? { phase: row.phase } : {}), ...(row.runId ? { runId: row.runId } : {}),
+        });
+        settled += 1;
+      }
+    }
+    log.info('inbox.answered-many', {
+      count: ids.length, acked: acked.size, settled, answer, by,
+      ...(selection.run ? { run: selection.run } : {}), ...(selection.pairClass ? { pairClass: selection.pairClass } : {}),
+    });
+    this.emit('inbox', { at: new Date().toISOString() });
+    return { results, acked: acked.size, settled };
   }
 
   /** Undo many annotations — the other end of the bulk press. */
@@ -3191,7 +3852,9 @@ export class Service extends ServiceRecovery {
    */
   async metrics(): Promise<string> {
     const startedAt = Date.now();
-    const summaries = await this.summaries();
+    // Every plan, hidden ones too: hiding is a choice of what THIS console shows,
+    // not of what a scrape counts (steady-console phase 7, N-33).
+    const summaries = await this.summaries({ withHidden: true });
     const runs = this.runsForSpend();
 
     const byPlan = new Map<string, SpendRunView[]>();
@@ -3336,9 +3999,51 @@ export class Service extends ServiceRecovery {
     };
   }
 
+  /**
+   * The runs the inbox reads (steady-console phase 6, N-56) — the runs that
+   * can raise an item, never every run of every plan.
+   *
+   * It was `allRuns()`: every run file of every plan, settled and cloned, and
+   * resolved against the board, on every build — 165 records on the hub's
+   * estate, of which the fold skipped the 150 finished ones on its first line.
+   * What the fold reads is: each live runner's record (the loop's own, as it
+   * stands — never a parse); each stored run that is not finished and not
+   * resolved, or holds an errand (`declaredPark` reads every run's errands);
+   * and each open plan's newest run, whose journal the policy answers come
+   * from. The run index says which those are; each is read with `loadRun`, so
+   * every reader still gets its own copy (RFC-3), and the stored ones are
+   * resolved against the board as `allRuns()` resolved them.
+   */
+  private async inboxRuns(boardOf?: (slug: string) => Promise<Board | null>): Promise<RunState[]> {
+    if (!this.root) return [];
+    const root = this.root.path;
+    const live = this.liveRunIds();
+    const out = new Map<string, RunState>();
+    for (const runner of this.runners.values()) {
+      const state = runner.current();
+      if (state && live.has(state.id)) out.set(state.id, state);
+    }
+    const stored: RunState[] = [];
+    for (const record of this.store?.list() ?? []) {
+      if (this.isPlanHidden(record.slug)) continue;
+      const open = !this.isClosedPlan(record.slug);
+      runSummaries(root, record.slug).forEach((summary, index) => {
+        if (out.has(summary.id) || !(canRaise(summary) || (open && index === 0))) return;
+        const state = loadRun(root, record.slug, summary.id, live);
+        if (!state) return;
+        stored.push(state);
+        out.set(state.id, state);
+      });
+    }
+    await this.resolveAgainstBoard(stored, boardOf);
+    return [...out.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
   /** Every run across every plan, for the runs list. */
-  async allRuns(): Promise<(RunState & { pendingDrafts?: number })[]> {
-    const slugs = this.store?.list().map((r) => r.slug) ?? [];
+  async allRuns(slug?: string): Promise<(RunState & { pendingDrafts?: number })[]> {
+    // One plan's runs when a slug is named — `GET /api/runs?view=full&slug=`
+    // (steady-console phase 7, N-15) reads that plan's files alone.
+    const slugs = (this.store?.list().map((r) => r.slug) ?? []).filter((one) => slug === undefined || one === slug);
     if (!this.root) return [];
     const runs = slugs.flatMap((slug) => listRuns(this.root!.path, slug, this.liveRunId()));
     await this.resolveAgainstBoard(runs);
@@ -3370,6 +4075,11 @@ export class Service extends ServiceRecovery {
 
   /** The sessions the fast gate has held once already (C4) — never twice. Bounded; cleared wholesale. */
   private fastGateBlocked = new Set<string>();
+  /** The working tree each phase's fast gate last ran GREEN on, by `<runId>:<phase>` (#501). */
+  private fastGateGreen = new Map<string, string>();
+
+  /** The sessions the handoff lint has held once already (steady-console phase 4, #496) — never twice. Bounded; cleared wholesale. */
+  private handoffLintBlocked = new Set<string>();
 
   /**
    * The Stop hook's decision: may this session end its turn?
@@ -3382,6 +4092,15 @@ export class Service extends ServiceRecovery {
    * hook carries workflow, never safety, and the runner's own exit-time
    * check is the load-bearing layer. A block carries the precise
    * instructions: finish the closeout, or declare the wait.
+   *
+   * An EXIT that leaves a handoff — the board done with no QA owed, or a
+   * declared `complete`, `partial`, `waiting-external`, `blocked` or
+   * `needs-human` — passes three holds in order: `refuseExit` (the session's
+   * own agents still at work; `partial` and `complete` only, at most twice),
+   * the fast gate (`complete` and a done board, once), and the handoff lint
+   * (`validate.sh <slug> --phase N`, once — steady-console phase 4, #496).
+   * The last two never run under `stop_hook_active`, and a check that could
+   * not run lets the session go.
    *
    * `hook.stop-seen` in the log doubles as the runtime probe for whether the
    * CLI fires Stop hooks in `-p` at all — designed not to matter either way.
@@ -3471,12 +4190,12 @@ export class Service extends ServiceRecovery {
     const keep = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SHELL', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'PHASE_OUTCOME_PROBE'];
     const env: NodeJS.ProcessEnv = Object.fromEntries(keep.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
     const exit = await new Promise<number>((resolve) => {
-      execFile('/bin/bash', [join(this.flags.scriptsDir, 'phase-outcome.sh'), ...args], {
+      execFile(vettedBash(), [join(this.flags.scriptsDir, 'phase-outcome.sh'), ...args], {
         cwd: here, timeout: 60_000, maxBuffer: 1 << 20,
-        env: {
+        env: withVettedShell({
           ...env, DOCS_ROOT: run.root, PE_OUTCOME_FILE: runner.declarationFile(phase),
           PE_SESSION_ID: sessionId ?? '', PE_RUN_ID: run.id, PHASE_OUTCOME_UNPUSHED: '0',
-        },
+        }),
       }, (error) => resolve(error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : 1) : 0));
     });
     cleanup();
@@ -3512,7 +4231,10 @@ export class Service extends ServiceRecovery {
     const runId = this.approvals.runIdFor(authorization);
     const input = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     switch (hook) {
-      case 'pre-tool-use': return { status: 200, body: await this.decideToolUse(input, runId) };
+      case 'pre-tool-use': {
+        let answer = await this.decideToolUse(input, runId);
+        return { status: 200, body: answer };
+      }
       case 'permission-request': return { status: 200, body: await this.decidePermissionRequest(input, runId) };
       case 'stop': return { status: 200, body: await this.decideStop(input, runId) };
       case 'compact': return { status: 200, body: this.noteCompaction(input, runId) };
@@ -3567,6 +4289,11 @@ export class Service extends ServiceRecovery {
 
     log.info('hook.stop-seen', { slug: state.slug, runId: state.id, phase });
 
+    // Whose fast gate this Stop may run (steady-console phase 24, #501): only the session a
+    // phase record owns. An evaluator's session — known by id from its spawn — and a session no
+    // record names fell back to the active phase and ran its fast gate, holding the lane.
+    let gateless: 'evaluator' | 'unowned' | null = entry ? null : 'unowned';
+
     // The session's own agents and monitors still at work (autopilot-token-
     // drain phase 1). A lookup that throws is no evidence either way.
     let awaiting: BackgroundTask[] = [];
@@ -3598,13 +4325,50 @@ export class Service extends ServiceRecovery {
     // never on a gate that could not run: fail open, like the rest of this hook.
     const fastGate = async (): Promise<Record<string, unknown> | null> => {
       if (body.stop_hook_active === true || this.fastGateBlocked.has(sessionId)) return null;
+      if (gateless) {
+        log.info('hook.stop-fast-gate-skipped', { slug: state.slug, phase, sessionId, reason: gateless });
+        return null;
+      }
+      const runner = this.runnerByRunId(state.id);
+      // A GREEN gate is not run again on the tree it judged (#501): the next Stop on the same
+      // working tree runs nothing; a changed tree, or one git cannot name, runs it again.
+      const key = `${state.id}:${phase}`;
+      let tree: string | null = null;
+      try { tree = await runner?.fastGateTree?.(phase) ?? null; } catch { tree = null; }
+      if (tree && this.fastGateGreen.get(key) === tree) {
+        log.info('hook.stop-fast-gate-skipped', { slug: state.slug, phase, sessionId, reason: 'unchanged' });
+        return null;
+      }
       let red: { command: string; failures: string[] }[] | null = null;
-      try { red = await this.runnerByRunId(state.id)?.stopGate?.(phase) ?? null; } catch { red = null; }
+      try { red = await runner?.stopGate?.(phase) ?? null; } catch { red = null; }
+      if (red && !red.length && tree) {
+        if (this.fastGateGreen.size > 512) this.fastGateGreen.clear();
+        this.fastGateGreen.set(key, tree);
+      } else {
+        this.fastGateGreen.delete(key);
+      }
       if (!red?.length) return null;
       if (this.fastGateBlocked.size > 512) this.fastGateBlocked.clear();
       this.fastGateBlocked.add(sessionId);
       log.info('hook.stop-fast-gate', { slug: state.slug, phase, sessionId, red: red.length });
       return stopBlock(fastGateRefusal(phase, state.slug, red));
+    };
+
+    // The handoff lint (steady-console phase 4, #496): a session LEAVING a
+    // handoff — the board done, or any exit declared but `no-defect` — is held
+    // ONCE on its own handoff failing `validate.sh <slug> --phase N`, with the
+    // failing lines and the edit that clears each. After `refuseExit` and the
+    // fast gate; never under `stop_hook_active`, never a second time for the
+    // same session, and never on a check that could not run: fail open.
+    const handoffGate = async (): Promise<Record<string, unknown> | null> => {
+      if (body.stop_hook_active === true || this.handoffLintBlocked.has(sessionId)) return null;
+      let failing: string[] | null = null;
+      try { failing = await this.runnerByRunId(state.id)?.stopHandoffLint?.(phase) ?? null; } catch { failing = null; }
+      if (!failing?.length) return null;
+      if (this.handoffLintBlocked.size > 512) this.handoffLintBlocked.clear();
+      this.handoffLintBlocked.add(sessionId);
+      log.info('hook.stop-handoff-lint', { slug: state.slug, phase, sessionId, lines: failing.length });
+      return stopBlock(handoffLintRefusal(phase, state.slug, failing));
     };
 
     let qaOwed = false;
@@ -3627,7 +4391,7 @@ export class Service extends ServiceRecovery {
             qaOwed = verdict === 'pending' || verdict === 'none' || verdict === '';
           }
         } catch { qaOwed = false; }
-        if (!qaOwed) return refuseExit() ?? await fastGate() ?? allow;
+        if (!qaOwed) return refuseExit() ?? await fastGate() ?? await handoffGate() ?? allow;
       }
     } catch {
       return allow;
@@ -3638,7 +4402,8 @@ export class Service extends ServiceRecovery {
     });
     if (declared) {
       return (declared.status === 'partial' || declared.status === 'complete' ? refuseExit() : null)
-        ?? (declared.status === 'complete' ? await fastGate() : null) ?? allow;
+        ?? (declared.status === 'complete' ? await fastGate() : null)
+        ?? (LEAVES_A_HANDOFF.has(declared.status) ? await handoffGate() : null) ?? allow;
     }
 
     // A turn that ends while this session's own agents or monitors are still
@@ -3884,7 +4649,12 @@ export class Service extends ServiceRecovery {
       let guarded: string | null = null;
       try {
         const mayDeleteTests = phase != null && Boolean(this.runnerByRunId(run.id)?.mayDeleteTests?.(phase));
-        guarded = protectedFileCall(toolName, input, { mayDeleteTests });
+        // What the call reaches is read from the session's own directory, and
+        // a test file it may take is its own probe only if born after the
+        // phase's first boarding (#433, #537).
+        const cwd = typeof body.cwd === 'string' && body.cwd ? body.cwd : (run.workRoot ?? run.root);
+        const phaseStartedAt = phase != null ? run.phases?.[phase]?.startedAt ?? null : null;
+        guarded = await protectedFileVerdict(toolName, input, { cwd, mayDeleteTests, phaseStartedAt });
       } catch { guarded = null; }
       if (guarded) {
         const bashCommand = (input as { command?: unknown } | null)?.command;
@@ -4846,6 +5616,31 @@ export class Service extends ServiceRecovery {
   }
 
   /**
+   * Does this press name a delegation that may carry it (steady-console phase
+   * 26, #564, N-23) — the door check's second way past "a person's press",
+   * beside the manifest's? Only the press's shape is judged here: a gate's
+   * approval or an approval card's answer, naming a grant, through a door a
+   * delegate presses from (this machine's console, the supervisor; a person's
+   * own door needs none but may name one). The grant itself is read LIVE by
+   * the route's service, which refuses what it does not carry. A run's lane
+   * never acts as a delegate, whatever name it claims; a grant, an override
+   * and the owner keys are never a delegation's. `none` when the press names
+   * no delegation (or revokes a gate, which needs none).
+   */
+  delegationCarries(reading: DoorReading, row: AuthorityRoute, body: Record<string, unknown>): 'carry' | 'none' | { refusal: string } {
+    const id = typeof body.delegation === 'string' ? body.delegation.trim() : '';
+    if (!id) return 'none';
+    if (row.verb === 'approve-gate' && body.approve === false) return 'none';
+    if (row.verb !== 'approve-gate' && row.verb !== 'answer-card') {
+      return { refusal: `a delegation carries a gate's approval and an approval card's answer — never this press (${row.verb})` };
+    }
+    if (reading.door === 'session') return { refusal: 'a lane of a run never acts as a delegate, whatever name it claims' };
+    if (!['local', 'supervisor', 'owner', 'device'].includes(reading.door)) return { refusal: `the ${reading.door} door carries no delegation` };
+    if (row.verb === 'answer-card' && body.remember) return { refusal: 'a delegate answers Allow once or Deny — never a remembered rule' };
+    return 'carry';
+  }
+
+  /**
    * Does the plan's manifest already allow this press for the agent that made
    * it — the one way an agent's door presses an authority route? A session's
    * token names its run, and the press passes when that run's
@@ -5069,8 +5864,15 @@ export class Service extends ServiceRecovery {
       gitRead(tree, [...EVIDENCE_GIT.status]),
       gitRead(tree, [...EVIDENCE_GIT.diff]),
     ]);
-    if (status) evidence.push({ label: 'Working tree', body: status });
-    if (diff) evidence.push({ label: 'Uncommitted changes', body: diff });
+    // An unreadable read keeps its row with the reason as the body (steady-console
+    // phase 7, N-64): a `git status` cut at its ceiling used to answer '' and the
+    // card showed no row at all, which a person reads as a clean tree.
+    if (status.kind === 'unreadable') {
+      evidence.push({ label: 'Working tree', body: `could not be read: ${describeGitUnreadable(status.unreadable)}` });
+    } else if (status.text) evidence.push({ label: 'Working tree', body: status.text });
+    if (diff.kind === 'unreadable') {
+      evidence.push({ label: 'Uncommitted changes', body: `could not be read: ${describeGitUnreadable(diff.unreadable)}` });
+    } else if (diff.text) evidence.push({ label: 'Uncommitted changes', body: diff.text });
 
     if (record?.verification?.ran.length) {
       evidence.push({
@@ -5471,6 +6273,37 @@ export class Service extends ServiceRecovery {
 
 
 
+  /**
+   * `POST /api/plans/:slug/visibility {hidden}` — hide a plan from this console,
+   * or show it again (steady-console phase 7, N-33, #611).
+   *
+   * A display choice kept in `prefs.hiddenPlans`; the plan's files are never
+   * touched. A plan with a live run cannot be hidden — its cards are the very
+   * thing a person must still see — and is refused 409; showing one is always
+   * allowed. Answering the state a plan is already in is a 200 that writes and
+   * journals nothing. The change is journalled on the plan's newest run (when it
+   * has one) and logged, `plan.hidden` or `plan.shown`.
+   */
+  setPlanVisibility(slug: string, hidden: boolean, by: string):
+    { ok: true; slug: string; hidden: boolean; changed: boolean } | { ok: false; status: number; error: string } {
+    if (!this.store?.get(slug)) return { ok: false, status: 404, error: `No plan named ${slug}` };
+    const now = Boolean(this.prefs.hiddenPlans?.includes(slug));
+    if (hidden === now) return { ok: true, slug, hidden, changed: false };
+    if (hidden && !this.planRunSettled(slug)) {
+      return { ok: false, status: 409, error: 'This plan has a run in progress; stop it or let it finish before hiding the plan.' };
+    }
+    const list = this.prefs.hiddenPlans ?? [];
+    this.savePreferences({ hiddenPlans: hidden ? [...list, slug] : list.filter((one) => one !== slug) }, { by });
+    // Nothing on disk moved, so no rescan: only what is derived from the list.
+    this.portfolioCache = null;
+    this.generation++;
+    this.journalOnPlan(slug, hidden ? 'plan.hidden' : 'plan.shown', { by });
+    if (hidden) log.info('plan.hidden', { slug, by });
+    else log.info('plan.shown', { slug, by });
+    this.emit('changed', { slugs: [slug], generation: this.generation });
+    return { ok: true, slug, hidden, changed: true };
+  }
+
   savePreferences(input: Partial<Prefs> & { automation?: unknown }, opts: { by?: string } = {}): Prefs {
     // 🔑 **Either shape, one allowlist.** 3.5.0's `automation` object is
     // FLATTENED here and then picked apart exactly as a flat patch is, so the
@@ -5502,6 +6335,9 @@ export class Service extends ServiceRecovery {
     // REPLACES the list, filtered through the one gate a name must pass before
     // `gh --repo` sees it. Anything that is not an array is dropped.
     if (Array.isArray(patch.issueRepos)) picked.issueRepos = issueReposOf(patch.issueRepos);
+    // The plans this console hides (steady-console phase 7, N-33): slugs only. The
+    // visibility verb is the door a page uses; a patch may still clear the list.
+    if (Array.isArray(patch.hiddenPlans)) picked.hiddenPlans = hiddenPlansOf(patch.hiddenPlans);
     if (typeof patch.attachDefaultSkills === 'boolean') picked.attachDefaultSkills = patch.attachDefaultSkills;
     if (typeof patch.qaByDefault === 'boolean') picked.qaByDefault = patch.qaByDefault;
     if (patch.gitMode === 'default-branch' || patch.gitMode === 'new-branch') picked.gitMode = patch.gitMode;
@@ -5642,6 +6478,8 @@ export class Service extends ServiceRecovery {
     }
     if (typeof patch.allowUnverifiedPhases === 'boolean') picked.allowUnverifiedPhases = patch.allowUnverifiedPhases;
     if (typeof patch.ladderExtendOnProgress === 'boolean') picked.ladderExtendOnProgress = patch.ladderExtendOnProgress;
+    if (typeof patch.ciVerdicts === 'boolean') picked.ciVerdicts = patch.ciVerdicts;
+    if (typeof patch.ciRouter === 'string') picked.ciRouter = patch.ciRouter.trim();
     if (typeof patch.staleClaimTakeover === 'boolean') picked.staleClaimTakeover = patch.staleClaimTakeover;
     // A WORD since 3.5.0, and a drop-not-coerce door like its neighbours: a
     // value this cannot read leaves the operator's setting as they left it.

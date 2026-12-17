@@ -125,6 +125,8 @@ export const MAX_TOKEN_ATTEMPTS = 20;
 export type ContextMark = {
   sessionId: string | null; at: string; context: number; window: number;
   delivered?: boolean; attempts?: number; reason?: string;
+  /** When the `partial --reason context` this steer asked for was acted on uncounted (#539) — one per steer. */
+  answeredAt?: string;
 };
 
 /** The newest `partial` declared for a phase, on the record: which session, why, when. */

@@ -187,3 +187,80 @@ test('#109 (contributes, control-tower phase 91): a re-login as somebody else al
     await accounts.remove(id);
   } finally { accounts.stop(); }
 });
+
+/* ------------------------------------------------------------------ *
+ * N-35 (steady-console phase 5): who is TOLD of a login change is this
+ * process's own last-seen key, seeded at open — never the machine-wide row.
+ * ------------------------------------------------------------------ */
+
+type Told = { id: string; email?: string };
+function telling(name: string, fetchFn: typeof fetch, told: Told[], learned = `learned-n35-${name}.json`): Accounts {
+  return new Accounts({
+    platform: 'linux', exec, fetchFn, usageBase: 'http://usage.invalid',
+    learnedFile: join(STATE_SANDBOX, learned),
+    onIdentityChange: (id, now) => { told.push({ id, email: now.email }); },
+  });
+}
+
+test('N-35: a poll that reads a new login tells the console within that poll — once per change, never per poll', async () => {
+  const { state, fetchFn } = endpoint();
+  const told: Told[] = [];
+  const accounts = telling('poll', fetchFn, told);
+  try {
+    const { id, dir } = accounts.beginProfile('n35-poll');
+    signIn(dir, { email: 'info@example.com', org: 'org-market', token: 'tok-info' });
+    state.body = meters(2, 10);
+    await accounts.refreshUsage(id);
+    assert.deepEqual(told, [], 'the first login this process reads is its seed, not a change');
+
+    signIn(dir, { email: 'mobin@example.com', org: 'org-market', token: 'tok-mobin' });
+    await accounts.refreshUsage(id);
+    assert.deepEqual(told, [{ id, email: 'mobin@example.com' }], 'the poll itself carried the change to the console');
+    await accounts.refreshUsage(id);
+    assert.equal(told.length, 1, 'the same login polled again is no change');
+    await accounts.remove(id);
+  } finally { accounts.stop(); }
+});
+
+test('N-35: two consoles over one learned store each hear a login change — the second is not swallowed by the first', async () => {
+  const { state, fetchFn } = endpoint();
+  const toldA: Told[] = [];
+  const toldB: Told[] = [];
+  const a = telling('two-a', fetchFn, toldA, 'learned-n35-shared.json');
+  let b: Accounts | null = null;
+  try {
+    const { id, dir } = a.beginProfile('n35-two');
+    signIn(dir, { email: 'info@example.com', org: 'org-market', token: 'tok-info' });
+    // The second console reads the same registry and the same learned store.
+    b = telling('two-b', fetchFn, toldB, 'learned-n35-shared.json');
+    state.body = meters(2, 10);
+    assert.equal(a.identityOf(id)?.email, 'info@example.com');
+    assert.equal(b.identityOf(id)?.email, 'info@example.com', 'both consoles know the login the runs were bound to');
+
+    signIn(dir, { email: 'mobin@example.com', org: 'org-market', token: 'tok-mobin' });
+    await a.refreshUsage(id);
+    assert.deepEqual(toldA, [{ id, email: 'mobin@example.com' }]);
+    // The machine-wide row has already moved — the first console wrote it.
+    await b.refreshUsage(id);
+    assert.deepEqual(toldB, [{ id, email: 'mobin@example.com' }], 'the second console hears it too, from its own last-seen key');
+    await a.remove(id);
+  } finally { a.stop(); b?.stop(); }
+});
+
+test('N-35: a console opened after the change hears every account\'s login at its seed — the service parks what is bound elsewhere', () => {
+  const { fetchFn } = endpoint();
+  const before: Told[] = [];
+  const first = telling('seed-first', fetchFn, before, 'learned-n35-seed.json');
+  let id = '';
+  try {
+    const made = first.beginProfile('n35-seed');
+    id = made.id;
+    signIn(made.dir, { email: 'mobin@example.com', org: 'org-market', token: 'tok-mobin' });
+  } finally { first.stop(); }
+  const told: Told[] = [];
+  const opened = telling('seed-second', fetchFn, told, 'learned-n35-seed.json');
+  try {
+    assert.ok(opened.seedIdentities() >= 1);
+    assert.ok(told.some((t) => t.id === id && t.email === 'mobin@example.com'), `the seed names the login read now (${JSON.stringify(told)})`);
+  } finally { void opened.remove(id).catch(() => {}); opened.stop(); }
+});

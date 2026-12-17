@@ -94,9 +94,12 @@ test('the drive loop climbs a done phase whose QA verdict holds the plan', async
 });
 
 test('a pending verdict holds dependents as hard as a fail, and climbs the same way', async () => {
-  const { probe } = wedged();
-  await probe.pass(board({ 1: 'pending' }));
-  assert.deepEqual(probe.climbed, [1]);
+  // …and so does `-`, the row nobody filled (#570): a review owed, not a verdict.
+  for (const word of ['pending', '-']) {
+    const { probe } = wedged();
+    await probe.pass(board({ 1: word }));
+    assert.deepEqual(probe.climbed, [1], `a row reading ${word} climbs`);
+  }
 });
 
 test('a genuinely settled done phase is still not climbed', async () => {

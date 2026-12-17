@@ -31,6 +31,7 @@ import {
 import { DEFAULT_MODEL_POLICY, MODEL_POLICIES } from '../shared/run-lifecycle.js';
 import { MODEL_FALLBACK, nextModel, fallbackChain } from '../server/runner/errors.ts';
 import { loadSizing, resolveBudget } from '../server/analysis/graph.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const scripts = join(SKILL_DIR, 'scripts');
 
@@ -81,8 +82,8 @@ test('bash can source models.env — it is the other reader', async () => {
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
   const run = promisify(execFile);
-  // /bin/bash on purpose: macOS system bash is 3.2 and is the scripts' target.
-  const { stdout } = await run('/bin/bash', ['-c',
+  // The vetted bash on purpose: on macOS it is system bash 3.2, the scripts' target.
+  const { stdout } = await run(vettedBash(), ['-c',
     `. ${JSON.stringify(join(scripts, 'models.env'))} && printf '%s|%s|%s' "$MODEL_ALIASES" "$MODEL_1M_SUFFIX" "$MODEL_BIG"`]);
   const [aliases, suffix, big] = stdout.split('|');
   assert.deepEqual(aliases.split(/\s+/), [...MODELS_ENV_FALLBACK.aliases]);

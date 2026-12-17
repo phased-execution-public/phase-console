@@ -8,37 +8,41 @@
  * private members. `protected` here means "another link uses it", nothing
  * more. Read the chain in order; `runner.ts` holds the concrete class.
  */
-import { handoffHalfWritten, siblingLintSkip, type SiblingLintSkip } from './lint-siblings.ts';
+import {
+  handoffHalfWritten, keptLintLines, lintCharge, lintHaltReason, LINT_REREAD_WAIT_MS, siblingLintSummary, type SiblingProblems,
+} from './lint-siblings.ts';
 import { parkOnStep, stepJournalFields, type DeclaredStep } from '../human-steps.ts';
 import { refusalFields } from '../turn/guard.ts';
 import { composeStepErrand } from '../turn/compose.ts';
 import { closingAskOf } from '../turn/packs.ts';
 import { comparedClause, stampTrees, type TreeStamp } from './tree-state.ts';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, join, relative, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { availableParallelism, homedir, loadavg } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { auditTreesOf } from '../git-guard.ts';
 import { log } from '../log.ts';
 import { onShutdown, offShutdown } from '../lifecycle.ts';
-import { run as engineRun, readMemoryBlock, readGateStatus, readLint, readText, readVerificationTier, readVerifyTimeout, type Board } from '../engine.ts';
+import { describeUnreadable, run as engineRun, readBootPrompt, readMemoryBlock, readGateStatus, readLint, readQaMode, readQaResult, readText, readVerificationTier, readVerifyTimeout, thrownUnreadable, unreadableOf, type Board, type BootPromptRead, type EngineResult, type LintResult, type QaResultRead, type Unreadable } from '../engine.ts';
 import { mcpDirective, skillDirective } from '../skills.ts';
 import {
   classify, connectivityBackoffMs, fallbackChain, limitBucket, nextModel, resetWaitUntil, structuredRefusal,
   MAX_AUTO_WAIT_MS, MODEL_FALLBACK, type Disposition, type RetirementEvidence, lostResume,
 } from './errors.ts';
+import type { LeaveReason } from '../accounts/index.ts';
 import { continueMcpParkedRecord, DEFAULT_MCP_REQUIRE_TIMEOUT_MS, type McpContinueResult } from './mcp-park.ts';
-import { markFor, spawnClaude, type SpawnFn, type SpawnHandle, type SpawnOutcome, type StreamEvent } from './spawn.ts';
+import { laneSessionName, markFor, spawnClaude, type SpawnFn, type SpawnHandle, type SpawnOutcome, type StreamEvent } from './spawn.ts';
 import { killLadder, stopWhereItStands, wake } from './signals.ts';
 import {
   FREEZE_ESCALATE_MS, checkpointFrozenRecord, escalatePersistedFreeze, freezeVerdict,
   type PersistedEscalation,
 } from './freeze.ts';
 import {
-  CASCADE_SKIP_REASON, STOPPED_SKIP_REASON, chainMembers, extractCommands, foldCommand, limitWords, resolveLead,
-  verificationVerdict, verifyEnvDigest, verifyPhase,
+  CASCADE_SKIP_REASON, STOPPED_SKIP_REASON, chainMembers, condense, extractCommands, foldCommand, limitWords, linesEnter, resolveLead,
+  survivorWords, verdictRows, verificationVerdict, verifyEnvDigest, verifyPhase, lineDir, runSingleCommand, type VerifyOptions,
 } from './verify.ts';
 import {
-  appendLedger, BASELINE_NICE, baselineLineWords, cleanTrees, committers, fastGateLines, FAST_GATE_BUDGET_MS, lastCleanHead,
+  appendLedger, BASELINE_NICE, baselineLineWords, cleanTrees, committers, dockerBackedLines, fastGateLines, FAST_GATE_BUDGET_MS, lastCleanHead,
   outputTail, ownerByCommits, ownerFromLedger, readConsoleLedgers, readLedger, resolveVerifyLimit, reusableRun, splitReds,
   verificationsFile, wipAttribution, wipOwners, WHOLE_COMMAND,
   type LedgerRow, type RedRow, type RedShare, type SessionWindow, type WipOwner,
@@ -47,6 +51,7 @@ import { changedSince, readSelectTable, selectLine, type VerifySelection, type V
 import { qaVerdictInstruction } from '../qa-session.ts';
 import type { QueueKind } from '../../shared/run-lifecycle.js';
 import { closeAttemptWindow, openAttemptWindow, phaseClocks } from '../../shared/phase-clocks.js';
+import { qaVerdictGiven } from '../../shared/plan-vocab.js';
 import { OWN_LOCK_WATCH_REFUSAL } from '../../shared/run-lifecycle.js';
 import { nextQaRound, qaReportPath, parseQaHistory } from '../qa-round.ts';
 import {
@@ -60,7 +65,9 @@ import {
   evaluateWait, openWaitEntry, parkedMsOf, spendsWaitBudget, WAIT_FLOOR_MS, waitApproaching, waitBudgetFact,
   type WaitAuthor, type WaitBudget,
 } from './wait-budget.ts';
-import { backstopOf, pollableRefs, unpollableRefs } from '../watch-refs.ts';
+import { backstopOf, ciVerdictOf, pollableRefs, readCheckRun, unpollableRefs } from '../watch-refs.ts';
+import { parseGitHubRemote } from '../issues/inventory.ts';
+import { ciMarkOf } from '../parse/plan.ts';
 import { RESUME_REFUSED_RECHECK_MS, declaredClock, ordinalSuffix, type DeclaredClock } from './wait-budget.ts';
 import { closeoutSkipNote, outageResumePrompt, reboardResumeBrief, resumePolicyInstruction, resumePolicyWhy, type VettedResume, LOCK_MIRROR_ENV } from './runner-core.ts';
 import type { ResumePolicy } from './usage.ts';
@@ -69,14 +76,15 @@ import {
   failureContext, resumeBrief, resumeInstruction, unblockBrief, type BriefFacts,
 } from './failure-context.ts';
 import {
-  applyEvent, attemptSignals, evaluateStall, isProductiveEvent, livenessOf, newLaneSignals, stallThresholds,
+  applyEvent, attemptSignals, evaluateStall, inTurnWait, isProductiveEvent, livenessOf, newLaneSignals, stallThresholds,
   type LaneLiveness, type LaneSignals, type StallState, type StallThresholds, mintWatchRef,
 } from './liveness.ts';
 import { ingestRulings, rulingsFile, type Ruling } from './rulings.ts';
 import { isPaperwork, judgeProofs, proofsFile, type ProofJudgement } from './proofs.ts';
 import {
   BORROWED_DEPS, commitOf, commitsBetween, exportCheckout, filesCommittedBetween, filesCommittedSince, inHistory,
-  settleIdleMirrorBranches, treeChanges, uncommittedPaths, workingTreeOf, type ExportCheckout,
+  initializedSubmodules, originPin, settleIdleMirrorBranches, treeChanges, uncommittedPaths, workingTreeOf,
+  type ExportCheckout, type ExportMount, type ExportOptions,
 } from './worktree.ts';
 import {
   classifySituation, collectEvidence, declaredSubKind, situation as situationOf, workEvidence,
@@ -86,7 +94,8 @@ import {
   accountRung, endedOnEnvironment, errandFor, nextRung, rungKey, rungsFor, settleRung, DEFAULT_LADDER_CAPS, type LadderCaps, type Rung,
 } from './ladder.ts';
 import type {
-  InheritedRed, OwedRed, RungRecord, VerifyBaseline, VerifyExport, VerifyingLane, VerifyLimitSource, VerifyRun, WipRed,
+  InheritedRed, OwedRed, RungRecord, UnverifiedReading, VerifyBaseline, VerifyExport, VerifyingLane, VerifyLimitSource,
+  VerifyNotRun, VerifyRun, WipRed,
 } from './state.ts';
 import {
   childrenOf, consumeDeclaration, DECLARATION_CONSUMED_EVENT, endLockWait,
@@ -97,17 +106,18 @@ import {
   type McpDegradation, type McpPolicy,
   type OnLimitPolicy, type PhaseOptions, type PhaseRecord, type PreflightWarning,
   type RunState, type PhaseStatus, type QaRoundRecord, type RunStatus, type VerifySummary, clearWatchBookkeeping, isSessionGone,
-  syncWaitClock, chargeDeclaration, DECLARATION_REFUSED_EVENT, type DeclarationCharge, prepareReboard,
-  setRunState, failureRootOf, THIS_CONSOLE,
+  syncWaitClock, chargeDeclaration, consoleAskedDeclaration, DECLARATION_CAP_SITUATION, DECLARATION_REFUSED_EVENT, DECLARATION_UNCOUNTED_EVENT, type DeclarationCharge, prepareReboard,
+  setRunState, failureRootOf, THIS_CONSOLE, countUnverified, settleUnverified,
 } from './state.ts';
 import { consumeOutcome, outcomeFileFor, readOutcome, type PhaseOutcome, needsOf } from './outcome.ts';
 import { PLAN_APPROVAL_NEED } from './plan-approval.ts';
-import { sessionReaper } from './reap.ts';
+import { namedByRefs, sessionReaper, type LiveJob } from './reap.ts';
 import {
   AdmissionAborted, autopilotOwner, errandFoldTarget, type HeavyJobGrant, type Scheduler, type ScopeGrant,
 } from './scheduler.ts';
-import { heavyCommand } from '../load-reading.ts';
-import { formatScope } from '../../shared/scope.js';
+import { heavyOf, selfServicedSuite } from '../load-reading.ts';
+import { longestRecentRunMs, PORT_BOUND_BEFORE_MAX_MS, portBoundOf, portBoundWords, type PortBound } from './port-bound.ts';
+import { formatScope, scopesIntersect } from '../../shared/scope.js';
 import { Journal } from './journal.ts';
 import { Transcript } from './transcript.ts';
 import { checkAuth, type AuthStatus } from './auth.ts';
@@ -116,7 +126,7 @@ import {
   type Approvals, type PermissionProfile,
 } from './approvals.ts';
 import {
-  CLOSEOUT_MAX_TURNS, DEFAULT_BUDGET_RAISE_PCT, LADDER_STATES, ladderClassifies, LEASE_REFRESH_MS, LIMIT_ACTION_COOLDOWN_MS, LIMIT_RETRY_BURST, LIMIT_RETRY_WINDOW_MS, LIVENESS_GIT_EVERY_MS, LIVENESS_TICK_MS, LOCK_BACKOFF_MAX_MS, LOCK_CAP_PARK_NOTE, LOCK_WAIT_CAP_MS, MAX_ATTEMPTS, MAX_INJECT_KEYS, MCP_AUTH_PARK_NOTE, MCP_PARK_NOTE, PINNED_CAPACITY_RETRY_MS, SHUTDOWN_LADDER_MS, SIGTERM_GRACE_MS, TEARDOWN_SETTLES, VERIFICATION_PARK_NOTE, VERIFY_ANSWER_MS, VERIFY_TAIL_CHARS, VERIFY_TIMEOUT_MS, DEFAULT_WAIT_BUDGET_MS, WAIT_DEFAULT_MS, WAIT_MAX_PER_PHASE, applySettings, authRefusal, briefForRung, closeoutPrompt, condenseSaid, escalateModel, fixVerificationInstruction, frameQuestion, frameSteer, prBlockText, preflight, reasonOf, survivingChildren, unattendedDirective, waitResumePrompt, wakeSignal, type AskResult, type Lane, type McpResolution, type ReboardRequest, type RecoverMode, type RecoverOptions, type RunSettingsPatch, type RunnerDeps, type RunnerEvent, type StartOptions,
+  CLOSEOUT_MAX_TURNS, DEFAULT_BUDGET_RAISE_PCT, ENGINE_BUSY_BACKOFF_MS, LADDER_STATES, ladderClassifies, LEASE_REFRESH_MS, LIMIT_ACTION_COOLDOWN_MS, LIMIT_RETRY_BURST, LIMIT_RETRY_WINDOW_MS, LIVENESS_GIT_EVERY_MS, LIVENESS_TICK_MS, LOCK_BACKOFF_MAX_MS, LOCK_CAP_PARK_NOTE, LOCK_WAIT_CAP_MS, MAX_ATTEMPTS, MAX_INJECT_KEYS, MCP_AUTH_PARK_NOTE, MCP_PARK_NOTE, PINNED_CAPACITY_RETRY_MS, SHUTDOWN_LADDER_MS, SIGTERM_GRACE_MS, TEARDOWN_SETTLES, VERIFICATION_PARK_NOTE, VERIFY_ANSWER_MS, VERIFY_TAIL_CHARS, VERIFY_TIMEOUT_MS, DEFAULT_WAIT_BUDGET_MS, WAIT_DEFAULT_MS, WAIT_MAX_PER_PHASE, applySettings, authRefusal, briefForRung, closeoutPrompt, condenseSaid, escalateModel, fixVerificationInstruction, frameQuestion, frameSteer, prBlockText, preflight, reasonOf, survivingChildren, unattendedDirective, waitResumePrompt, wakeSignal, type AskResult, type Lane, type McpResolution, type WorkLoads, type ReboardRequest, type RecoverMode, type RecoverOptions, type RunSettingsPatch, type RunnerDeps, type RunnerEvent, type StartOptions,
 } from './runner-core.ts';
 import type { Runner } from './runner.ts';
 import { KEEPER_STATUSES, RunnerLoop } from './runner-loop.ts';
@@ -189,6 +199,12 @@ type AttemptResult = {
  * (control-tower phase 105).
  */
 const BASELINE_LOAD_POLL_MS = 30_000;
+/** How often a `# ci:` line waiting for its seat reads CI's verdict again (steady-console phase 47, #699). */
+const CI_POLL_MS = 60_000;
+/** The operator's CI router's clock, per marked line: a read, not a job. */
+const CI_ROUTER_TIMEOUT_MS = 30_000;
+/** How often a port-bound line waiting behind a live lane of its run looks again (steady-console phase 20, #428). */
+const PORT_WAIT_POLL_MS = 5_000;
 const BASELINE_LOAD_WAIT_MAX_MS = 30 * 60_000;
 
 /** One baseline as it is planned and measured (control-tower phase 105) — see `takeBaseline`. */
@@ -206,14 +222,75 @@ type BaselineJob = {
   /** The working-tree directory an export stands in for (`VerifyOptions.inPlace`, control-tower phase 106). */
   inPlace?: string;
   base: { top: string; tree: string; head: string | null } | null;
-  /** The reuse key's other two halves: the environment digest and the directory within the repository. */
-  env: string;
+  /**
+   * The reuse key's other two halves: the environment digest — per LINE since
+   * steady-console phase 20 (#697), `lineEnvDigest` — and the directory within
+   * the repository.
+   */
+  env: (command: string) => string;
   dir: string;
+  /** The port-bound lines among the ones it must measure (steady-console phase 20, #428), by folded command. */
+  portBound: Map<string, PortBound>;
+  /** Where each port-bound line went: measured before the boarding, or deferred to the verdict. */
+  portWhen: Map<string, 'before-boarding' | 'deferred'>;
+  /** Red `&&` chains already broken into their members, by folded command — a chain is broken once. */
+  chainsDone: Set<string>;
+  /** How long its commands waited under the machine-load guard and for heavy seats. */
+  loadWaitMs: number;
   /** Every ledger row of this console, read once. */
   rows: LedgerRow[];
   at: string;
   lines: VerifyBaseline['commands'];
 };
+
+/**
+ * Baseline lines measuring right now, console-wide (verify-slowness item 9,
+ * RC3): the reuse key → the ledger row its run wrote, or null when it wrote
+ * none a twin may reuse (a stop, a cut). A second baseline asking for the same
+ * key waits for that run and shares it instead of running its twin. The entry
+ * stays until its owner has ledgered the row, so a later asker finds it too.
+ */
+const BASELINES_IN_FLIGHT = new Map<string, Promise<LedgerRow | null>>();
+
+/** A baseline line's key in this console — exactly what `reusableRun` matches on (item 9). */
+function baselineKey(root: string, job: BaselineJob, command: string): string | null {
+  if (!job.base) return null;
+  const choice = job.select?.(command);
+  return JSON.stringify([
+    root, job.base.tree, job.env(command), job.dir, foldCommand(command), choice?.tier === 'phase' ? choice.form : null,
+  ]);
+}
+
+/**
+ * The reuse key's environment for ONE line (steady-console phase 20, #697): a
+ * full-suite verb that brings up its own services (`selfServicedSuite`) keys
+ * on no Setup at all; every other line on the Setup lines that start a
+ * service (`startsService`) — so a verdict's green run stands in for the next
+ * phase's baseline on the same tree when only the phases' install lines differ.
+ */
+export function lineEnvDigest(command: string, setupText?: string): string {
+  return verifyEnvDigest({ ...(setupText ? { setupText } : {}), setup: selfServicedSuite(command) ? 'none' : 'services' });
+}
+
+/** How deferred baseline lines are measured (`measureOwedBaseline`, steady-console phase 20). */
+type OwedHow = {
+  cwd: string; text: string; setupText?: string; approvals?: VerifyApprovals; docsRoot?: string; mirrorRoot?: string;
+  timeoutFor?: (command: string) => number; gate?: (command: string) => Promise<void>; signal?: AbortSignal;
+};
+
+/** What `promise` answers — or null at once when `signal` aborts first. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T | null> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const onAbort = (): void => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      () => { signal.removeEventListener('abort', onAbort); resolve(null); },
+    );
+  });
+}
 
 /**
  * The baseline's result as the session's next turn (control-tower phase 105,
@@ -223,8 +300,13 @@ type BaselineJob = {
 export function frameBaselineNote(baseline: VerifyBaseline, mark: string): string {
   // A line the machine stopped (a dependency not installed, a sibling the
   // export lacks) is not a red the session inherits (control-tower phase 106).
-  const red = baseline.commands.filter((line) => !line.ok && !line.environment);
-  const stopped = baseline.commands.filter((line) => !line.ok && line.environment);
+  // A line deferred to the verdict (steady-console phase 20) is no result yet.
+  const judged = baseline.commands.filter((line) => line.from !== 'deferred');
+  const red = judged.filter((line) => !line.ok && !line.environment);
+  const stopped = judged.filter((line) => !line.ok && line.environment);
+  const early = judged.filter((line) => line.portBound);
+  const owedPorts = baseline.commands.filter((line) => line.from === 'deferred' && line.portBound);
+  const owedHeavy = baseline.commands.filter((line) => line.from === 'deferred' && !line.portBound);
   const lines = baseline.commands.map((line) => {
     const failing = !line.ok && line.failures?.length ? ` — ${line.failures.slice(0, 5).join('; ')}` : '';
     const name = line.chain ? `\`${line.command}\` (member of \`${line.chain}\`)` : `\`${line.command}\``;
@@ -237,13 +319,31 @@ export function frameBaselineNote(baseline: VerifyBaseline, mark: string): strin
   return `${mark} A note from the console, not an instruction: your phase's §Verification BASELINE is in — `
     + `what its lines read on the tree you boarded on, before your work, measured beside you in a clean checkout. `
     + (red.length
-      ? `${red.length} of ${baseline.commands.length} line(s) were already red there. A red that was there first is inherited: `
+      ? `${red.length} of ${judged.length} line(s) were already red there. A red that was there first is inherited: `
         + 'it is not charged to you, and your verification is compared against this when you finish. '
-      : stopped.length ? ''
-        : `All ${baseline.commands.length} line(s) were green there, so a red at your finish is yours. `)
+      : stopped.length || !judged.length ? ''
+        : `All ${judged.length} line(s) were green there, so a red at your finish is yours. `)
+    // The lines that bind machine ports (#428) never run beside a session.
+    + (early.length
+      ? `${early.length} line(s) bind machine ports — ${early.map((line) => portBoundWords(line.command, line.portBound!)).join(', ')} — `
+        + 'so they were measured BEFORE you boarded and none of them runs beside you. '
+      : '')
+    + (owedPorts.length
+      ? `${owedPorts.length} line(s) bind machine ports and are long or never measured — `
+        + `${owedPorts.map((line) => portBoundWords(line.command, line.portBound!)).join(', ')} — so they are DEFERRED: `
+        + 'the console measures them on this boarding tree first in your verdict\'s pass, when no session is in the lane, and '
+        + 'compares your run of them against that. Until then they are owed. '
+      : '')
+    + (owedHeavy.length
+      ? `${owedHeavy.length} heavy line(s) had not started when the verdict began — measured on this boarding tree only if `
+        + 'the verdict\'s run of them is red. '
+      : '')
     + (stopped.length
       ? `${stopped.length} line(s) could not run there at all — the machine, not the work; each says why below `
-        + '(for a dependency that is not installed: install the dependencies — that is a `- **Setup:**` line\'s job). '
+        + '(for a dependency that is not installed: install the dependencies — that is a `- **Setup:**` line\'s job; '
+        + 'for a Docker engine that does not answer: start it). A line that could not run is no baseline: it inherits '
+        + 'nothing, so a red on it at your finish is yours unless the console, measuring it again on the base tree then, '
+        + 'finds the same red there. '
       : '')
     + `No reply is needed; carry on with your phase.\n\n${lines.join('\n')}`;
 }
@@ -276,6 +376,37 @@ function withinRepo(top: string, dir: string): string {
   const real = (path: string): string => { try { return realpathSync(path); } catch { return resolve(path); } };
   const rel = relative(real(top), real(dir));
   return rel.startsWith('..') ? '' : rel;
+}
+
+/** How many times more `closed()` reads a board that could not answer (#522) — the series' first two steps. */
+const CLOSED_BOARD_REREADS = 2;
+
+/** How many times one verdict goes on past a red attribution found not the phase's own (steady-console phase 17, #422). */
+const CONTINUE_ROUNDS = 4;
+
+/**
+ * A pass that went on (steady-console phase 17, #422): the lines run after the
+ * red that stopped the first pass join its record — their rows, their cuts,
+ * their machine's stops, the lines still skipped — and the reason says how far
+ * it went. `after` is the red the pass had stopped at.
+ */
+export function continuedSummary(first: VerifySummary, more: VerifySummary, after: string): VerifySummary {
+  const machine = (entry: VerifyNotRun): boolean => entry.reason === CASCADE_SKIP_REASON || entry.reason === STOPPED_SKIP_REASON;
+  const lines = more.ran.filter((row) => !row.retry).length;
+  const timedOut = [...(first.timedOut ?? []), ...(more.timedOut ?? [])];
+  const unproven = [...(first.unproven ?? []), ...(more.unproven ?? [])];
+  const summary: VerifySummary = {
+    ...first,
+    ok: first.ok && more.ok,
+    reason: `${first.reason}; the pass went on past it once the red proved not this phase's own — `
+      + `${lines} more line${lines === 1 ? '' : 's'} ran`,
+    ran: [...first.ran, ...more.ran],
+    notRun: [...first.notRun.filter((entry) => entry.reason !== CASCADE_SKIP_REASON), ...more.notRun.filter(machine)],
+    continued: [...(first.continued ?? []), { after, lines }, ...(more.continued ?? [])],
+  };
+  if (timedOut.length) summary.timedOut = timedOut;
+  if (unproven.length) summary.unproven = unproven;
+  return summary;
 }
 
 export abstract class RunnerAttempt extends RunnerLoop {
@@ -488,18 +619,27 @@ export abstract class RunnerAttempt extends RunnerLoop {
     | { next: 'closeout' } | { next: 'resume'; resume: VettedResume }
     | { next: 'reboard'; policy: ResumePolicy } | { next: 'fresh' }
   > {
-    let done = false;
-    try {
-      const board = await this.board();
-      done = board.phased && !board.timedOut && !board.error && board.done.includes(phase);
-    } catch {
-      done = false;
-    }
-    if (done) return { next: 'closeout' };
+    if (await this.boardReadsDone(phase)) return { next: 'closeout' };
     if (!conversation) return { next: 'fresh' };
     const again = this.resumeAgain(record);
     if (again.notWorth) return { next: 'reboard', policy: again.notWorth };
     return again.resume ? { next: 'resume', resume: again.resume } : { next: 'fresh' };
+  }
+
+  /**
+   * Does the engine's board read this phase done — its handoff in `complete`?
+   * The question an outage's recovery asks before anything boards, and the one
+   * a session that ended on its account's limit, or on a cap, asks before it is
+   * waited out or resumed (#490). An unreadable board is no evidence that a
+   * phase finished, so it reads as "not done".
+   */
+  private async boardReadsDone(phase: number): Promise<boolean> {
+    try {
+      const board = await this.board();
+      return board.phased && !board.timedOut && !board.error && board.done.includes(phase);
+    } catch {
+      return false;
+    }
   }
 
   private async attemptSession(
@@ -508,6 +648,10 @@ export abstract class RunnerAttempt extends RunnerLoop {
   ): Promise<AttemptResult> {
     const state = this.state!;
     const record = phaseRecord(state, phase);
+    // A session this phase left lingering is ended before the resume gate is
+    // asked (#503): a `--resume` of a conversation whose CLI still runs is the
+    // "already in use" refusal, and a fresh boot beside it is two sessions.
+    await this.endLingering(phase, 'boarding');
     let currentModel = model;
     // A freeze that was checkpointed left a session behind. Picking it up costs
     // one flag here and saves however long the phase had already been working;
@@ -586,7 +730,13 @@ export abstract class RunnerAttempt extends RunnerLoop {
       // The account this session will spend, stamped as it is asked for
       // (control-tower phase 92): a later boundary switch moves the run, not it.
       lane.accountId = state.accountId ?? 'default';
-      const pluginSet = this.pluginSetFor(phase, chosen);
+      // What the phase's own work loads (#575) — on the boarding's MCP answer,
+      // re-armed per attempt so a credential or a plugin installed between
+      // attempts reaches the retry. WHICH servers is the boarding's answer and
+      // not re-derived here: the set was probed once, named to the model once,
+      // and a second resolution could silently hand the session a server its
+      // prompt says is unavailable.
+      const loads = await this.sessionLoads(phase, chosen, opts.mcp);
       const outcome = await this.spawnSession(phase, 'phase', {
         prompt: sessionPrompt,
         // The lane's own worktree when this plan opted into them, the shared root
@@ -607,7 +757,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
         fallbackModels: this.modelPolicyOf(phase) === 'pinned' ? [] : fallbackChain(currentModel),
         // Legible in `/resume` and `claude agents`, which matters when the
         // question is "what is this hours-old session on my machine?".
-        name: `${state.slug} p${phase}`,
+        name: laneSessionName(state.slug, phase),
         // Deliberately not `record.sessionId`. That is the id of a session that
         // has already run; handing it back as `--session-id` asks the CLI to
         // create a session that exists, and it refuses — "Session ID … is
@@ -618,22 +768,11 @@ export abstract class RunnerAttempt extends RunnerLoop {
         // A mechanical phase can run with a small tool set and no MCP servers:
         // less blast radius, and a smaller system prompt to pay for every turn.
         tools: chosen.tools?.length ? chosen.tools : undefined,
-        // Rewritten per attempt, not per run: a credential changed between
-        // attempts has to reach the retry, and the file costs a JSON write.
-        // Absent means "attach nothing", which leaves the machine's own MCP
-        // configuration in place — what every run did before this existed.
-        //
-        // WHICH servers, though, is the boarding's answer and not re-derived
-        // here: the set was probed once, named to the model once, and a second
-        // resolution could silently hand the session a server its prompt says
-        // is unavailable.
-        mcpConfig: (await this.armMcp(phase, chosen, opts.mcp)) ?? undefined,
-        // Only when the phase asked for servers and got none of them. See
-        // `resolveMcp`: an emptied set still has to be a CLOSED set.
-        ...(opts.mcp?.strict ? { strictMcp: true } : {}),
-        // Its plugin set (measured-console phase 27), resolved per attempt like
-        // the MCP file, so an install made between attempts reaches the retry.
-        ...(pluginSet ? { pluginSet } : {}),
+        // The MCP file (absent attaches nothing, which leaves the machine's own
+        // configuration in place), `--strict-mcp-config` alone for a set that
+        // emptied — an emptied set still has to be a CLOSED set — and its
+        // plugin set (measured-console phase 27).
+        ...loads.request,
         permissionMode: chosen.permissionMode as never,
         // Read fresh each attempt, so a profile changed mid-run is in force for
         // the next phase rather than for the next run.
@@ -755,6 +894,18 @@ export abstract class RunnerAttempt extends RunnerLoop {
       // a live session whose input closed.
       delete lane.inputClosed;
       this.syncMirror();
+      // A session that recorded its outcome and outlived its input's close by
+      // the linger grace (#503): the attempt settles exactly as on an exit —
+      // the outcome routed, the grant and the run's child released — and the
+      // leader is kept here, held by the reaper to its ceiling and ended before
+      // this phase boards or verifies again.
+      if (outcome.lingering) {
+        const { pid, since, until, tasks } = outcome.lingering;
+        record.lingering = { ...outcome.lingering, ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}) };
+        this.record('phase.session-lingered', {
+          pid, tasks: tasks.map((task) => task.description), since, until, sessionId: outcome.sessionId ?? null,
+        }, phase);
+      }
       // The dollars — the run's, the phase's and the rung's — were booked by the
       // spawn door (`bookSpend`), as this spawn's rise over its session's mark.
       record.turns = (record.turns ?? 0) + outcome.turns;
@@ -895,8 +1046,99 @@ export abstract class RunnerAttempt extends RunnerLoop {
       // (control-tower phase 109, #188): named for the next boarding.
       await this.noteAgentsKilled(phase, lane, outcome).catch(() => {});
       const disposition = classify(outcome.signal, this.now());
-      this.record('phase.disposition', { attempt, kind: disposition.kind, reason: reasonOf(disposition) }, phase);
+      // The account's limit, or a cap, met AFTER the work was done (#490, and
+      // phase 8's turn cap): a session writes its handoff `complete`, and its
+      // next call meets the window — or its last turn the cap. The board is read
+      // first, as an outage's recovery reads it, and a phase it reads done is
+      // closed out through the path a clean ending takes (§Verification, the
+      // landing, the lock): never waited out and re-boarded, never resumed.
+      // Measured: deal-stage-v2's phase 7 was re-boarded as attempt 5 after its
+      // handoff went in, and this plan's phase 8 was resumed after `complete`.
+      const limitKind = disposition.kind === 'wait-until'
+        || (disposition.kind === 'needs-human' && disposition.cause === 'usage-window')
+        || (disposition.kind === 'switch-model' && Boolean(disposition.bucket));
+      const closeOut = (limitKind || disposition.kind === 'resume') && await this.boardReadsDone(phase);
+      this.record('phase.disposition', {
+        attempt, kind: disposition.kind, reason: reasonOf(disposition),
+        // WHICH refusal (#455): a reader of this line alone — the supervisor's
+        // fold is one — otherwise takes the bill, or a policy, for a login to
+        // sign in again.
+        ...(disposition.kind === 'credential-refused' ? { class: disposition.class } : {}),
+        ...(closeOut ? { next: 'closeout' } : {}),
+      }, phase);
       this.emit('phase', { phase, disposition: disposition.kind, reason: reasonOf(disposition) });
+
+      // The account THIS session spent, stamped as it was asked for. A switch
+      // `when: 'boundary'` moves the run and leaves a live session where it is,
+      // so by now the run may be on another account — and what the API told
+      // this session is about the one it spent (#454). Measured: a run was moved
+      // off an account the API had begun to refuse, the session still on it
+      // ended refused, and the account the run had moved TO was retired on
+      // every console of the machine. `undefined` is the machine login, as the
+      // run's own `accountId` says it.
+      // Always a name here — `default` for the machine login — so "the session
+      // spent the machine login" and "the run is on it now" are never the same
+      // missing value, which was this defect again from the other side.
+      const spentAccount = lane.accountId ?? state.accountId ?? 'default';
+      /** `spentAccount` as a run's own `accountId` writes it: nothing for the machine login. */
+      const spentAccountId = spentAccount === 'default' ? undefined : spentAccount;
+      /**
+       * Did the run leave `spentAccount` while this session was still spending it?
+       * Then its verdict is the old account's — filed there by the caller —
+       * and there is nothing to switch away from, wait out or stop for: the
+       * phase goes on under the account the run is on. Journalled, so the
+       * second session's account is explained where a reader looks.
+       */
+      const ranOnALeftAccount = (): boolean => {
+        const onto = state.accountId ?? 'default';
+        if (spentAccount === onto) return false;
+        this.record('phase.left-account-verdict', {
+          kind: disposition.kind, account: spentAccount, onto, reason: reasonOf(disposition),
+        }, phase);
+        return true;
+      };
+      /**
+       * …and on it goes: the same session when its transcript can follow, a
+       * fresh boarding with the resume brief when it is not worth carrying.
+       * A run that HALTED while this session ran starts nothing — it is
+       * draining, and the phase is picked up when the run is continued.
+       * `null` is "go round again".
+       */
+      const carryOnUnderTheRunsAccount = (): AttemptResult | null => {
+        if (state.halt) {
+          record.status = 'interrupted';
+          record.note = 'the run halted while this phase\'s session was still on an account the run had left';
+          return { carryOn: false, completed: false };
+        }
+        const again = this.resumeAgain(record, { port: true });
+        if (again.notWorth) return this.reboardNotWorth(phase, record, again.notWorth);
+        resume = again.resume;
+        this.persist();
+        return null;
+      };
+
+      if (closeOut) {
+        // The wall is still the account's, filed through the one door so the
+        // next boarding — this run's or another console's — knows of it.
+        const said = outcome.signal.text ?? '';
+        if (disposition.kind === 'wait-until') {
+          this.leaveAccount(phase, {
+            kind: 'usage', bucket: disposition.bucket ?? limitBucket(said), resetsAt: disposition.at,
+            reason: disposition.reason, by: 'classifier',
+          }, spentAccount);
+        } else if (disposition.kind === 'needs-human' && disposition.cause === 'usage-window') {
+          this.leaveAccount(phase, {
+            kind: 'usage', bucket: disposition.bucket ?? limitBucket(said), resetsAt: disposition.at ?? null,
+            reason: disposition.reason, by: 'classifier',
+          }, spentAccount);
+        } else if (disposition.kind === 'switch-model' && disposition.bucket && disposition.at) {
+          this.leaveAccount(phase, {
+            kind: 'usage', bucket: disposition.bucket, resetsAt: disposition.at, reason: disposition.reason,
+            by: 'classifier', perModel: true,
+          }, spentAccount);
+        }
+        return { carryOn: true, completed: true };
+      }
 
       switch (disposition.kind) {
         case 'ok':
@@ -926,10 +1168,18 @@ export abstract class RunnerAttempt extends RunnerLoop {
           // helper marks it machine-wide under the window's own name, holds
           // this account's other admissions in the scheduler, and journals it
           // — whatever the policy does next, and BEFORE any switch (ACT-5).
-          const window = limitBucket(outcome.signal.text ?? '');
+          // A `rejected` limits event named its window itself (#490).
+          const window = disposition.bucket ?? limitBucket(outcome.signal.text ?? '');
           this.leaveAccount(phase, {
             kind: 'usage', bucket: window, resetsAt: disposition.at, reason: disposition.reason, by: 'classifier',
-          });
+          }, spentAccount);
+          // The wall of an account the run already left (#454): on, under the
+          // account it is on — its transcript carried over when it can be.
+          if (ranOnALeftAccount()) {
+            const ended = carryOnUnderTheRunsAccount();
+            if (ended) return ended;
+            continue;
+          }
 
           // The SAME rule as the long-window wall below, and it has to be the
           // same one: `switch` always moves; under `wait` — the stored default,
@@ -980,7 +1230,18 @@ export abstract class RunnerAttempt extends RunnerLoop {
             this.leaveAccount(phase, {
               kind: 'usage', bucket: disposition.bucket, resetsAt: disposition.at, reason: disposition.reason,
               by: 'classifier', perModel: true,
-            });
+            }, spentAccount);
+          }
+          // A QUOTA wall is one account's — the one this session spent — and a
+          // run that already left that account has met no wall of its own
+          // (#454): the same model, under the account it is on. Nothing is
+          // remembered about the model, stepped down, switched or waited for.
+          // A capacity blip names no bucket: it is the model's, whoever pays,
+          // and goes on below as it always did.
+          if (disposition.bucket && ranOnALeftAccount()) {
+            const ended = carryOnUnderTheRunsAccount();
+            if (ended) return ended;
+            continue;
           }
           // Remember the wall per model. A capacity blip (529) names no reset
           // and is not remembered: there is nothing to wait for.
@@ -1138,12 +1399,17 @@ export abstract class RunnerAttempt extends RunnerLoop {
           // held by a console that has another account. The discriminant makes
           // that decidable without string-matching the reason.
           if (disposition.cause === 'usage-window') {
-            const window = limitBucket(outcome.signal.text ?? '');
+            const window = disposition.bucket ?? limitBucket(outcome.signal.text ?? '');
             // Marked, held and journalled through the one helper — with the
             // reset when it parsed, the cool-down when it did not.
             this.leaveAccount(phase, {
               kind: 'usage', bucket: window, resetsAt: disposition.at ?? null, reason: disposition.reason, by: 'classifier',
-            });
+            }, spentAccount);
+            if (ranOnALeftAccount()) {
+              const ended = carryOnUnderTheRunsAccount();
+              if (ended) return ended;
+              continue;
+            }
             // The usage wall's first rung. `switch` always could; under
             // `wait` — which cannot wait this long — `autoAccountSwitch` (on
             // by default) moves the run to an account that can pay instead of
@@ -1237,8 +1503,10 @@ export abstract class RunnerAttempt extends RunnerLoop {
             this.blameEnvironment(phase);
             return { carryOn: false, completed: false };
           }
-          const paying = state.accountId ?? 'the machine login';
-          const reason = `${disposition.reason} (account: ${paying})`;
+          // WHOSE credential: the one this session spent (#454), which after a
+          // boundary switch is not the run's.
+          const paying = spentAccountId ?? 'the machine login';
+          let reason = `${disposition.reason} (account: ${paying})`;
           const at = this.now().toISOString();
           // A SECOND lane arriving at the same wall is the same event reaching
           // a second reader. It marks its own record so the phase table is
@@ -1255,24 +1523,56 @@ export abstract class RunnerAttempt extends RunnerLoop {
               phase, slug: state.slug, runId: state.id,
             }
             : undefined;
-          if (!alreadyStopped) {
-            this.leaveAccount(phase, {
-              kind: 'credential', reason: disposition.reason, by: 'classifier', class: disposition.class,
-              // A sentence, not a verdict the API returned — so this refusal
-              // reaches ONE credential and never its organisation. `classify`
-              // answers the structured kinds before it ever reads text, and
-              // those arrive here through `signal.retryCategories` and
-              // `signal.apiErrors`.
-              structured: structuredRefusal(outcome.signal),
-              ...(record.sessionId ? { session: record.sessionId } : {}),
-              ...(evidence ? { evidence } : {}),
-            });
+          const retirement: LeaveReason = {
+            kind: 'credential', reason: disposition.reason, by: 'classifier', class: disposition.class,
+            // A sentence, not a verdict the API returned — so this refusal
+            // reaches ONE credential and never its organisation. `classify`
+            // answers the structured kinds before it ever reads text, and
+            // those arrive here through `signal.retryCategories` and
+            // `signal.apiErrors`.
+            structured: structuredRefusal(outcome.signal),
+            ...(record.sessionId ? { session: record.sessionId } : {}),
+            ...(evidence ? { evidence } : {}),
+          };
+          // The refusal of an account the run ALREADY LEFT (#454). It is
+          // retired by name — once: a second session of this run that was
+          // still on it is the same event reaching a second reader, and the
+          // breaker already holds this run's word for it. Then the phase goes
+          // on under the account the run is on. Nothing downstream spends the
+          // refused credential, so there is no halt and no errand: both would
+          // ask a person for an account the run already has.
+          let filedOnTheLeftAccount = false;
+          /** A sentence for the errand, when the refusal holds the account the run moved to as well. */
+          let heldWithIt = '';
+          if (spentAccount !== (state.accountId ?? 'default')) {
+            const held = this.deps.accountHeadroom?.(spentAccountId, currentModel);
+            const filed = Boolean(held && !held.ok && held.kind === 'retired' && held.evidence?.runId === state.id);
+            if (!filed) this.leaveAccount(phase, retirement, spentAccount);
+            filedOnTheLeftAccount = true;
+            // …unless the refusal reaches further than the credential. A kind
+            // the API returned for the ORGANISATION retires every login of it,
+            // and the account the run moved to may be one of those — two
+            // logins of one person. Then the refusal IS the run's: it stops
+            // below as for its own, and no session is spent to hear it twice.
+            const own = this.deps.accountHeadroom?.(state.accountId, currentModel);
+            if (!own || own.ok || own.kind !== 'retired') {
+              ranOnALeftAccount();
+              this.blameEnvironment(phase);
+              const ended = carryOnUnderTheRunsAccount();
+              if (ended) return ended;
+              continue;
+            }
+            const onto = state.accountId ?? 'the machine login';
+            const why = own.reason.replace(/\.\s*$/, '');
+            heldWithIt = ` The run had already moved to ${onto}, which is set aside too: ${why}.`;
+            reason = `${reason}; the run had already moved to ${onto}, which is set aside too — ${why}`;
           }
+          if (!alreadyStopped && !filedOnTheLeftAccount) this.leaveAccount(phase, retirement, spentAccount);
           record.status = 'parked';
           record.note = reason;
           record.cause = {
             kind: 'credential-refused', class: disposition.class, reason: disposition.reason, at,
-            ...(state.accountId ? { account: state.accountId } : {}),
+            ...(spentAccountId ? { account: spentAccountId } : {}),
             ...(evidence ? { evidence } : {}),
           };
           // …and the rung this attempt was climbing did not fail on its merits
@@ -1280,7 +1580,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
           this.blameEnvironment(phase);
           if (alreadyStopped) {
             this.record('phase.credential-wall-seen', {
-              class: disposition.class, account: state.accountId ?? null, reason: disposition.reason,
+              class: disposition.class, account: spentAccountId ?? null, reason: disposition.reason,
             }, phase);
             return { carryOn: false, completed: false };
           }
@@ -1298,6 +1598,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
             ...base,
             need: `A Claude account this run may spend under — the API refused ${paying}'s credential `
               + `(${disposition.class}): ${disposition.reason}.`
+              + heldWithIt
               + (allGone
                 ? ` Every account registered here is unusable (${usable!.unusable} of ${usable!.total}), `
                   + 'so there is nothing to switch to: one has to be cleared or a new one signed in.'
@@ -1306,6 +1607,12 @@ export abstract class RunnerAttempt extends RunnerLoop {
               ? 'Fix the certificate trust between this machine and the API (the proxy, or the trust '
                 + 'store), then Continue the run; or switch it to an account that reaches the API from '
                 + 'elsewhere under Settings ▸ Accounts.'
+              // The bill, not the login (#455): a new sign-in lifts nothing here,
+              // and the measured errand sent its reader to one.
+              : disposition.class === 'billing'
+                ? `Pay or renew the plan ${paying} bills to on the provider's billing page, then clear ${paying} `
+                  + 'under Settings ▸ Accounts and Continue; or switch the run to another account there. '
+                  + 'Signing in again does not lift this. The account stays retired for every run until a person clears it.'
               : `Sign in or register a Claude account under an organisation that allows it (Settings ▸ Accounts) `
                 + `and switch the run to it, or clear ${paying} there once its organisation allows it again — `
                 + 'then Continue. The account stays retired for every run until a person clears it.',
@@ -1336,7 +1643,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
               kind: 'credential', reason: disposition.reason, by: 'classifier', class: disposition.class,
               structured: false,
               ...(record.sessionId ? { session: record.sessionId } : {}),
-            });
+            }, spentAccount);
           }
           const waitMs = connectivityBackoffMs(outages);
           if (outageWaitedMs + waitMs > MAX_AUTO_WAIT_MS) {
@@ -1477,7 +1784,10 @@ export abstract class RunnerAttempt extends RunnerLoop {
     try {
       return await this.confirm(phase);
     } finally {
-      delete record.verifyingSince;
+      // …except over a verification an index.lock stopped before its lines ran
+      // (steady-console phase 45, #682): it is owed, not over, and the record
+      // keeps saying since when it has been verifying.
+      if (!(record.status === 'verifying' && record.halt?.kind === 'run-tree-locked')) delete record.verifyingSince;
     }
   }
 
@@ -1618,12 +1928,37 @@ export abstract class RunnerAttempt extends RunnerLoop {
     };
   }
 
+  /**
+   * The phase's `Verify timeout:` — the engine's reading, and when the engine
+   * could not answer for it (#485, steady-console phase 2: the read died, timed
+   * out or never started) the console's own parser over the store's plan
+   * (`deps.verifyTimeout`), said so on `phase.verify-limit-fallback`. Before it,
+   * a failed read was caught here and read as a plan that names no limit, and a
+   * line the plan gave 60 minutes was cut at the 30-minute default. A read that
+   * ANSWERED — a limit, or none — is the engine's word, as it always was.
+   */
   private async verifyTimeoutDirective(phase: number): Promise<{ minutes: number; source: 'phase' | 'plan' } | undefined> {
+    let result: EngineResult | undefined;
+    let threw: string | undefined;
     try {
-      return readVerifyTimeout(await this.engine(['--verify-timeout', String(phase)]));
-    } catch {
-      return undefined;
+      result = await this.engine(['--verify-timeout', String(phase)]);
+    } catch (error) {
+      threw = error instanceof Error ? error.message : String(error);
     }
+    const unreadable = result ? unreadableOf(result) : null;
+    if (result && !unreadable) return readVerifyTimeout(result);
+    const state = this.state!;
+    let fallback: { minutes: number; source: 'phase' | 'plan' } | undefined;
+    try {
+      fallback = await this.deps.verifyTimeout?.(state.slug, phase);
+    } catch {
+      fallback = undefined;
+    }
+    this.record('phase.verify-limit-fallback', {
+      minutes: fallback?.minutes ?? null, source: fallback?.source ?? null,
+      error: (unreadable ? describeUnreadable(unreadable) : threw ?? 'the engine could not be asked').slice(0, 300),
+    }, phase);
+    return fallback;
   }
 
   /**
@@ -1662,19 +1997,22 @@ export abstract class RunnerAttempt extends RunnerLoop {
     };
   }
 
-  /** Each command's LAST attempt — the row its verdict is — in the order the commands ran. */
+  /** Each command's verdict row — its LAST attempt, or the red a cut retry could not clear (#688) — in the order the commands ran. */
   private static finalRows(ran: readonly VerifyRun[]): VerifyRun[] {
-    const last = new Map<string, VerifyRun>();
-    for (const row of ran) last.set(row.command, row);
-    return [...last.values()];
+    // The verdict's own rule: a retry the clock cut after a red is not the row (#688).
+    return verdictRows(ran);
   }
 
   /** One ledger row per command the console ran — a proof it honoured is not a run, and is not ledgered. */
   private ledgerRows(
     phase: number, kind: LedgerRow['kind'], ran: readonly VerifyRun[],
     tree: { tree: string; head: string | null } | null, own: readonly RedShare[] = [], chain?: string,
-    /** The environment digest and directory it ran under — what a later baseline reuses it by (control-tower phase 105). */
-    where?: { env: string; dir: string },
+    /**
+     * The environment digest and directory it ran under — what a later baseline
+     * reuses it by (control-tower phase 105); the digest per line since
+     * steady-console phase 20 (#697, `lineEnvDigest`).
+     */
+    where?: { env: (command: string) => string; dir: string },
   ): LedgerRow[] {
     const state = this.state!;
     const at = this.now().toISOString();
@@ -1685,11 +2023,13 @@ export abstract class RunnerAttempt extends RunnerLoop {
         command: foldCommand(row.command), ...(chain ? { chain: foldCommand(chain) } : {}), code: row.code, ms: row.ms, ok: row.ok,
         ...(row.timedOut ? { timedOut: true } : {}),
         tree: tree?.tree ?? null, head: tree?.head ?? null,
-        ...(where ? { env: where.env, dir: where.dir } : {}),
+        ...(where ? { env: where.env(row.command), dir: where.dir } : {}),
         ...(row.failures?.length ? { failures: row.failures } : {}),
         // What a red SAID, for a baseline as for a verdict (control-tower phase 106, #195).
         ...(!row.ok && row.output?.trim() ? { tail: outputTail(row.output) } : {}),
         ...(row.environment ? { environment: row.environment } : {}),
+        // The ports its tree listened on (steady-console phase 20, #428) — what `portBoundOf` reads back.
+        ...(row.ports?.length ? { ports: [...row.ports] } : {}),
         ...(kind === 'verify' ? { own: mine ? (mine.failures.length ? [...mine.failures] : [WHOLE_COMMAND]) : [] } : {}),
         // The phase tier (measured-console phase 15): the key stays the line's own text.
         ...(row.tier === 'phase' ? {
@@ -1786,7 +2126,9 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const inherited: InheritedRed[] = [];
     for (const [shares, isNew] of [[split.inherited, false], [split.own, true]] as const) {
       for (const share of shares) {
-        if (isNew && !baselined(share)) { own.push(share); continue; }
+        // …and CI's red (#699) is the phase's own whatever the ledgers say:
+        // CI judged this phase's head, so no sibling's commit or WIP owns it.
+        if (isNew && (!baselined(share) || share.ci)) { own.push(share); continue; }
         const groups = new Map<string, InheritedRed>();
         const mine: string[] = [];
         let whole = false;
@@ -1898,28 +2240,97 @@ export abstract class RunnerAttempt extends RunnerLoop {
    */
   private async runMembers(
     chain: string, purpose: 'baseline' | 'attribution',
-    opts: { cwd: string; inPlace?: string; docsRoot?: string; approvals?: VerifyApprovals; timeoutFor?: (command: string) => number },
+    opts: {
+      cwd: string; inPlace?: string; docsRoot?: string; mirrorRoot?: string; approvals?: VerifyApprovals; timeoutFor?: (command: string) => number;
+      /** The run's signal joined with the lane's (`baselineSignal`, #528); the run's alone when absent. */
+      signal?: AbortSignal;
+      /**
+       * The phase whose lane entry names each member while it runs, and the
+       * chain's limit source (steady-console phase 18, #476): its pid and its
+       * clock, as every pass's command has them.
+       */
+      lane?: { phase: number; source: VerifyLimitSource };
+    },
   ): Promise<VerifyRun[]> {
     const members = chainMembers(chain);
-    if (!members || this.abort?.signal.aborted || this.stopRequested) return [];
+    if (!members || this.abort?.signal.aborted || this.stopRequested || opts.signal?.aborted) return [];
     const verify = this.deps.verify ?? verifyPhase;
     const limit = opts.timeoutFor?.(chain) ?? VERIFY_TIMEOUT_MS;
+    const lane = opts.lane;
     const ran = await verify(members.map((member) => `- \`${member}\``).join('\n'), {
       cwd: opts.cwd, purpose, cascade: false,
       ...(opts.inPlace ? { inPlace: opts.inPlace } : {}),
-      ...(opts.docsRoot ? { docsRoot: opts.docsRoot } : {}),
+      ...(opts.docsRoot ? { docsRoot: opts.docsRoot } : {}), ...(opts.mirrorRoot ? { mirrorRoot: opts.mirrorRoot } : {}),
       ...(opts.approvals ? { approvals: opts.approvals } : {}),
       preflightSkip: this.verifyEnv().preflightSkip,
       timeoutMs: limit, timeoutFor: () => limit,
-      signal: this.abort?.signal ?? undefined,
+      signal: opts.signal ?? this.abort?.signal ?? undefined,
+      ...(lane ? {
+        onStart: (command: string, index: number, total: number) => this.noteVerifying(
+          lane.phase, purpose === 'attribution' ? 'verify' : 'baseline', { command, index, total },
+          { limit: { ms: limit, source: lane.source } },
+        ),
+        onChild: (pid: number) => this.noteVerifyingChild(lane.phase, pid, purpose === 'attribution' ? 'verify' : 'baseline'),
+      } : {}),
     }).then((summary) => summary.ran, () => [] as VerifyRun[]);
     return RunnerAttempt.finalRows(ran).filter((row) => !row.proven);
   }
 
   /** Baselines measuring BESIDE their phase's session (control-tower phase 105, BL-3), by phase. */
   private readonly baselines = new Map<number, Promise<void>>();
+
+  /**
+   * What a phase's baseline runs under (steady-console phase 16, #528): the
+   * run's signal joined with the phase's lane's own (`Lane.abort`), so a stop
+   * of the run or of this lane alone cuts it. Read when the baseline starts —
+   * the lane it belongs to is the one boarding now.
+   */
+  private baselineSignal(phase: number): AbortSignal | undefined {
+    const signals = [this.abort?.signal, this.lanes.get(phase)?.abort?.signal]
+      .filter((signal): signal is AbortSignal => signal !== undefined);
+    if (signals.length < 2) return signals[0];
+    return AbortSignal.any(signals);
+  }
+
+  /**
+   * What a verdict's pass runs under (steady-console phase 18, #476): the
+   * run's signal joined with the lane's own, as a baseline's is — so a stop
+   * of this phase alone cancels the pass where it stands (`stopPhase`,
+   * `cancelVerification`). A lane built without a handle is given one here.
+   */
+  private verdictSignal(phase: number): AbortSignal | undefined {
+    const lane = this.lanes.get(phase);
+    if (lane && !lane.abort) lane.abort = new AbortController();
+    return this.baselineSignal(phase);
+  }
+
+  /** A fast gate's line's limit: its measured one, else the gate's budget (steady-console phase 18, #476). */
+  private static gateLimitOf(limitMs: Readonly<Record<string, number>>, command: string): { ms: number; source: VerifyLimitSource } {
+    const ms = limitMs[foldCommand(command)];
+    return ms !== undefined ? { ms, source: 'history' } : { ms: FAST_GATE_BUDGET_MS, source: 'default' };
+  }
+
+  /** One command's limit and where it came from, out of a pass's limits (steady-console phase 18, #476). */
+  private static limitOf(
+    limits: { timeoutFor: (command: string) => number; limit: NonNullable<PhaseRecord['verifyLimit']> } | null | undefined,
+    command: string,
+  ): { ms: number; source: VerifyLimitSource } {
+    const entry = limits?.limit.commands?.find((one) => foldCommand(one.command) === foldCommand(command));
+    if (entry) return { ms: entry.ms, source: entry.source };
+    return { ms: limits?.timeoutFor(command) ?? VERIFY_TIMEOUT_MS, source: limits?.limit.source ?? 'default' };
+  }
   /** Phases whose verdict waits on its baseline — the load guard holds it no longer. */
   private readonly baselineAwaited = new Set<number>();
+  /** What withdraws a beside baseline's heavy seat request when the verdict begins (steady-console phase 20, #696). */
+  private readonly baselineWithdraw = new Map<number, AbortController>();
+  /** The baseline measuring beside each phase's session — its boarding head, for the WIP gate (#430). */
+  private readonly baselineJobs = new Map<number, BaselineJob>();
+  /**
+   * The baseline's own lane entry, kept while another pass holds the lane —
+   * the wrap-up's WIP gate, which runs beside it (steady-console phase 20,
+   * #430) — and written back when that pass ends.
+   */
+  private readonly baselineNow = new Map<number, VerifyingLane>();
 
   /**
    * The phase's §Verification BASELINE (control-tower phase 83, #103): what
@@ -1967,47 +2378,116 @@ export abstract class RunnerAttempt extends RunnerLoop {
       ...(setupText ? { setupText } : {}), ...(approvals ? { approvals } : {}),
       exported: Boolean(beside || exported),
       ...(beside || exported ? { inPlace } : {}),
-      env: verifyEnvDigest({ ...(setupText ? { setupText } : {}) }),
+      env: (command: string) => lineEnvDigest(command, setupText),
       dir: base ? withinRepo(base.top, cwd) : '',
       rows: readConsoleLedgers(state.root),
+      portBound: new Map(), portWhen: new Map(), chainsDone: new Set(), loadWaitMs: 0,
     };
     // The phase tier (measured-console phase 15): the baseline runs the same
     // selected forms the verdict will, seeded by the same boarding head.
     const select = await this.verifySelectorFor(phase, inPlace, base?.head, 'baseline');
     if (select) job.select = select;
     const missing = commands.filter((command) => !this.reuseBaselineLine(job, command));
-    if (beside && missing.length) {
-      // BESIDE the session: the boarding goes on at once.
-      const measuring = this.measureBaseline(job, missing, beside.made)
+    // The lines that bind machine ports (steady-console phase 20, #428) never
+    // run beside a live session: a cheap one — its longest recent run within
+    // `PORT_BOUND_BEFORE_MAX_MS` — is measured here, on the boarding export,
+    // BEFORE the boarding, which waits for it holding its admission and no
+    // session; a long or never-measured one is DEFERRED to the verdict's pass.
+    // Every other line runs beside the session, exactly as before.
+    const before: string[] = [];
+    const along: string[] = [];
+    for (const command of missing) {
+      const bound = portBoundOf(command, job.rows);
+      if (!bound) { along.push(command); continue; }
+      const folded = foldCommand(command);
+      job.portBound.set(folded, bound);
+      const longest = longestRecentRunMs(command, job.rows);
+      if (beside && (longest === null || longest > PORT_BOUND_BEFORE_MAX_MS)) {
+        this.deferBaselineLine(job, command, bound, longest);
+        continue;
+      }
+      before.push(command);
+      job.portWhen.set(folded, 'before-boarding');
+      this.record('phase.verify-port-bound', {
+        command: folded.slice(0, 200), by: bound.by, ...(bound.ports?.length ? { ports: bound.ports } : {}),
+        when: 'before-boarding', ...(longest !== null ? { longestMs: longest } : {}),
+      }, phase);
+    }
+    if (beside && along.length) {
+      // The cheap port-bound lines first, holding the boarding (#428)…
+      if (before.length) {
+        let measured = false;
+        try {
+          measured = await this.measureLines(job, before, false, 'own');
+        } finally {
+          if (!measured) await beside.made.remove().catch(() => {});
+        }
+        if (!measured) return;
+      }
+      // …then BESIDE the session: the boarding goes on at once.
+      this.baselineJobs.set(phase, job);
+      const measuring = this.measureBaseline(job, along, beside.made, true)
         .catch((error: unknown) => {
           this.record('phase.verify-baseline', { failed: String(error).slice(0, 300), concurrent: true }, phase);
         })
         .finally(() => {
           this.baselines.delete(phase);
           this.baselineAwaited.delete(phase);
+          this.baselineWithdraw.delete(phase);
+          this.baselineJobs.delete(phase);
+          this.baselineNow.delete(phase);
           void beside.made.remove().catch(() => {});
           this.noteVerifying(phase, null, undefined, { only: 'baseline' });
         });
       this.baselines.set(phase, measuring);
       return;
     }
+    // Before the boarding, holding the lane: every line it must measure (a
+    // port-bound one too — no session is there yet). On the boarding export
+    // when there is one, so its heads are the baseline's (a deferred line is
+    // re-exported from them); in place, or on a clean checkout, otherwise.
     try {
-      await this.measureBaseline(job, missing, null);
+      await this.measureBaseline(job, [...before, ...along], beside?.made ?? null, false);
     } finally {
       if (beside) await beside.made.remove().catch(() => {});
     }
   }
 
   /**
+   * A baseline line DEFERRED (steady-console phase 20): recorded owed, never
+   * run now — a port-bound line that is long or never measured (#428,
+   * journalled `phase.verify-port-bound {when: 'deferred'}`), measured first in
+   * the verdict's pass; or a heavy line the verdict began before (#696),
+   * measured only if the verdict's run of it is red.
+   */
+  private deferBaselineLine(job: BaselineJob, command: string, bound: PortBound | null, longestMs: number | null): void {
+    const folded = foldCommand(command);
+    if (job.lines.some((line) => line.command === folded && !line.chain)) return;
+    job.lines.push({ command: folded, ok: true, code: 0, from: 'deferred', ...(bound ? { portBound: bound } : {}) });
+    if (!bound) return;
+    job.portWhen.set(folded, 'deferred');
+    this.record('phase.verify-port-bound', {
+      command: folded.slice(0, 200), by: bound.by, ...(bound.ports?.length ? { ports: bound.ports } : {}),
+      when: 'deferred', ...(longestMs !== null ? { longestMs } : { measured: false }),
+    }, job.phase);
+  }
+
+  /**
    * A clean checkout of the phase's boarding HEAD for its baseline to run in
    * beside the session (control-tower phase 105, BL-3) — always, not only
    * when a sibling's WIP is in the tree, because the session is about to edit
-   * this one. Null where git will not make one (no repository, a superproject).
+   * this one. A superproject's export holds each submodule its lines enter
+   * at its boarding head (steady-console phase 19, #524), and a mirror
+   * mount's stands in the mirror's layout (#516) — `exportShape`. Null where
+   * git will not make one (no repository, no commit, an entered mount it
+   * cannot check out).
    */
   private async exportBoardingHead(phase: number, cwd: string): Promise<{ cwd: string; made: ExportCheckout } | null> {
     const tree = await workingTreeOf(cwd).catch(() => null);
     if (!tree?.head) return null;
-    const made = await exportCheckout(tree.top, tree.head).catch((error: unknown) => ({ refused: String(error) }));
+    const shape = await this.exportShape(phase, tree.top, cwd);
+    const made = 'refused' in shape ? shape
+      : await exportCheckout(tree.top, tree.head, shape).catch((error: unknown) => ({ refused: String(error) }));
     if ('refused' in made) {
       this.record('phase.verify-in-place', { reason: 'the baseline is measured before boarding', refused: made.refused, head: tree.head }, phase);
       return null;
@@ -2015,13 +2495,79 @@ export abstract class RunnerAttempt extends RunnerLoop {
     return { cwd: join(made.dir, withinRepo(tree.top, cwd)), made };
   }
 
-  /** A baseline line reused from the console's ledgers, when one stands in (BL-2). */
-  private reuseBaselineLine(job: BaselineJob, command: string, chain?: string): boolean {
+  /**
+   * How a clean export of `top` is laid out (steady-console phase 19). A run
+   * mirror's MOUNT is exported inside the mirror's own layout (#516): the
+   * sibling mounts, the root's files and the mirror's layout links stand
+   * around it, so `../../docs` and `../<sibling>` read in the export what they
+   * read in place — never the layout `git rev-parse
+   * --show-superproject-working-tree` answers, which is nothing for a mirror's
+   * worktree. A SUPERPROJECT (#524) is exported with each submodule its lines
+   * enter (`linesEnter`) checked out at that mount's head — `heads`' head, for
+   * a re-export of a measured baseline, which refuses a mount it does not
+   * name — and every other initialized one linked. Anything else: as before.
+   */
+  private async exportShape(
+    phase: number, top: string, cwd: string, heads?: Readonly<Record<string, string>>,
+  ): Promise<ExportOptions | { refused: string }> {
+    const state = this.state!;
+    const at = resolve(top);
+    const lane = resolve(this.laneRoot(phase));
+    const mirror = Boolean(state.workRoot && state.mountedRepos?.length) && lane === resolve(state.workRoot!);
+    if (mirror) {
+      const rel = relative(lane, at);
+      if (rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) && state.mountedRepos!.includes(rel)) {
+        return { layout: { outer: lane, rel } };
+      }
+    }
+    if (!existsSync(join(at, '.gitmodules'))) return {};
+    const rels = mirror && at === lane
+      ? state.mountedRepos!.filter((rel) => rel && rel !== '.' && existsSync(join(at, rel, '.git')))
+      : await initializedSubmodules(at).catch(() => [] as string[]);
+    const read = async (get: (() => string | undefined | Promise<string | undefined>) | undefined): Promise<string> => {
+      try { return (await get?.()) ?? ''; } catch { return ''; }
+    };
+    const text = await read(() => this.deps.verificationText(state.slug, phase));
+    const setupText = await read(this.deps.setupText ? () => this.deps.setupText!(state.slug, phase) : undefined);
+    const mounts: ExportMount[] = [];
+    for (const source of linesEnter(text, cwd, rels.map((rel) => join(at, rel)), setupText || undefined)) {
+      const rel = relative(at, source);
+      const head = heads ? heads[rel] : await commitOf(source, 'HEAD').catch(() => null);
+      if (!head) {
+        return { refused: `\`${rel}\`: ${heads ? 'the baseline recorded no head for it' : 'git names no commit there'}` };
+      }
+      mounts.push({ rel, source, head });
+    }
+    return { superproject: { mounts } };
+  }
+
+  /**
+   * A clean export of the tree a baseline was MEASURED on (steady-console phase
+   * 19): its boarding head and — for a superproject — each entered submodule
+   * at the head the baseline recorded for it (`heads`). A superproject
+   * baseline that recorded none was measured in place, so no export stands for
+   * it, and it is refused by name.
+   */
+  private async exportBoardingTree(
+    phase: number, top: string, cwd: string, baseline: VerifyBaseline,
+  ): Promise<ExportCheckout | { refused: string }> {
+    const superproject = existsSync(join(top, '.gitmodules'));
+    if (superproject && !baseline.heads) return { refused: 'the baseline was measured in place, and recorded no submodule heads' };
+    const shape = await this.exportShape(phase, top, cwd, superproject ? baseline.heads : undefined);
+    if ('refused' in shape) return shape;
+    return exportCheckout(top, baseline.head!, shape).catch((error: unknown) => ({ refused: String(error) }));
+  }
+
+  /**
+   * A baseline line reused from the console's ledgers, when one stands in
+   * (BL-2) — `late` when it was found only once the line's turn came (item 9).
+   */
+  private reuseBaselineLine(job: BaselineJob, command: string, chain?: string, late?: 'landed' | 'twin'): boolean {
     if (!job.base) return false;
     const now = Date.now();
     const choice = chain ? undefined : job.select?.(command);
     const prior = reusableRun(job.rows, {
-      command, tree: job.base.tree, env: job.env, dir: job.dir, now,
+      command, tree: job.base.tree, env: job.env(command), dir: job.dir, now,
       ...(choice?.tier === 'phase' ? { tier: 'phase' as const, ranAs: choice.form } : {}),
     });
     if (!prior) return false;
@@ -2032,23 +2578,130 @@ export abstract class RunnerAttempt extends RunnerLoop {
       ...(prior.environment ? { environment: prior.environment } : {}),
       from: 'reused',
       by: { phase: prior.phase, run: prior.run, at: prior.at, slug: prior.slug, ageMs: Math.max(0, now - Date.parse(prior.at)) },
+      ...(late ? { late } : {}),
     });
     return true;
   }
 
   /**
-   * Measure what could not be reused, record the baseline, journal it — and,
-   * when it ran beside the session (`made`), tell the session. The lines are
-   * run once each, niced, every command waiting while the machine-load guard
-   * holds new work back.
+   * When a baseline line's turn comes — its seat granted, its load wait over —
+   * it looks again (verify-slowness item 9, RC3: 17.7 hours a week of repeat
+   * runs, each a seat held for an hour or two). The ledgers are read afresh,
+   * and a run of its key that landed while it waited stands in (`late:
+   * 'landed'`). Failing that, a TWIN — another baseline of this console
+   * measuring the same key right now — is waited for, holding no seat, and its
+   * run shared (`late: 'twin'`); a twin that learned nothing reusable (a stop,
+   * a cut) sends the line back for a seat, to look again. Otherwise the line
+   * runs, and is itself the twin a later asker waits for. The key is the reuse
+   * key, unchanged: `reusableRun`'s tree, command, environment and directory.
+   *
+   * `skip` is `verifyPhase`'s hook, `done` its `onDone`; `close` frees every
+   * key this baseline still holds, ledgered or not — always, in a `finally`.
    */
-  private async measureBaseline(job: BaselineJob, missing: readonly string[], made: ExportCheckout | null): Promise<void> {
+  private baselineTwins(
+    job: BaselineJob, phase: number, where: { env: (command: string) => string; dir: string },
+    seat: { release: () => void; regate: (command: string) => Promise<void> },
+  ): { skip: (command: string) => Promise<string | null>; done: (row: VerifyRun) => void; close: () => void } {
+    const root = this.state!.root;
+    type Owned = { promise: Promise<LedgerRow | null>; resolve: (row: LedgerRow | null) => void };
+    const owned = new Map<string, Owned>();
+    const free = (key: string, mine: Owned): void => {
+      if (BASELINES_IN_FLIGHT.get(key) === mine.promise) BASELINES_IN_FLIGHT.delete(key);
+    };
+    const stopped = (): boolean => Boolean(this.abort?.signal.aborted || this.stopRequested);
+    const reused = (command: string, late: 'landed' | 'twin'): string | null =>
+      (this.reuseBaselineLine(job, command, undefined, late) ? baselineLineWords(job.lines[job.lines.length - 1]!) : null);
+    const skip = async (command: string): Promise<string | null> => {
+      const key = baselineKey(root, job, command);
+      if (!key) return null;
+      for (;;) {
+        if (stopped()) return null;
+        try { job.rows = readConsoleLedgers(root); } catch { /* the rows read before stand */ }
+        const landed = reused(command, 'landed');
+        if (landed) {
+          seat.release();
+          return landed;
+        }
+        const twin = BASELINES_IN_FLIGHT.get(key);
+        if (!twin) break;
+        // Its twin is measuring it now: wait for that run, holding no seat.
+        seat.release();
+        const row = await untilAborted(twin, this.abort?.signal);
+        if (row) {
+          job.rows = [...job.rows, row];
+          const shared = reused(command, 'twin');
+          if (shared) return shared;
+        }
+        if (stopped()) return null;
+        await seat.regate(command);
+        // A twin's row this line could not reuse is never waited for twice.
+        if (row) break;
+      }
+      owned.get(key)?.resolve(null);
+      let resolve!: (row: LedgerRow | null) => void;
+      const promise = new Promise<LedgerRow | null>((settle) => { resolve = settle; });
+      owned.set(key, { promise, resolve });
+      BASELINES_IN_FLIGHT.set(key, promise);
+      return null;
+    };
+    const done = (row: VerifyRun): void => {
+      const key = baselineKey(root, job, row.command);
+      const mine = key ? owned.get(key) : undefined;
+      if (!key || !mine) return;
+      // A run a stop or its clock cut answers nothing a twin may reuse.
+      const ledgered = stopped() || row.timedOut
+        ? undefined
+        : this.ledgerRows(phase, 'baseline', [row], job.base, [], undefined, where)[0];
+      mine.resolve(ledgered ?? null);
+      if (!ledgered) free(key, mine);
+    };
+    const close = (): void => {
+      for (const [key, mine] of owned) {
+        mine.resolve(null);
+        free(key, mine);
+      }
+      owned.clear();
+    };
+    return { skip, done, close };
+  }
+
+  /**
+   * Measure what could not be reused, record the baseline, journal it — and,
+   * when it ran beside the session (`concurrent`), tell the session.
+   */
+  private async measureBaseline(job: BaselineJob, missing: readonly string[], made: ExportCheckout | null, concurrent: boolean): Promise<void> {
+    if (!(await this.measureLines(job, missing, concurrent, 'all'))) return;
+    this.finishBaseline(job, made, concurrent);
+  }
+
+  /**
+   * Measure `lines` for a baseline: each run once, niced, every command waiting
+   * while the machine-load guard holds new work back — into `job.lines` and the
+   * ledger. False when a stop cut it: nothing was learned, and the next
+   * boarding asks again. `concurrent`: BESIDE the session, owning nothing;
+   * else before the boarding, owning the lane. `chains`: which red `&&` chains
+   * it breaks into their members — its own lines' (`own`), or every one not
+   * yet broken (`all`).
+   *
+   * Beside the session, a heavy line that has not started when the verdict
+   * begins is DEFERRED (steady-console phase 20, #696): its seat request is
+   * withdrawn (`awaitBaseline`) and it is never run here — the verdict measures
+   * it only if its own run of the line is red. A port-bound line (#428) first
+   * waits while another live lane of the run holds its repository.
+   */
+  private async measureLines(job: BaselineJob, lines: readonly string[], concurrent: boolean, chains: 'own' | 'all'): Promise<boolean> {
     const state = this.state!;
     const { phase } = job;
     const record = phaseRecord(state, phase);
-    const concurrent = made !== null;
+    // Under the run's signal AND the lane's (steady-console phase 16, #528): a
+    // per-lane stop ends this baseline where it stands — the line's child
+    // through the kill ladder, a `Setup:` command, a wait for a heavy seat — and
+    // a cut baseline records nothing, so the next boarding measures again.
+    const signal = this.baselineSignal(phase);
+    const cut = (): boolean => Boolean(this.abort?.signal.aborted || this.stopRequested || signal?.aborted);
+    if (cut()) return false;
+    this.baselineNow.delete(phase);
     const file = verificationsFile(state.root, state.slug);
-    let loadWaitMs = 0;
     let limits: { timeoutFor: (command: string) => number; limit: NonNullable<PhaseRecord['verifyLimit']> } | null = null;
     const limitsFor = async () => (limits ??= await this.verifyLimitsFor(phase, job.text, job.approvals, job.select));
     // Before boarding the commands own the lane: the stall detector stands
@@ -2061,10 +2714,13 @@ export abstract class RunnerAttempt extends RunnerLoop {
       this.persist();
     };
     const where = { env: job.env, dir: job.dir };
+    const fresh = new Set(lines.map(foldCommand));
     const measure = (ran: readonly VerifyRun[], chain?: string): void => {
       for (const row of RunnerAttempt.finalRows(ran).filter((entry) => !entry.proven)) {
+        const folded = foldCommand(row.command);
+        const bound = chain ? undefined : job.portBound.get(folded);
         job.lines.push({
-          command: foldCommand(row.command), ...(chain ? { chain: foldCommand(chain) } : {}), ok: row.ok, code: row.code,
+          command: folded, ...(chain ? { chain: foldCommand(chain) } : {}), ok: row.ok, code: row.code,
           ...(row.failures?.length ? { failures: row.failures } : {}), from: 'measured',
           // What it said and why the machine stopped it — a baseline's red is
           // read as closely as a verdict's (control-tower phase 106, #195/#185).
@@ -2072,52 +2728,103 @@ export abstract class RunnerAttempt extends RunnerLoop {
           ...(row.environment ? { environment: row.environment } : {}),
           ...(!row.ok && row.unreached?.length ? { unreached: row.unreached } : {}),
           ...(!row.ok && !row.timedOut && !row.environment ? { once: true as const } : {}),
+          ...(bound ? { portBound: bound } : {}),
         });
       }
     };
     // A docs-only line runs where the docs are when the lines are judged at a mirror's root (#357).
-    const { docsRoot } = await this.verifyDirOf(phase);
+    const { docsRoot, mirrorRoot } = await this.verifyDirOf(phase);
+    // The verdict's start withdraws a heavy line's seat request (#696) — beside a session only.
+    const withdraw = concurrent ? new AbortController() : null;
+    if (withdraw) this.baselineWithdraw.set(phase, withdraw);
+    const seatCut = withdraw ? (signal ? AbortSignal.any([signal, withdraw.signal]) : withdraw.signal) : signal;
     // A heavy line waits for a seat in the machine's heavy-job budget (one-pool
     // phase 26, #327) — and runs; urgent once the verdict waits on it.
-    const heavy = this.heavySeat(phase, 'baseline', () => this.baselineAwaited.has(phase));
+    const heavy = this.heavySeat(phase, 'baseline', () => this.baselineAwaited.has(phase),
+      (command) => (job.select?.(command)?.tier === 'phase' ? 'phase' : undefined), seatCut);
+    const owedHeavy = new Set<string>();
+    const gate = async (command: string): Promise<void> => {
+      const folded = foldCommand(command);
+      // Not started when the verdict began, and heavy (#696): deferred, never seated.
+      if (withdraw?.signal.aborted && heavy.isHeavy(command)) { heavy.done(); owedHeavy.add(folded); return; }
+      // A port-bound line waits while another live lane of this run holds its repository (#428).
+      if (job.portBound.has(folded)) await this.portLaneWait(phase, command, job.inPlace ?? job.cwd, signal);
+      const waited = await heavy.gate(command);
+      if (waited === null) {
+        job.loadWaitMs += await this.baselineLoadGate(phase, signal);
+        return;
+      }
+      job.loadWaitMs += waited;
+      // Its seat request withdrawn while it waited (#696): deferred.
+      if (withdraw?.signal.aborted && !heavy.seated() && !cut()) owedHeavy.add(folded);
+    };
+    // Its key measured by another baseline meanwhile is reused, never run twice (item 9).
+    const twins = this.baselineTwins(job, phase, where, { release: () => heavy.done(), regate: gate });
+    const owedWords = 'deferred to the verdict: a heavy line not started when the verdict began';
+    const skip = async (command: string): Promise<string | null> => {
+      if (owedHeavy.has(foldCommand(command))) return owedWords;
+      const reused = await twins.skip(command);
+      if (reused) return reused;
+      return owedHeavy.has(foldCommand(command)) ? owedWords : null;
+    };
     const seat = {
-      ...(docsRoot ? { docsRoot } : {}),
+      ...(docsRoot ? { docsRoot, ...(mirrorRoot ? { mirrorRoot } : {}) } : {}),
       purpose: 'baseline' as const, cascade: false, nice: BASELINE_NICE,
-      gate: async (command: string) => {
-        loadWaitMs += (await heavy.gate(command)) ?? await this.baselineLoadGate(phase);
-      },
-      onChild: (pid: number) => this.noteVerifyingChild(phase, pid),
+      gate,
+      onChild: (pid: number) => this.noteVerifyingChild(phase, pid, 'baseline'),
       ...(job.inPlace ? { inPlace: job.inPlace } : {}),
       ...(job.approvals ? { approvals: job.approvals } : {}),
       preflightSkip: this.verifyEnv().preflightSkip,
-      signal: this.abort?.signal ?? undefined,
+      signal,
+      // The Docker engine, probed before a Docker-backed line as the verdict
+      // probes it (steady-console phase 17, #470) — and said on the journal.
+      dockerBacked: dockerBackedLines(job.rows),
+      onProbe: (probe: { service: 'docker'; ok: boolean; ms: number; socket: string | null; detail?: string; during?: string }) => {
+        this.record('phase.verify-probe', {
+          stage: 'baseline', service: probe.service, ok: probe.ok, ms: probe.ms, ...(probe.socket ? { socket: probe.socket } : {}),
+          ...(probe.during ? { during: probe.during.slice(0, 200) } : {}), ...(probe.detail ? { detail: probe.detail.slice(0, 200) } : {}),
+        }, phase);
+      },
     };
     try {
-      if (missing.length) {
+      if (lines.length) {
         const { timeoutFor } = await limitsFor();
         const verify = this.deps.verify ?? verifyPhase;
         await owning();
         const measured = await verify(job.text, {
-          ...seat, cwd: job.cwd, only: new Set(missing.map(foldCommand)),
-          onStart: (command, index, total) => this.noteVerifying(phase, 'baseline', { command, index, total }, { startedAt: job.at, exported: job.exported }),
+          ...seat, cwd: job.cwd, only: new Set(lines.map(foldCommand)),
+          skip,
+          // A line that ended is no longer the one a gate's end writes back (#430).
+          onDone: (result) => { this.baselineNow.delete(phase); twins.done(result); },
+          onStart: (command, index, total) => this.noteVerifying(phase, 'baseline', { command, index, total }, {
+            startedAt: job.at, exported: job.exported, limit: RunnerAttempt.limitOf(limits, command),
+          }),
           onSetupStart: (command, index, total) => this.noteVerifying(phase, 'baseline', { command, index, total }, { startedAt: job.at, exported: job.exported, stage: 'setup' }),
           ...(job.setupText ? { setupText: job.setupText } : {}),
           ...(job.select ? { select: job.select } : {}),
           timeoutMs: VERIFY_TIMEOUT_MS, timeoutFor,
         });
-        // A stop cut it: nothing was learned, and the next boarding asks again.
-        if (this.abort?.signal.aborted || this.stopRequested) return;
+        // A stop cut it — the run's, or this lane's own (#528): nothing was
+        // learned, and the next boarding asks again.
+        if (cut()) return false;
         measure(measured.ran);
         appendLedger(file, this.ledgerRows(phase, 'baseline', measured.ran, job.base, [], undefined, where));
+        // The heavy lines the verdict began before (#696): owed, never run here.
+        for (const command of owedHeavy) this.deferBaselineLine(job, command, null, null);
       }
       // Each red chain's members, alone — reused where every one already ran
-      // on this tree, measured otherwise.
-      for (const line of job.lines.filter((entry) => !entry.ok && !entry.chain)) {
+      // on this tree, measured otherwise. Once per chain.
+      for (const line of job.lines.filter((entry) => !entry.ok && !entry.chain && entry.from !== 'deferred'
+        && !job.chainsDone.has(entry.command) && (chains === 'all' || fresh.has(entry.command)))) {
         const members = chainMembers(line.command);
         if (!members) continue;
+        job.chainsDone.add(line.command);
         const chain = job.commands.find((command) => foldCommand(command) === line.command) ?? line.command;
+        // Beside a session, a port-bound chain's members never run (#428): the
+        // verdict compares its members' reds against the whole line instead.
+        if (concurrent && (job.portBound.has(line.command) || portBoundOf(chain, job.rows))) continue;
         const reusable = (member: string) => Boolean(job.base && reusableRun(job.rows, {
-          command: member, tree: job.base.tree, env: job.env, dir: job.dir,
+          command: member, tree: job.base.tree, env: job.env(member), dir: job.dir,
         }));
         if (members.every(reusable)) {
           for (const member of members) this.reuseBaselineLine(job, member, chain);
@@ -2125,25 +2832,50 @@ export abstract class RunnerAttempt extends RunnerLoop {
         }
         await owning();
         const ran = await this.runMembers(chain, 'baseline', {
-          cwd: job.cwd, ...(job.inPlace ? { inPlace: job.inPlace } : {}), ...(docsRoot ? { docsRoot } : {}),
+          cwd: job.cwd, ...(job.inPlace ? { inPlace: job.inPlace } : {}), ...(docsRoot ? { docsRoot, ...(mirrorRoot ? { mirrorRoot } : {}) } : {}),
           ...(job.approvals ? { approvals: job.approvals } : {}), timeoutFor: (await limitsFor()).timeoutFor,
+          ...(signal ? { signal } : {}),
+          lane: { phase, source: RunnerAttempt.limitOf(await limitsFor(), chain).source },
         });
-        if (this.abort?.signal.aborted || this.stopRequested) return;
+        if (cut()) return false;
         measure(ran, chain);
         appendLedger(file, this.ledgerRows(phase, 'baseline', ran, job.base, [], chain, where));
       }
     } finally {
       heavy.done();
+      twins.close();
+      if (withdraw && this.baselineWithdraw.get(phase) === withdraw) this.baselineWithdraw.delete(phase);
       delete record.baselineSince;
       if (!concurrent) await this.endVerifyPass(phase);
     }
+    return true;
+  }
+
+  /**
+   * The baseline is in: record it, journal it — naming the port-bound lines and
+   * the deferred ones (steady-console phase 20, #428) — and, when it ran beside
+   * the session, tell the session.
+   */
+  private finishBaseline(job: BaselineJob, made: ExportCheckout | null, concurrent: boolean): void {
+    const state = this.state!;
+    const { phase } = job;
+    const record = phaseRecord(state, phase);
     const lines = job.lines;
+    const loadWaitMs = job.loadWaitMs;
+    // A superproject's export checked out each submodule its lines enter at
+    // that mount's boarding head: the baseline keeps them, so a re-measure
+    // exports the same tree (steady-console phase 19, #524).
+    const heads = made?.heads;
+    const repos = heads ? Object.keys(heads) : [''];
     record.baseline = {
-      at: job.at, tree: job.base?.tree ?? null, head: job.base?.head ?? null, commands: lines, concurrent,
+      at: job.at, tree: job.base?.tree ?? null, head: job.base?.head ?? null,
+      ...(heads ? { heads: { ...heads } } : {}), commands: lines, concurrent,
       ...(loadWaitMs ? { loadWaitMs } : {}),
     };
     const reused = lines.filter((line) => line.from === 'reused');
     const redOnce = lines.filter((line) => line.once).map((line) => line.command);
+    const deferred = lines.filter((line) => line.from === 'deferred');
+    const portBound = lines.filter((line) => line.portBound && !line.chain);
     const told = concurrent ? this.tellBaseline(phase, record.baseline) : false;
     this.record('phase.verify-baseline', {
       tree: record.baseline.tree, head: record.baseline.head,
@@ -2154,13 +2886,122 @@ export abstract class RunnerAttempt extends RunnerLoop {
       ...(reused.length ? {
         reusedFrom: reused.map((line) => ({
           command: line.command, slug: line.by?.slug, run: line.by?.run, phase: line.by?.phase, ageMs: line.by?.ageMs,
+          ...(line.late ? { late: line.late } : {}),
         })),
       } : {}),
       ...(redOnce.length ? { redOnce } : {}),
       ...(loadWaitMs ? { loadWaitMs } : {}),
       ...(concurrent ? { told } : {}),
+      // The lines that bind machine ports, and where each went (#428).
+      ...(portBound.length ? {
+        portBound: portBound.map((line) => ({
+          command: line.command.slice(0, 200), by: line.portBound!.by,
+          ...(line.portBound!.ports?.length ? { ports: line.portBound!.ports } : {}),
+          when: line.from === 'deferred' ? 'deferred' : job.portWhen.get(line.command) ?? 'before-boarding',
+        })),
+      } : {}),
+      // Owed: measured at the verdict — port-bound first, heavy only on a red (#428, #696).
+      ...(deferred.length ? {
+        deferred: deferred.map((line) => ({ command: line.command.slice(0, 200), why: line.portBound ? 'port-bound' : 'heavy' })),
+      } : {}),
+      ...(made && (heads || made.linked?.length || made.cloned?.length) ? {
+        export: {
+          repos,
+          ...(made.linked?.length ? { linked: made.linked } : {}),
+          ...(made.cloned?.length ? { cloned: made.cloned } : {}),
+        },
+      } : {}),
     }, phase);
     this.persist();
+  }
+
+  /**
+   * CI's verdict for the lines the plan marks `# ci: <check>` (steady-console
+   * phase 47, #699) — or undefined, and every line runs here as before: the
+   * `ciVerdicts` setting off (every console's default), a tree that is not
+   * exactly one commit, or a repository with no GitHub `origin`. CI judged a
+   * COMMIT, so the tree verified must be that commit's — an export of HEAD, or
+   * a working tree with nothing uncommitted — and the check is read for that
+   * exact sha, never a branch; the console never pushes to get one. The
+   * operator's router (`ciRouter`, under the §Verification policy, 30 s)
+   * decides once per line: exit 0 takes CI's verdict, anything else runs the
+   * line here. A check that concluded `success` is the line's green, one that
+   * concluded `failure` its red — the phase's own, never inherited
+   * (`splitReds`) — and anything else is no verdict (`ciVerdictOf`). A
+   * verification with no marked line asks nothing and records nothing.
+   */
+  private async ciVerdictsFor(
+    phase: number, text: string | null | undefined, cwd: string, exported: boolean,
+    verified: { tree: string; head: string | null } | null,
+  ): Promise<VerifyOptions['ci'] | undefined> {
+    const policy = this.deps.ciVerdicts?.();
+    if (!policy?.on) return undefined;
+    if (!extractCommands(text ?? '', 'verify').commands.some((command) => ciMarkOf(command))) return undefined;
+    const sha = await commitOf(cwd, 'HEAD');
+    if (!/^[0-9a-f]{40}$/.test(sha)) return undefined;
+    const declined = (reason: string): undefined => {
+      this.record('phase.verify-ci', { taken: false, sha, reason }, phase);
+      return undefined;
+    };
+    if (!exported && (!verified || verified.tree !== await commitOf(cwd, `${sha}^{tree}`))) {
+      return declined('the tree verified holds uncommitted work: CI judged the commit, not this tree');
+    }
+    let top: string | null = cwd;
+    while (top && !existsSync(join(top, '.git'))) top = dirname(top) === top ? null : dirname(top);
+    const github = parseGitHubRemote(top ? (await originPin(top))?.url : null);
+    if (!github) return declined('the repository has no GitHub origin to read a check from');
+    const repo = github.nameWithOwner;
+    const readRun = this.deps.ciCheckRun ?? ((name: string, at: string, check: string) => readCheckRun(name, at, check));
+    const router = policy.router?.trim() ?? '';
+    const routed = new Map<string, Promise<boolean>>();
+    const routes = (command: string, check: string): Promise<boolean> => {
+      if (!router) return Promise.resolve(true);
+      let answer = routed.get(command);
+      if (!answer) {
+        answer = runSingleCommand(router, {
+          cwd, timeoutMs: CI_ROUTER_TIMEOUT_MS,
+          env: { ...process.env, PE_CI_CHECK: check, PE_CI_COMMAND: command, PE_CI_SHA: sha, PE_CI_REPO: repo },
+        }).then((run) => {
+          const take = run.ok && !run.refused;
+          if (!take) {
+            this.record('phase.verify-ci', {
+              taken: false, sha, repo, check, command: foldCommand(command).slice(0, 200),
+              reason: run.refused ? `the router was refused: ${run.refused}` : `the router said run it here (${run.detail ?? 'not 0'})`,
+            }, phase);
+          }
+          return take;
+        }, () => false);
+        routed.set(command, answer);
+      }
+      return answer;
+    };
+    const everyMs = this.deps.ciPollMs ?? CI_POLL_MS;
+    // A verdict a stopped watch read and dropped is read again after the seat:
+    // journalled once per line, however many reads it took.
+    const told = new Set<string>();
+    return (command: string) => {
+      const check = ciMarkOf(command);
+      if (!check) return null;
+      return {
+        everyMs,
+        read: async (): Promise<VerifyRun | null> => {
+          if (!(await routes(command, check))) return null;
+          const run = await readRun(repo, sha, check);
+          const ok = ciVerdictOf(run);
+          if (ok === null || !run) return null;
+          if (!told.has(command)) this.record('phase.verify-ci', {
+            taken: true, ok, sha, repo, check, id: run.id, url: run.url, conclusion: run.conclusion,
+            command: foldCommand(command).slice(0, 200),
+          }, phase);
+          told.add(command);
+          return {
+            command, ok, code: ok ? 0 : 1, ms: 0,
+            output: `CI's \`${check}\` concluded ${run.conclusion} on ${sha.slice(0, 12)}${run.url ? ` — ${run.url}` : ''}`,
+            ci: { check, id: run.id, url: run.url, sha, repo, conclusion: run.conclusion ?? '' },
+          };
+        },
+      };
+    };
   }
 
   /**
@@ -2173,42 +3014,78 @@ export abstract class RunnerAttempt extends RunnerLoop {
    * `gate` answers how long the command waited, or null when it is not a heavy
    * command or no scheduler is wired — the caller's own load wait answers then.
    * A wait is journalled `phase.verify-queued` (and logged `verify.queued`),
-   * and the seat it then took `phase.verify-dequeued`.
+   * with who the machine seats first (`ahead`, #672) and why the line is heavy
+   * (`heavyBy`, `worstMs`, #478), and the seat it then took
+   * `phase.verify-dequeued` — also when its only wait was for the store's lock
+   * (`lockLooks`, `lockWaitMs`, #687).
+   *
+   * Which lines are heavy is `heavyOf`'s answer (#478): the plan's `# heavy`,
+   * a full-suite verb, else the line's history in this console's ledgers —
+   * read once per pass, in the tier `tierOf` says the line runs in. A light
+   * line takes no seat and waits on nothing.
    */
-  private heavySeat(phase: number, purpose: 'baseline' | 'verify', urgent: () => boolean): {
-    gate: (command: string) => Promise<number | null>;
+  private heavySeat(
+    phase: number, purpose: 'baseline' | 'verify', urgent: () => boolean,
+    tierOf?: (command: string) => 'phase' | undefined,
+    /** What ends the wait for a seat besides the run's signal: a baseline's own (`baselineSignal`, #528). */
+    cutBy?: AbortSignal,
+  ): {
+    /** Wait for the line's seat — until it is taken, the run's signal ends the wait, or `cut` does (a CI verdict landed, #699). */
+    gate: (command: string, cut?: AbortSignal) => Promise<number | null>;
     done: () => void;
+    /** Would this command take a seat — a heavy line, with a scheduler wired (steady-console phase 20, #696)? */
+    isHeavy: (command: string) => boolean;
+    /** Does it hold a seat now — false after a wait its signal ended? */
+    seated: () => boolean;
   } {
     let held: HeavyJobGrant | null = null;
+    let rows: LedgerRow[] | null = null;
+    const verdictOf = (command: string) => {
+      if (rows === null) {
+        try { rows = readConsoleLedgers(this.state!.root); } catch { rows = []; }
+      }
+      return heavyOf(command, rows, tierOf?.(command));
+    };
     const done = (): void => {
       held?.release();
       held = null;
     };
-    const gate = async (command: string): Promise<number | null> => {
+    const gate = async (command: string, cut?: AbortSignal): Promise<number | null> => {
       done();
       const scheduler = this.deps.scheduler;
       const state = this.state;
-      if (!scheduler || !state || !heavyCommand(command)) return null;
+      if (!scheduler || !state) return null;
+      const heavy = verdictOf(command);
+      if (!heavy.heavy) return null;
       const shown = foldCommand(command).slice(0, 200);
+      const why = { heavyBy: heavy.by, ...(heavy.worstMs ? { worstMs: heavy.worstMs } : {}) };
+      const ends = [cutBy ?? this.abort?.signal, cut].filter((signal): signal is AbortSignal => Boolean(signal));
       const grant = await scheduler.heavyJob({
-        slug: state.slug, phase, runId: state.id, purpose, command: shown, urgent,
-        ...(this.abort?.signal ? { signal: this.abort.signal } : {}),
+        slug: state.slug, phase, runId: state.id, purpose, command: shown, urgent, ...why,
+        ...(ends.length ? { signal: ends.length === 1 ? ends[0] : AbortSignal.any(ends) } : {}),
         onQueued: (wait) => {
           this.record('phase.verify-queued', {
             purpose, command: shown, reason: wait.reason, running: wait.running, budget: wait.budget,
-            holders: wait.holders, sentence: wait.sentence,
+            holders: wait.holders, ...(wait.ahead ? { ahead: wait.ahead } : {}), ...why, sentence: wait.sentence,
           }, phase);
           log.info('verify.queued', { slug: state.slug, phase, purpose, command: shown, reason: wait.reason, running: wait.running, budget: wait.budget });
           this.emit('phase', { phase, status: phaseRecord(state, phase).status, note: `${purpose === 'baseline' ? 'baseline' : 'verification'} queued — ${wait.sentence}` });
         },
       });
-      if (grant.queued && grant.id) {
-        this.record('phase.verify-dequeued', { purpose, command: shown, waitedMs: grant.waitedMs, pastLoad: grant.pastLoad }, phase);
+      if ((grant.queued || grant.lockLooks) && grant.id) {
+        this.record('phase.verify-dequeued', {
+          purpose, command: shown, waitedMs: grant.waitedMs, pastLoad: grant.pastLoad,
+          ...(grant.lockLooks ? { lockLooks: grant.lockLooks, lockWaitMs: grant.lockWaitMs ?? 0 } : {}),
+        }, phase);
       }
       held = grant.id ? grant : null;
       return grant.waitedMs;
     };
-    return { gate, done };
+    return {
+      gate, done,
+      isHeavy: (command) => Boolean(this.deps.scheduler && this.state) && verdictOf(command).heavy,
+      seated: () => held !== null,
+    };
   }
 
   /**
@@ -2219,11 +3096,11 @@ export abstract class RunnerAttempt extends RunnerLoop {
    * lane), never past `BASELINE_LOAD_WAIT_MAX_MS`, never through a stop.
    * Returns how long it waited.
    */
-  private async baselineLoadGate(phase: number): Promise<number> {
+  private async baselineLoadGate(phase: number, signal?: AbortSignal): Promise<number> {
     const started = Date.now();
     const poll = this.deps.baselineLoadPollMs ?? BASELINE_LOAD_POLL_MS;
     while (this.deps.machineLoad?.()?.holding === true) {
-      if (this.baselineAwaited.has(phase) || this.abort?.signal.aborted || this.stopRequested) break;
+      if (this.baselineAwaited.has(phase) || this.abort?.signal.aborted || this.stopRequested || signal?.aborted) break;
       if (Date.now() - started >= BASELINE_LOAD_WAIT_MAX_MS) break;
       await new Promise((done) => setTimeout(done, poll));
     }
@@ -2237,7 +3114,10 @@ export abstract class RunnerAttempt extends RunnerLoop {
    * have it.
    */
   private tellBaseline(phase: number, baseline: VerifyBaseline): boolean | 'queued' {
-    const mark = `[[baseline:${randomUUID().replace(/-/g, '').slice(0, 8)}]]`;
+    // An operator mark (#452): the door files it as written-and-not-echoed, and
+    // a `result` vouching `queued_turn_count: 0` drains it like any tag — an
+    // untagged note held the input open until the idle closer.
+    const mark = markFor('baseline', randomUUID().replace(/-/g, '').slice(0, 8));
     const note = frameBaselineNote(baseline, mark);
     const handle = this.lanes.get(phase)?.handle;
     if (handle?.open()) {
@@ -2270,9 +3150,213 @@ export abstract class RunnerAttempt extends RunnerLoop {
    */
   protected async awaitBaseline(phase: number): Promise<void> {
     const pending = this.baselines.get(phase);
-    if (!pending) return;
-    this.baselineAwaited.add(phase);
-    await pending;
+    if (pending) {
+      this.baselineAwaited.add(phase);
+      // A heavy line that has not started is withdrawn — deferred, measured
+      // only if the verdict's run of it is red (steady-console phase 20, #696):
+      // a verdict never waits for a baseline nobody will read.
+      this.baselineWithdraw.get(phase)?.abort();
+      await pending;
+    }
+    // The port-bound lines deferred to this moment (#428): FIRST in the
+    // verdict's pass, when the lane holds its grant and no session is in it.
+    await this.measureDeferredPorts(phase);
+  }
+
+  /**
+   * The verdict's first act for a baseline with port-bound lines it deferred
+   * (steady-console phase 20, #428): measure them on the tree the baseline was
+   * taken on (`exportBoardingTree`), each after the port wait, under the lane's
+   * abort handle — and write them into `record.baseline`, so the verdict's own
+   * lines are compared against them.
+   */
+  private async measureDeferredPorts(phase: number): Promise<void> {
+    const state = this.state!;
+    const owed = phaseRecord(state, phase).baseline?.commands.filter((line) => line.from === 'deferred' && line.portBound) ?? [];
+    if (!owed.length || this.abort?.signal.aborted || this.stopRequested) return;
+    let how: OwedHow;
+    try {
+      const text = await this.deps.verificationText(state.slug, phase);
+      if (!text?.trim()) return;
+      const setupText = await this.deps.setupText?.(state.slug, phase);
+      const approvals = this.verifyApprovalsFor(phase);
+      const cwd = await this.verifyCwd(phase);
+      const { docsRoot, mirrorRoot } = await this.verifyDirOf(phase);
+      const limits = await this.verifyLimitsFor(phase, text, approvals);
+      how = {
+        cwd, text, ...(setupText ? { setupText } : {}), ...(approvals ? { approvals } : {}),
+        ...(docsRoot ? { docsRoot, ...(mirrorRoot ? { mirrorRoot } : {}) } : {}), timeoutFor: limits.timeoutFor,
+      };
+    } catch (error) {
+      this.record('phase.verify-baseline-deferred', {
+        why: 'port-bound', lines: owed.map((line) => line.command.slice(0, 200)), ms: 0, failed: String(error).slice(0, 300),
+      }, phase);
+      return;
+    }
+    const signal = this.verdictSignal(phase);
+    // A heavy one takes its seat, urgent: the verdict waits on it.
+    const seat = this.heavySeat(phase, 'baseline', () => true, undefined, signal);
+    try {
+      await this.measureOwedBaseline(phase, owed.map((line) => line.command), 'port-bound', {
+        ...how, gate: async (command: string) => { await seat.gate(command); }, ...(signal ? { signal } : {}),
+      });
+    } finally {
+      seat.done();
+    }
+  }
+
+  /**
+   * Measure baseline lines that were DEFERRED (steady-console phase 20) on a
+   * clean export of the tree the baseline was taken on (`exportBoardingTree`),
+   * with no session in the lane: the port-bound ones first in the verdict's
+   * pass (#428), each after the port wait; a heavy one the verdict began
+   * before, only once the verdict's run of it is red on its final attempt
+   * (#696). Each becomes what it read (`from: 'measured'`), is ledgered as a
+   * baseline and journalled `phase.verify-baseline-deferred {why, lines, ms}`.
+   * No export, a cut or a stop: it stays owed, and a red on it is the phase's.
+   */
+  private async measureOwedBaseline(phase: number, owed: readonly string[], why: 'port-bound' | 'heavy', how: OwedHow): Promise<void> {
+    const started = Date.now();
+    try {
+      await this.measureOwed(phase, owed, why, how);
+    } catch (error) {
+      // Nothing was learned: the lines stay owed, so a red on them is the phase's own.
+      this.record('phase.verify-baseline-deferred', {
+        why, lines: owed.map((command) => foldCommand(command).slice(0, 200)), ms: Date.now() - started,
+        failed: String(error).slice(0, 300),
+      }, phase);
+    }
+  }
+
+  private async measureOwed(phase: number, owed: readonly string[], why: 'port-bound' | 'heavy', how: OwedHow): Promise<void> {
+    const state = this.state!;
+    const baseline = phaseRecord(state, phase).baseline;
+    if (!baseline) return;
+    type Line = VerifyBaseline['commands'][number];
+    const want = new Set(owed.map(foldCommand));
+    const lines = baseline.commands.filter((line) => line.from === 'deferred' && !line.chain && want.has(line.command));
+    if (!lines.length) return;
+    const started = Date.now();
+    const shown = lines.map((line) => line.command.slice(0, 200));
+    const tree = baseline.head ? await workingTreeOf(how.cwd).catch(() => null) : null;
+    const made = tree && baseline.head
+      ? await this.exportBoardingTree(phase, tree.top, how.cwd, baseline)
+      : { refused: baseline.head ? 'git will not name the tree it ran in' : 'the baseline names no boarding head' };
+    if ('refused' in made) {
+      this.record('phase.verify-baseline-deferred', { why, lines: shown, ms: Date.now() - started, refused: made.refused.slice(0, 300) }, phase);
+      return;
+    }
+    const halted = (): boolean => Boolean(this.abort?.signal.aborted || this.stopRequested || how.signal?.aborted);
+    try {
+      const at = join(made.dir, withinRepo(tree!.top, how.cwd));
+      const bound = new Map(lines.map((line) => [line.command, line.portBound] as const));
+      const startedAt = this.now().toISOString();
+      const verify = this.deps.verify ?? verifyPhase;
+      const measured = await verify(how.text, {
+        cwd: at, inPlace: how.cwd, purpose: 'baseline', cascade: false,
+        only: new Set(lines.map((line) => line.command)),
+        ...(how.docsRoot ? { docsRoot: how.docsRoot, ...(how.mirrorRoot ? { mirrorRoot: how.mirrorRoot } : {}) } : {}),
+        ...(how.approvals ? { approvals: how.approvals } : {}),
+        ...(how.setupText ? { setupText: how.setupText } : {}),
+        ...(how.timeoutFor ? { timeoutFor: how.timeoutFor } : {}),
+        gate: async (command: string) => {
+          if (bound.get(foldCommand(command))) await this.portLaneWait(phase, command, how.cwd, how.signal);
+          await how.gate?.(command);
+        },
+        timeoutMs: VERIFY_TIMEOUT_MS, preflightSkip: this.verifyEnv().preflightSkip,
+        signal: how.signal ?? this.abort?.signal ?? undefined,
+        onStart: (command, index, total) => this.noteVerifying(phase, 'baseline', { command, index, total }, { startedAt, exported: true }),
+        onChild: (pid: number) => this.noteVerifyingChild(phase, pid, 'baseline'),
+      });
+      if (halted()) return;
+      const ran = RunnerAttempt.finalRows(measured.ran).filter((row) => !row.proven);
+      for (const line of lines) {
+        const row = ran.find((entry) => foldCommand(entry.command) === line.command);
+        // A line its clock cut read nothing: still owed.
+        if (!row || row.timedOut) continue;
+        const next: Line = {
+          command: line.command, ok: row.ok, code: row.code,
+          ...(row.failures?.length ? { failures: row.failures } : {}),
+          ...(!row.ok && row.output?.trim() ? { tail: outputTail(row.output) } : {}),
+          ...(row.environment ? { environment: row.environment } : {}),
+          ...(!row.ok && row.unreached?.length ? { unreached: row.unreached } : {}),
+          from: 'measured', ...(line.portBound ? { portBound: line.portBound } : {}),
+          ...(!row.ok && !row.environment ? { once: true as const } : {}),
+        };
+        const index = baseline.commands.indexOf(line);
+        if (index >= 0) baseline.commands[index] = next;
+      }
+      // Ledgered as a baseline of the boarding head, so a later baseline reuses it.
+      const where = await workingTreeOf(at).catch(() => null);
+      if (where) {
+        appendLedger(verificationsFile(state.root, state.slug), this.ledgerRows(phase, 'baseline', ran, where, [], undefined, {
+          env: (command: string) => lineEnvDigest(command, how.setupText), dir: withinRepo(where.top, at),
+        }));
+      }
+      this.record('phase.verify-baseline-deferred', {
+        why, lines: shown, ms: Date.now() - started,
+        red: ran.filter((row) => !row.ok && !row.timedOut).map((row) => foldCommand(row.command).slice(0, 200)),
+        ...(ran.some((row) => row.timedOut) ? { cut: ran.filter((row) => row.timedOut).map((row) => foldCommand(row.command).slice(0, 200)) } : {}),
+      }, phase);
+      this.persist();
+    } finally {
+      this.baselineNow.delete(phase);
+      this.noteVerifying(phase, null, undefined, { only: 'baseline' });
+      await made.remove().catch(() => {});
+    }
+  }
+
+  /**
+   * Before a port-bound line runs (steady-console phase 20, #428): wait while
+   * another lane of THIS run with a live session holds a scope that meets the
+   * line's repository — journalled once, `phase.verify-port-wait {command,
+   * behind}` — and go on once none does, or at a stop. A port another run or
+   * console holds is phase 18's `environment`, never a wait here.
+   */
+  private async portLaneWait(phase: number, command: string, cwd: string, signal?: AbortSignal): Promise<void> {
+    const token = await this.repoTokenOf(phase, command, cwd);
+    const poll = this.deps.portWaitPollMs ?? PORT_WAIT_POLL_MS;
+    let told = false;
+    for (;;) {
+      if (this.abort?.signal.aborted || this.stopRequested || signal?.aborted) return;
+      const behind = this.livePortLanes(phase, token);
+      if (!behind.length) return;
+      if (!told) {
+        told = true;
+        this.record('phase.verify-port-wait', { command: foldCommand(command).slice(0, 200), behind, repo: token }, phase);
+      }
+      await new Promise<void>((done) => {
+        const onAbort = (): void => { clearTimeout(timer); done(); };
+        const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); done(); }, poll);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
+
+  /** The scope token of the repository a line runs in, relative to the lane's root — `all` at the root or outside it. */
+  private async repoTokenOf(phase: number, command: string, cwd: string): Promise<string> {
+    const { dir } = lineDir(command, cwd);
+    const tree = await workingTreeOf(dir).catch(() => null);
+    const real = (path: string): string => { try { return realpathSync(path); } catch { return resolve(path); } };
+    const rel = relative(real(this.laneRoot(phase)), real(tree?.top ?? dir));
+    if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) return 'all';
+    return rel.split('\\').join('/');
+  }
+
+  /** The other lanes of this run with a live session whose scope meets `token`. */
+  private livePortLanes(phase: number, token: string): number[] {
+    const behind: number[] = [];
+    for (const [other, lane] of this.lanes) {
+      if (other === phase) continue;
+      const record = this.state?.phases[String(other)];
+      const started = record?.attemptStartedAt;
+      const live = lane.pid != null || lane.handle != null
+        || (record?.status === 'running' && Boolean(started) && !(record.attemptEndedAt && record.attemptEndedAt >= started!));
+      if (!live) continue;
+      const scope = lane.grant?.scope?.length ? [...lane.grant.scope] : ['all'];
+      if (scopesIntersect(scope, [token])) behind.push(other);
+    }
+    return behind.sort((a, b) => a - b);
   }
 
   protected async settleBaselines(): Promise<void> {
@@ -2289,7 +3373,145 @@ export abstract class RunnerAttempt extends RunnerLoop {
    * record in a driving loop would be reconciled to done on the next tick, an
    * unverified phase passing silently (the `verification-preflight` park's
    * reason, and its shape).
+   *
+   * Parking the RUN was never enough (#690): every reconcile reads a parked
+   * record — a page read, the healer, Re-check's own gate, a Retry's next
+   * tick — and closed this one "not verified by this run" as soon as the board
+   * read done. Measured on the hub, 2026-12-11: parked 12:38:13Z, closed by a
+   * page read 25 s later. So the park says what it is — a proof the console
+   * OWES (`reverify`, cause `verify-timeout`) — before any reconcile can read
+   * the record: the reconcile declines it, Re-check and Continue re-run it
+   * under the limit as it reads then, a Retry keeps it, and every other door
+   * leaves it owing (`preRecoveryGate`'s `owed`).
    */
+  /**
+   * What one verdict said of each line, for the run's unverified-line streaks
+   * (steady-console phase 17, N-32): green, charged or waived settles a line; a
+   * red the phase did not own — inherited, unproven, or one nobody could
+   * attribute — leaves it unverified, its first red read on the BASELINE when
+   * the baseline was red there. A line its clock cut says nothing either way.
+   */
+  private unverifiedReadings(phase: number, verification: VerifySummary, broke: readonly VerifyRun[]): UnverifiedReading[] {
+    const baseline = phaseRecord(this.state!, phase).baseline;
+    const own = new Set(broke.map((row) => row.command));
+    const readings: UnverifiedReading[] = [];
+    for (const row of RunnerAttempt.finalRows(verification.ran)) {
+      if (row.ok || own.has(row.command)) {
+        readings.push({ command: row.command, state: 'settled' });
+        continue;
+      }
+      if (row.timedOut) continue;
+      const base = baseline?.commands.find((line) => !line.chain && line.command === foldCommand(row.command));
+      readings.push({ command: row.command, state: 'unverified', source: base && !base.ok ? 'baseline' : 'verdict' });
+    }
+    for (const entry of verification.waived ?? []) readings.push({ command: entry.text, state: 'settled' });
+    return readings;
+  }
+
+  /**
+   * A baseline line the MACHINE stopped inherits nothing (steady-console phase
+   * 17, #479): a line that could not run is no baseline. Before a verdict's
+   * reds are split, each red whose baseline line reads `environment` has that
+   * line measured again — once, on a clean export of the boarding head, under
+   * the phase's Setup — and the line becomes what it read (`from:
+   * 'remeasured'`, journalled `phase.verify-baseline-remeasured`, ledgered as a
+   * baseline). No export, the machine again, or a cut, and it stays a line that
+   * could not run, so the red on it is the phase's own. Never measured twice.
+   */
+  private async remeasureBaseline(phase: number, reds: readonly RedRow[], how: {
+    cwd: string; text: string; setupText?: string; approvals?: VerifyApprovals; docsRoot?: string; mirrorRoot?: string;
+    timeoutFor?: (command: string) => number; gate?: (command: string) => Promise<void>;
+  }): Promise<void> {
+    const state = this.state!;
+    const baseline = phaseRecord(state, phase).baseline;
+    if (!baseline) return;
+    type Line = VerifyBaseline['commands'][number];
+    const lineOf = (red: RedRow): Line | undefined => baseline.commands.find((line) => line.command === foldCommand(red.command))
+      ?? (red.chain ? baseline.commands.find((line) => !line.chain && line.command === foldCommand(red.chain!)) : undefined);
+    const stale = [...new Set(reds.map(lineOf))]
+      .filter((line): line is Line => Boolean(line && !line.ok && line.environment && line.from !== 'remeasured'));
+    if (!stale.length) return;
+    const told = (line: Line, words: Record<string, unknown>): void => {
+      this.record('phase.verify-baseline-remeasured', {
+        command: line.command.slice(0, 200), ...(line.chain ? { chain: line.chain.slice(0, 200) } : {}), ...words,
+      }, phase);
+    };
+    const settle = (line: Line, next: Line): void => {
+      const at = baseline.commands.indexOf(line);
+      if (at >= 0) baseline.commands[at] = next;
+    };
+    const tree = baseline.head ? await workingTreeOf(how.cwd).catch(() => null) : null;
+    const made = tree && baseline.head
+      ? await this.exportBoardingTree(phase, tree.top, how.cwd, baseline)
+      : { refused: baseline.head ? 'git will not name the tree it ran in' : 'the baseline names no boarding head' };
+    if ('refused' in made) {
+      for (const line of stale) {
+        settle(line, { ...line, from: 'remeasured' });
+        told(line, { ok: false, refused: made.refused.slice(0, 300), environment: line.environment });
+      }
+      this.persist();
+      return;
+    }
+    try {
+      const at = join(made.dir, withinRepo(tree!.top, how.cwd));
+      const shared = {
+        cwd: at, inPlace: how.cwd,
+        ...(how.docsRoot ? { docsRoot: how.docsRoot } : {}), ...(how.mirrorRoot ? { mirrorRoot: how.mirrorRoot } : {}),
+        ...(how.approvals ? { approvals: how.approvals } : {}),
+        ...(how.timeoutFor ? { timeoutFor: how.timeoutFor } : {}),
+      };
+      const plain = stale.filter((line) => !line.chain);
+      const ran: VerifyRun[] = [];
+      if (plain.length) {
+        const verify = this.deps.verify ?? verifyPhase;
+        const measured = await verify(how.text, {
+          ...shared, purpose: 'baseline', cascade: false, nice: BASELINE_NICE,
+          only: new Set(plain.map((line) => line.command)),
+          ...(how.setupText ? { setupText: how.setupText } : {}), ...(how.gate ? { gate: how.gate } : {}),
+          timeoutMs: VERIFY_TIMEOUT_MS, preflightSkip: this.verifyEnv().preflightSkip,
+          signal: this.abort?.signal ?? undefined,
+        });
+        ran.push(...measured.ran);
+      }
+      const members = new Map<string, VerifyRun[]>();
+      for (const chain of new Set(stale.flatMap((line) => (line.chain ? [line.chain] : [])))) {
+        const full = extractCommands(how.text, 'verify', how.approvals).commands.find((command) => foldCommand(command) === chain) ?? chain;
+        members.set(chain, await this.runMembers(full, 'baseline', shared));
+      }
+      if (this.abort?.signal.aborted || this.stopRequested) return;
+      for (const line of stale) {
+        const rows = line.chain ? members.get(line.chain) ?? [] : ran;
+        const row = RunnerAttempt.finalRows(rows).find((entry) => foldCommand(entry.command) === line.command);
+        if (!row) continue;
+        const next: Line = row.timedOut || row.environment
+          ? { ...line, from: 'remeasured', ...(row.environment ? { environment: row.environment } : {}) }
+          : {
+            command: line.command, ...(line.chain ? { chain: line.chain } : {}), ok: row.ok, code: row.code,
+            ...(row.failures?.length ? { failures: row.failures } : {}),
+            ...(!row.ok && row.output?.trim() ? { tail: outputTail(row.output) } : {}),
+            ...(!row.ok && row.unreached?.length ? { unreached: row.unreached } : {}),
+            from: 'remeasured', ...(!row.ok ? { once: true as const } : {}),
+          };
+        settle(line, next);
+        told(line, {
+          ok: row.ok, code: row.code, ...(next.environment ? { environment: next.environment } : {}),
+          ...(row.timedOut ? { timedOut: true } : {}), ...(row.failures?.length ? { failures: row.failures.length } : {}),
+        });
+      }
+      // Ledgered as a baseline of the boarding head, so a later baseline reuses it.
+      const where = await workingTreeOf(at).catch(() => null);
+      if (where) {
+        const key = { env: (command: string) => lineEnvDigest(command, how.setupText), dir: withinRepo(where.top, at) };
+        const file = verificationsFile(state.root, state.slug);
+        appendLedger(file, this.ledgerRows(phase, 'baseline', ran, where, [], undefined, key));
+        for (const [chain, rows] of members) appendLedger(file, this.ledgerRows(phase, 'baseline', rows, where, [], chain, key));
+      }
+      this.persist();
+    } finally {
+      await made.remove().catch(() => {});
+    }
+  }
+
   private verifyTimedOut(phase: number, verification: VerifySummary, cut: readonly VerifyRun[], stamps: readonly TreeStamp[]): boolean {
     const record = phaseRecord(this.state!, phase);
     const commands = cut.map((row) => row.command);
@@ -2297,17 +3519,67 @@ export abstract class RunnerAttempt extends RunnerLoop {
       .filter((row) => commands.includes(row.command) && row.timedOut && row.limitMs)
       .map((row) => row.limitMs!);
     const clock = limits.length ? ` (cut at ${limits.map(limitWords).join(', then ')})` : '';
+    // Cut twice — the line and its retry — or cut ONCE and not run again,
+    // because what it left alive still holds a port (steady-console phase 18,
+    // #480): the note says which, and names what was left.
+    const cutRows = (command: string): VerifyRun[] => verification.ran.filter((row) => row.command === command && row.timedOut);
+    const twice = commands.every((command) => cutRows(command).length >= 2);
+    const survivors = commands.flatMap((command) => cutRows(command).flatMap((row) => row.survivors ?? []));
+    const left = survivors.length
+      ? ` It left ${survivors.map(survivorWords).join('; ')} alive — stop ${survivors.length === 1 ? 'it' : 'them'} before the Re-check.`
+      : '';
     record.status = 'parked';
     record.endedAt = new Date().toISOString();
+    record.reverify = {
+      at: record.endedAt, cause: 'verify-timeout',
+      ran: verification.ran.length, notRun: verification.notRun.length,
+    };
     record.note = `§Verification timed out${comparedClause(stamps)}: ${commands.map((c) => `\`${c}\``).join(', ')} ran past `
-      + `its clock twice${clock} — not a red, and not charged. Raise the phase's \`- **Verify timeout:**\` `
-      + '(or the plan\'s `**Verify timeout:**`), or look for a hang, then Re-check.';
+      + `its clock ${twice ? 'twice' : 'and was not run again'}${clock} — not a red, and not charged.${left} `
+      + 'Raise the phase\'s `- **Verify timeout:**` (or the plan\'s `**Verify timeout:**`), or look for a hang, then Re-check.';
     this.record('phase.verify-timeout', {
-      commands, limits, retried: true, reason: verification.reason,
+      commands, limits, retried: twice, reason: verification.reason,
+      ...(survivors.length ? { survivors: survivors.map((one) => ({ pid: one.pid, command: one.command.slice(0, 200), ports: one.ports })) } : {}),
       ...(stamps.length ? { trees: stamps } : {}),
     }, phase);
     this.emit('phase', { phase, status: 'parked', note: record.note });
-    this.park(`phase ${phase}'s §Verification timed out: ${commands.join(', ')} ran past its clock twice`, phase, 'verify-timeout');
+    this.park(`phase ${phase}'s §Verification timed out: ${commands.join(', ')} ran past its clock ${twice ? 'twice' : 'once and was not run again'}`,
+      phase, 'verify-timeout');
+    return false;
+  }
+
+  /**
+   * A person cancelled the verdict's pass while it ran (steady-console phase
+   * 18, #476) — `stopPhase` on a `verifying` phase, which cut the command
+   * through the ladder. Not a red and not charged, and no ledger row: a cut
+   * command measured nothing, and the lines before it are no verdict alone.
+   * The phase parks — the run with it — under `verify-cancelled`, its proof
+   * owed (`reverify`) so reconcile never closes it on the board's word, and
+   * Re-check runs the §Verification again. The record keeps the verification
+   * it read before this pass.
+   */
+  private verifyCancelled(phase: number, before: PhaseRecord['verification']): boolean {
+    const lane = this.lanes.get(phase);
+    const cancel = lane!.cancelVerify!;
+    delete lane!.cancelVerify;
+    // Spent: a lane that boards again needs a handle that has not fired.
+    lane!.abort = new AbortController();
+    const record = phaseRecord(this.state!, phase);
+    if (before === undefined) delete record.verification;
+    else record.verification = before;
+    record.status = 'parked';
+    record.endedAt = new Date().toISOString();
+    record.reverify = { at: record.endedAt, cause: 'verify-cancelled', ran: 0, notRun: 0 };
+    const command = foldCommand(cancel.command).slice(0, 200);
+    const ran = cancel.pid != null ? ` after ${limitWords(cancel.elapsedMs)}` : ' before its process was up';
+    const limit = cancel.limitMs != null ? ` (its limit ${limitWords(cancel.limitMs)})` : '';
+    record.note = `§Verification cancelled by ${cancel.by}: ${command ? `\`${command}\`` : 'the pass'} was ended${ran}${limit} `
+      + '— not a red, and not charged. Re-check runs the §Verification again.';
+    this.record('phase.verify-cancelled', {
+      by: cancel.by, command, pid: cancel.pid, elapsedMs: cancel.elapsedMs, limitMs: cancel.limitMs,
+    }, phase);
+    this.emit('phase', { phase, status: 'parked', note: record.note });
+    this.park(`phase ${phase}'s §Verification was cancelled by ${cancel.by}${command ? `: ${command}` : ''}`, phase, 'verify-cancelled');
     return false;
   }
 
@@ -2352,7 +3624,9 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const whose = [...new Set(foreign.map(([, owner]) => (typeof owner === 'number' ? owner : null)))];
     const named = whose.map((owner) => (owner === null ? 'nobody\'s for sure' : `phase ${owner}'s`)).join(' and ');
     const reason = `the working tree held ${foreign.length} uncommitted path(s) that are not this phase's own (${named})`;
-    const made = await exportCheckout(dirty.top, head).catch((error: unknown) => ({ refused: String(error) }));
+    const shape = await this.exportShape(phase, dirty.top, cwd);
+    const made = 'refused' in shape ? shape
+      : await exportCheckout(dirty.top, head, shape).catch((error: unknown) => ({ refused: String(error) }));
     const summary: VerifyExport = {
       head, repo: dirty.top, reason, paths: foreign.map(([path]) => path).sort().slice(0, 20), owners: whose,
     };
@@ -2383,15 +3657,230 @@ export abstract class RunnerAttempt extends RunnerLoop {
     return this.lanes.get(phase)?.signals.ownPorts ?? phaseRecord(this.state!, phase).ownPorts ?? [];
   }
 
+  /**
+   * The post-finish lint (steady-console phase 4): whether the plan still lints
+   * now that phase N's work is in, and what of a red is N's. False when it
+   * halted the run.
+   *
+   * - A reading that PROVED NOTHING is not a verdict (#17): the engine died in
+   *   the allocator, `readLint` called that a failing plan, and the halt fired
+   *   after every completed phase of a 71-phase run, each time counting a
+   *   failure and withdrawing the queue. It is journalled `phase.lint-unrun`
+   *   and nothing else changes.
+   * - A red is read a SECOND time before anything rests on it (#487), once the
+   *   console's own lock mirrors have settled (`LINT_REREAD_WAIT_MS` at most),
+   *   and the second read decides — journalled `phase.lint-reread`. Five
+   *   measured halts read `VALIDATE OK` minutes later with no file changed; a
+   *   real defect survives a second read, a race with the finishing phase's
+   *   own writes does not. A second read that could not run leaves the first,
+   *   which proved something, standing.
+   * - A red is charged to N only for N's own handoff and the plan's structure
+   *   (`lintCharge`, #510). Another phase's handoff problem — a live sibling's
+   *   scaffold or an abandoned partial's missing boot section alike — is a
+   *   `lintWarning` on THAT phase's record, never N's failure; every lint that
+   *   ran clears the warning of a phase it no longer names.
+   * - A charged red keeps its lines (#487): the counted lines, at most 20 of at
+   *   most 300 characters, on `record.lint.issues`, the halt's `issues` and the
+   *   `run.halt` line, and the first two in the halt's own sentence. It used to
+   *   keep only the summary, and every halt measured in #487 read clean again
+   *   before anyone could see what it had named.
+   * - The session's own whole-plan lint IS this lint when it was reached at the
+   *   key the plan and the engine have now (steady-console phase 48, #685):
+   *   `sessionLint`, journalled `phase.lint-reused`, and no second run.
+   * - A lint KILLED AT ITS LIMIT is not run again at once (#685: four 6-minute
+   *   runs held a verified phase for fifteen minutes with nothing said). It
+   *   raises one item and is asked again ONCE, when the load falls under the
+   *   guard (`lintAfterLoad`); a second kill is the unrun reading above.
+   */
+  private async postFinishLint(phase: number): Promise<boolean> {
+    const state = this.state!;
+    const record = phaseRecord(state, phase);
+    const read = async (args: string[] = []): Promise<LintResult> =>
+      readLint(await this.script('validate.sh', [state.slug, ...args], { retryTimeout: false }));
+    const proved = (lint: LintResult): boolean => !lint.crashed && !lint.timedOut;
+
+    const reused = await this.sessionLint(phase);
+    if (reused) {
+      record.lint = { ok: true, summary: reused.summary, reused: true };
+      this.record('phase.lint-reused', {
+        summary: reused.summary, at: reused.at, plan: reused.plan.slice(0, 12), engine: reused.engine.slice(0, 12),
+      }, phase);
+      this.noteLintWarnings(phase, []);
+      return true;
+    }
+
+    let lint = await read();
+    if (lint.timedOut && !lint.crashed) lint = await this.lintAfterLoad(phase, lint, () => read());
+    if (proved(lint) && !lint.ok) {
+      const asked = Date.now();
+      const settled = await this.lockMirrorsSettled(LINT_REREAD_WAIT_MS);
+      const second = await read();
+      const decided = proved(second) ? 'second' : 'first';
+      this.record('phase.lint-reread', {
+        first: lint.summary, second: second.summary, decided, settled, ms: Math.max(0, Date.now() - asked),
+      }, phase);
+      if (decided === 'second') lint = second;
+    }
+    if (!proved(lint)) {
+      record.lint = { ok: lint.ok, summary: lint.summary, ...(lint.crashed ? { crashed: true } : {}) };
+      this.record('phase.lint-unrun', { why: lint.crashed ? 'crashed' : 'timeout', summary: lint.summary }, phase);
+      return true;
+    }
+    if (lint.ok) {
+      record.lint = { ok: true, summary: lint.summary };
+      this.noteLintWarnings(phase, []);
+      return true;
+    }
+
+    const halfWritten = (sibling: number): boolean => handoffHalfWritten(state.root, state.slug, sibling);
+    let charge = lintCharge(lint, phase, halfWritten);
+    let summary = lint.summary;
+    // A `LINT FAIL` stops `validate.sh` before its handoff checks, so a verdict
+    // that names only another phase's scaffold has not read THIS phase's
+    // handoff at all: read that one by itself before letting the phase go.
+    if (!charge.charged && /^LINT FAIL:/.test(lint.summary)) {
+      const own = await read(['--phase', String(phase)]);
+      if (proved(own) && !own.ok) {
+        const mine = lintCharge(own, phase, halfWritten);
+        // The --phase read names this phase's files only; the whole-plan read
+        // still says which other phases are broken.
+        charge = {
+          own: mine.own, structure: mine.structure, others: charge.others, charged: mine.charged,
+          counted: [...mine.own, ...mine.structure, ...charge.others.flatMap((sibling) => sibling.lines)],
+        };
+        summary = own.summary;
+      }
+    }
+    this.noteLintWarnings(phase, charge.others);
+    const issues = keptLintLines(charge.counted);
+    if (!charge.charged) {
+      const siblings = charge.others.map((sibling) => sibling.phase);
+      record.lint = { ok: true, summary: siblingLintSummary(summary, siblings) };
+      this.record('phase.lint-sibling-skipped', {
+        siblings, issues, live: charge.others.filter((sibling) => sibling.live).map((sibling) => sibling.phase), summary,
+      }, phase);
+      return true;
+    }
+    record.lint = { ok: false, summary, issues };
+    record.status = 'failed';
+    this.chargeFailure(phase, 'plan-lint', 'the plan stopped linting');
+    this.halt(lintHaltReason(phase, summary, charge.counted), phase, 'plan-lint', { issues });
+    return false;
+  }
+
+  /**
+   * The phase's session's own whole-plan `VALIDATE OK` (steady-console phase 48,
+   * #685), when it was reached at the key the plan and the engine have NOW.
+   * `validate.sh` leaves it beside the session's outcome file
+   * (`run-<id>-p<N>-lint.json`) only when nothing it read moved while it ran;
+   * the key is the engine's own (`validate.sh --key`: the plan with every file
+   * under its handoff folder but `.locks/`, and the engine's scripts), so the
+   * console never re-implements it. Null when anything is missing, red,
+   * unreadable or keyed otherwise — and then the console lints, as it always did.
+   */
+  private async sessionLint(phase: number): Promise<{ summary: string; at: string; plan: string; engine: string } | null> {
+    const state = this.state!;
+    const file = this.outcomePath(phase).replace(/-outcome\.json$/, '-lint.json');
+    let saved: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      if (!parsed || typeof parsed !== 'object') return null;
+      saved = parsed as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (saved.ok !== true || saved.slug !== state.slug || typeof saved.plan !== 'string' || typeof saved.engine !== 'string') return null;
+    const now = await this.script('validate.sh', [state.slug, '--key']);
+    const key = /^plan=(\S+) engine=(\S+)$/m.exec(now.stdout);
+    if (now.code !== 0 || now.timedOut || !key || key[1] !== saved.plan || key[2] !== saved.engine) return null;
+    return {
+      summary: typeof saved.summary === 'string' && saved.summary ? saved.summary : `VALIDATE OK: ${state.slug}`,
+      at: typeof saved.at === 'string' ? saved.at : '',
+      plan: saved.plan,
+      engine: saved.engine,
+    };
+  }
+
+  /**
+   * A post-finish lint the engine KILLED AT ITS LIMIT (steady-console phase 48,
+   * #685): a large plan's `validate.sh` outruns its load-scaled ceiling on a
+   * busy machine, and the engine used to ask again at once — at the same load,
+   * against the same clock. Now the phase raises one item (`record.lintHeld`,
+   * the stall kind `lint-unfinished`: "the plan lint could not finish in N s at
+   * load L"), waits for the load to fall under the guard — the gate a baseline
+   * waits on, never past `BASELINE_LOAD_WAIT_MAX_MS`, never through a stop —
+   * and asks ONCE more. The item goes with the answer, whatever it is; the
+   * phase reads `verifying` with it the whole time, never unseen.
+   */
+  private async lintAfterLoad(phase: number, first: LintResult, read: () => Promise<LintResult>): Promise<LintResult> {
+    const state = this.state!;
+    const record = phaseRecord(state, phase);
+    // The one-minute load on this many cores: what the engine's ceiling scales by.
+    const held = {
+      at: this.now().toISOString(),
+      ms: first.unreadable?.ms ?? null,
+      load: Math.round(loadavg()[0] * 10) / 10,
+      cores: availableParallelism(),
+    };
+    record.lintHeld = held;
+    this.record('phase.lint-held', { ms: held.ms, load: held.load, cores: held.cores }, phase);
+    this.persist();
+    const started = Date.now();
+    const poll = this.deps.baselineLoadPollMs ?? BASELINE_LOAD_POLL_MS;
+    let stopped = false;
+    while (this.deps.machineLoad?.()?.holding === true) {
+      if (this.abort?.signal.aborted || this.stopRequested) { stopped = true; break; }
+      if (Date.now() - started >= BASELINE_LOAD_WAIT_MAX_MS) break;
+      await new Promise((done) => setTimeout(done, poll));
+    }
+    if (this.abort?.signal.aborted || this.stopRequested) stopped = true;
+    const second = stopped ? first : await read();
+    delete record.lintHeld;
+    this.record('phase.lint-retried', {
+      waitedMs: Date.now() - started, retried: !stopped, ok: second.ok, timedOut: second.timedOut, crashed: second.crashed,
+      summary: second.summary,
+    }, phase);
+    this.persist();
+    return second;
+  }
+
+  /**
+   * Another phase's handoff problems are THAT phase's warning (#510): set on
+   * each phase this lint named, with the lines and the phase whose finish read
+   * them, and cleared from every phase it no longer names — the finishing
+   * phase's own included, whose lint is on its record now.
+   */
+  private noteLintWarnings(by: number, others: readonly SiblingProblems[]): void {
+    const state = this.state!;
+    const named = new Set(others.map((sibling) => sibling.phase));
+    let changed = false;
+    for (const record of Object.values(state.phases)) {
+      if (record.lintWarning && !named.has(record.phase)) {
+        delete record.lintWarning;
+        changed = true;
+      }
+    }
+    const at = this.now().toISOString();
+    for (const sibling of others) {
+      phaseRecord(state, sibling.phase).lintWarning = { at, by, lines: keptLintLines(sibling.lines) };
+      changed = true;
+    }
+    if (changed) this.persist();
+  }
+
   private async confirmPass(phase: number): Promise<boolean> {
     const state = this.state!;
     const record = phaseRecord(state, phase);
     record.status = 'verifying';
-    // Two readers, one clock. The live detector suppresses every stall signal
-    // while this is set, because the session has exited and the §Verification
-    // commands own the next several minutes; the inbox's `verify-hanging` row
-    // measures the wait from it. `confirmed` is the only writer, and it clears
-    // it however this returns.
+    // The console's own commands spend no account (#499): the usage brake no
+    // longer counts this lane until a session spawns on it again.
+    this.markLaneSpending(phase, false);
+    // The live detector suppresses every stall signal while this is set,
+    // because the session has exited and the §Verification commands own the
+    // next several minutes. (The inbox's `verify-hanging` row reads each
+    // command's own clock off the lane entry since steady-console phase 18,
+    // #476.) `confirmed` is the only writer, and it clears it however this
+    // returns.
     record.verifyingSince = this.now().toISOString();
     this.emit('phase', { phase, status: 'verifying' });
 
@@ -2435,7 +3924,13 @@ export abstract class RunnerAttempt extends RunnerLoop {
 
     /* 1. the plan's own verification commands — compared against the
      * baseline, so one still measuring beside the session is awaited first
-     * (control-tower phase 105, BL-3): never dropped, never raced. */
+     * (control-tower phase 105, BL-3): never dropped, never raced. A session
+     * the phase left lingering (#503) is ended first: its shell is no longer
+     * the session's work, and a §Verification beside it reads a moving tree. */
+    await this.endLingering(phase, 'verification');
+    // No session is left on the lane: its seat goes back, its place and scope
+    // stay until the verdict (steady-console phase 47, #674, #677).
+    this.holdLanePlace(phase, this.baselines.has(phase) ? 'baseline' : 'verification');
     await this.awaitBaseline(phase);
     const text = await this.deps.verificationText(state.slug, phase);
     // Read beside the verification text and handed straight through: the
@@ -2445,12 +3940,11 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const verify = this.deps.verify ?? verifyPhase;
     const cwd = await this.verifyCwd(phase);
     // Where a docs-only line runs (#357): the docs root, when this phase's lines are judged at a mirror's root.
-    const { docsRoot } = await this.verifyDirOf(phase);
+    const { docsRoot, mirrorRoot } = await this.verifyDirOf(phase);
     // An orphaned index.lock in the trees the commands read (#328): halted
     // `run-tree-locked` with the path named — never a verdict over a wedged tree.
     if (text?.trim()) {
-      const scope = this.lanes.get(phase)?.grant?.scope ?? await this.scopeFor(phase).catch(() => [] as string[]);
-      const locked = this.treeLocks(this.laneRoot(phase), scope);
+      const locked = await this.clearTreeLocks(phase, this.laneRoot(phase));
       if (locked.length) {
         this.haltTreeLocked(phase, 'verify', locked, 'verification');
         return false;
@@ -2520,26 +4014,37 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const runCwd = exported?.cwd ?? cwd;
     const startedAt = this.now().toISOString();
     const verifiedTree = measuring ? await workingTreeOf(runCwd).catch(() => null) : null;
-    const finishSeat = this.heavySeat(phase, 'verify', () => true);
-    const verification: VerifySummary = waived ? {
-      ok: true, ran: [], notRun: [],
-      reason: 'the plan states no verification for this phase — passed on the handoff (allowUnverifiedPhases)',
-    } : allWaived ? {
-      ok: true, ran: [], notRun: [], waived: setAside!.waived,
-      reason: midRun.length
-        ? 'every check in this phase\'s §Verification was waived — passed on the handoff'
-        : 'every check in this phase\'s §Verification was waived at the run\'s start — passed on the handoff',
-    } : await verify(text, {
+    const finishSeat = this.heavySeat(phase, 'verify', () => true,
+      (command) => (select?.(command)?.tier === 'phase' ? 'phase' : undefined));
+    const ci = measuring ? await this.ciVerdictsFor(phase, text, cwd, Boolean(exported), verifiedTree) : undefined;
+    // The run's signal joined with this lane's (steady-console phase 18,
+    // #476): a stop of this phase cancels the pass — `cancelVerification`.
+    const passSignal = this.verdictSignal(phase);
+    const cancelled = () => this.lanes.get(phase)?.cancelVerify;
+    // What the record read before this pass: a cancelled pass leaves it so.
+    const verificationBefore = record.verification;
+    // The line running now, so a retry's note can name its place in the pass.
+    let current: { command: string; index: number; total: number } | null = null;
+    // The lines a ledger once found waiting on a dead Docker engine (#470):
+    // probed for before they start, whatever their words.
+    const dockerBacked = measuring ? dockerBackedLines(readConsoleLedgers(state.root)) : undefined;
+    // What a red is, judged as the pass runs — the comparison the verdict
+    // makes below, against the same baseline (#657, #422).
+    const judgedRed = (row: VerifyRun) => splitReds([row], record.baseline?.commands);
+    const passOpts: VerifyOptions = {
       cwd: runCwd,
-      ...(docsRoot ? { docsRoot } : {}),
+      ...(docsRoot ? { docsRoot, ...(mirrorRoot ? { mirrorRoot } : {}) } : {}),
       // A heavy line takes an URGENT seat in the machine's heavy-job budget
       // (one-pool phase 26, #327): ahead of every baseline, past the load —
       // the lane is waiting on this verdict — but never past the budget.
-      gate: async (command: string) => { await finishSeat.gate(command); },
+      gate: async (command: string, cut?: AbortSignal) => { await finishSeat.gate(command, cut); },
+      // CI's verdict for a line the plan marks `# ci:` (#699), when this
+      // console takes one: read before the seat, and a verdict that lands
+      // while the line waits for it releases the wait.
+      ...(ci ? { ci } : {}),
       // An export stands in for the working tree: what it cannot provide is
       // the machine's, never a red (control-tower phase 106, #191).
       ...(exported ? { inPlace: cwd } : {}),
-      ...(setupText ? { setupText } : {}),
       ...(approvals ? { approvals } : {}),
       ...(proofs?.proven.size ? { proven: proofs.proven } : {}),
       ...(this.ownPortsOf(phase).length ? { ownPorts: this.ownPortsOf(phase) } : {}),
@@ -2552,9 +4057,47 @@ export abstract class RunnerAttempt extends RunnerLoop {
       timeoutMs: VERIFY_TIMEOUT_MS,
       ...(limits ? { timeoutFor: limits.timeoutFor } : {}),
       ...(select ? { select } : {}),
-      signal: this.abort?.signal ?? undefined,
+      signal: passSignal,
+      // The command's own process (#476): its pid is the lane entry's, and
+      // its clock starts again once it is up.
+      onChild: (pid: number) => this.noteVerifyingChild(phase, pid),
+      // No second run of a red its baseline already had (#657): the verdict
+      // below would rule a second red inherited and a second green a pass, so
+      // the retry cannot change it. A red with a failure of the phase's own is
+      // retried once, as before — and so is one nothing can tell from its
+      // baseline's (#566); a line the clock cut is retried at twice its limit
+      // and never asks. The same comparison the verdict makes.
+      retryRed: (row) => {
+        const split = judgedRed(row);
+        return split.own.length > 0 || split.undetermined.length > 0;
+      },
+      // The pass stops only at a red the verdict would call the phase's own
+      // (#422): past a red its baseline already had, or a line the machine
+      // could not run, it goes on — so no line is left unrun behind a red that
+      // is not the phase's. A line its clock cut still stops it.
+      continuePast: (row) => !row.timedOut && (Boolean(row.environment) || judgedRed(row).own.length === 0),
+      ...(dockerBacked?.size ? { dockerBacked } : {}),
+      onProbe: (probe) => {
+        this.record('phase.verify-probe', {
+          service: probe.service, ok: probe.ok, ms: probe.ms, ...(probe.socket ? { socket: probe.socket } : {}),
+          ...(probe.during ? { during: probe.during.slice(0, 200) } : {}),
+          ...(probe.detail ? { detail: probe.detail.slice(0, 200) } : {}),
+        }, phase);
+      },
+      onRetry: (command, attempt, limitMs) => {
+        this.record('phase.verify-retry', { command: foldCommand(command).slice(0, 200), attempt, limitMs }, phase);
+        if (current) {
+          this.noteVerifying(phase, 'verify', current, {
+            startedAt, exported: Boolean(exported), attempt,
+            limit: { ms: limitMs, source: RunnerAttempt.limitOf(limits, command).source },
+          });
+        }
+      },
       onStart: (command, index, total) => {
-        this.noteVerifying(phase, 'verify', { command, index, total }, { startedAt, exported: Boolean(exported) });
+        current = { command, index, total };
+        this.noteVerifying(phase, 'verify', { command, index, total }, {
+          startedAt, exported: Boolean(exported), limit: RunnerAttempt.limitOf(limits, command),
+        });
         this.emit('verify', { phase, command, index, total });
       },
       // The pairing event. Everything below reaches the client only AFTER the
@@ -2576,7 +4119,18 @@ export abstract class RunnerAttempt extends RunnerLoop {
       onSkip: (skipped) => {
         this.emit('verify', { phase, skipped: skipped.map((s) => ({ ...s })) });
       },
-    }).finally(() => finishSeat.done());
+    };
+    let verification: VerifySummary = waived ? {
+      ok: true, ran: [], notRun: [],
+      reason: 'the plan states no verification for this phase — passed on the handoff (allowUnverifiedPhases)',
+    } : allWaived ? {
+      ok: true, ran: [], notRun: [], waived: setAside!.waived,
+      reason: midRun.length
+        ? 'every check in this phase\'s §Verification was waived — passed on the handoff'
+        : 'every check in this phase\'s §Verification was waived at the run\'s start — passed on the handoff',
+    } : await verify(text, { ...passOpts, ...(setupText ? { setupText } : {}) }).finally(() => finishSeat.done());
+    // Cancelled by a person while it ran (#476): no verdict, no ledger row.
+    if (cancelled()) return this.verifyCancelled(phase, verificationBefore);
     record.verification = withStamps(verification, stamps);
     if (exported) record.verification.export = exported.export;
     // The ONE verdict (control-tower phase 45) — and only the phase's OWN reds
@@ -2585,38 +4139,108 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // recorded inherited, with its owner, and charged to nobody here. With no
     // baseline every red is the phase's, as it always was. A command its clock
     // cut (#95) is neither: `verdict.timedOut`, the `verify-timeout` outcome.
-    const verdict = verificationVerdict(verification.ran);
     // Since the fifth amendment (#103's 2026-09-25 comments) a red `&&` chain
     // is judged member by member, each run alone — the red its first member
     // hid is seen — and EVERY red is attributed before it counts: a new red
     // another phase's commit or uncommitted work introduced is that phase's,
     // and OWED on its record, never this one's.
     const members: { chain: string; ran: VerifyRun[] }[] = [];
-    const reds: RedRow[] = [];
-    for (const row of verdict.broke) {
-      const ran = measuring && chainMembers(row.command)
-        ? await this.runMembers(row.command, 'attribution', {
-          cwd: runCwd, ...(exported ? { inPlace: cwd } : {}), ...(docsRoot ? { docsRoot } : {}),
-          ...(approvals ? { approvals } : {}), ...(limits ? { timeoutFor: limits.timeoutFor } : {}),
-        })
-        : [];
-      if (ran.length) members.push({ chain: row.command, ran });
-      const red = ran.filter((entry) => !entry.ok && !entry.timedOut);
-      if (red.length) {
-        reds.push(...red.map((entry) => ({
-          command: entry.command, failures: entry.failures, chain: row.command, ...(entry.unreached ? { unreached: entry.unreached } : {}),
-        })));
-      }
-      else reds.push(row);
-    }
-    const split = splitReds(reds, record.baseline?.commands);
     const ledgerRowsNow = measuring ? readLedger(verificationsFile(state.root, state.slug), state.slug) : [];
-    const attributed = measuring && reds.length && !this.abort?.signal.aborted && !this.stopRequested
-      ? await this.attribute(phase, split, ledgerRowsNow, verifiedTree, proofs)
-      : { own: split.own, inherited: split.inherited.map((share): InheritedRed => ({ ...share })) };
+    const halted = (): boolean => Boolean(this.abort?.signal.aborted || this.stopRequested || cancelled());
+    const judge = async (summary: VerifySummary) => {
+      const verdict = verificationVerdict(summary.ran);
+      const reds: RedRow[] = [];
+      for (const row of verdict.broke) {
+        let ran = members.find((entry) => entry.chain === row.command)?.ran;
+        if (!ran) {
+          // CI's red (#699) is CI's run of the line: never run again here.
+          ran = measuring && !row.ci && chainMembers(row.command)
+            ? await this.runMembers(row.command, 'attribution', {
+              cwd: runCwd, ...(exported ? { inPlace: cwd } : {}), ...(docsRoot ? { docsRoot, ...(mirrorRoot ? { mirrorRoot } : {}) } : {}),
+              ...(approvals ? { approvals } : {}), ...(limits ? { timeoutFor: limits.timeoutFor } : {}),
+              ...(passSignal ? { signal: passSignal } : {}),
+              lane: { phase, source: RunnerAttempt.limitOf(limits, row.command).source },
+            })
+            : [];
+          if (ran.length) members.push({ chain: row.command, ran });
+        }
+        const red = ran.filter((entry) => !entry.ok && !entry.timedOut);
+        if (red.length) {
+          reds.push(...red.map((entry) => ({
+            command: entry.command, failures: entry.failures, chain: row.command, code: entry.code, output: entry.output,
+            ...(entry.unreached ? { unreached: entry.unreached } : {}),
+          })));
+        }
+        else reds.push(row);
+      }
+      // A heavy baseline line the verdict began before (steady-console phase
+      // 20, #696) is measured now that the verdict's run of it is red on its
+      // final attempt — on the boarding tree, before the red is attributed.
+      const owedHeavy = measuring && reds.length && !halted()
+        ? (record.baseline?.commands ?? []).filter((line) => line.from === 'deferred' && !line.portBound && !line.chain
+          && reds.some((red) => foldCommand(red.command) === line.command || (red.chain && foldCommand(red.chain) === line.command)))
+        : [];
+      if (owedHeavy.length) {
+        await this.measureOwedBaseline(phase, owedHeavy.map((line) => line.command), 'heavy', {
+          cwd, text: text!, ...(setupText ? { setupText } : {}), ...(approvals ? { approvals } : {}),
+          ...(limits ? { timeoutFor: limits.timeoutFor } : {}), ...(docsRoot ? { docsRoot, ...(mirrorRoot ? { mirrorRoot } : {}) } : {}),
+          gate: async (command: string, cut?: AbortSignal) => { await finishSeat.gate(command, cut); },
+          ...(passSignal ? { signal: passSignal } : {}),
+        }).finally(() => finishSeat.done());
+      }
+      // A baseline line the machine stopped is no baseline (#479): measured
+      // again, once, on a clean export of the boarding head, before it judges.
+      if (measuring && reds.length && !halted()) {
+        await this.remeasureBaseline(phase, reds, {
+          cwd, text: text!, ...(setupText ? { setupText } : {}), ...(approvals ? { approvals } : {}),
+          ...(limits ? { timeoutFor: limits.timeoutFor } : {}), ...(docsRoot ? { docsRoot, ...(mirrorRoot ? { mirrorRoot } : {}) } : {}),
+          gate: async (command: string, cut?: AbortSignal) => { await finishSeat.gate(command, cut); },
+        }).finally(() => finishSeat.done());
+      }
+      const split = splitReds(reds, record.baseline?.commands);
+      const attributed = measuring && reds.length && !halted()
+        ? await this.attribute(phase, split, ledgerRowsNow, verifiedTree, proofs)
+        : { own: split.own, inherited: split.inherited.map((share): InheritedRed => ({ ...share })) };
+      return { verdict, split, attributed };
+    };
+    let judged = await judge(verification);
+    // The lines a red stopped the pass before (#422): the pass stops only at a
+    // red it calls the phase's own, and attribution can still find that red
+    // another phase's — then every line after it runs (proofs honoured), and
+    // the reds are judged again. No phase reads done over a line nobody ran.
+    for (let round = 0; measuring && round < CONTINUE_ROUNDS; round += 1) {
+      const left = verification.notRun.filter((entry) => entry.reason === CASCADE_SKIP_REASON);
+      if (!left.length || judged.attributed.own.length || judged.verdict.timedOut.length || halted()) break;
+      const texts = new Set(left.map((entry) => entry.text));
+      const lines = extractCommands(text, 'verify', approvals).commands.filter((command) => texts.has(condense(command)));
+      if (!lines.length) break;
+      const stoppedBy = [...verification.ran].reverse().find((row) => !row.ok);
+      const more = await verify(text, { ...passOpts, only: new Set(lines.map(foldCommand)) }).finally(() => finishSeat.done());
+      verification = continuedSummary(verification, more, stoppedBy ? condense(stoppedBy.command) : '');
+      record.verification = withStamps(verification, stamps);
+      if (exported) record.verification.export = exported.export;
+      judged = await judge(verification);
+    }
+    // …and cancelled while the pass went on past a red, or attributed one (#476).
+    if (cancelled()) return this.verifyCancelled(phase, verificationBefore);
+    const { verdict, split, attributed } = judged;
+    for (const entry of verification.continued ?? []) this.record('phase.verify-continued', { after: entry.after, lines: entry.lines }, phase);
     // Nothing below runs a command: the clean checkout and the console's lane
     // end here (`confirm`'s wrapper is the backstop for a pass that throws).
     await this.endVerifyPass(phase);
+    // Reds nothing can tell from the baseline's (#566, #693) — each named no
+    // failing test, and the base red differs whole: ONE card, through the
+    // approval broker. Asked only when nothing else decides the phase: beside
+    // a red of its own it re-opens anyway, beside a cut a person rules on that.
+    if (split.undetermined.length && !attributed.own.length && !verdict.timedOut.length && !halted()) {
+      const answer = await this.askUndetermined(phase, split.undetermined);
+      if (!answer) return false;
+      for (const red of split.undetermined) {
+        const share = { command: red.command, ...(red.chain ? { chain: red.chain } : {}), failures: [] as string[] };
+        if (answer.inherited) attributed.inherited.push({ ...share, by: answer.by });
+        else attributed.own.push(share);
+      }
+    }
     const broke = verdict.broke.filter((row) => attributed.own.some((share) => (share.chain ?? share.command) === row.command));
     // Every red inherited, nothing cut: the phase's own work verified.
     const inheritedOnly = !verification.ok && verdict.broke.length > 0 && !broke.length && !verdict.timedOut.length;
@@ -2678,6 +4302,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
       // Run on a clean checkout, and why (control-tower phase 89) — the verdict says so.
       ...(exported ? { export: exported.export } : {}),
       ...(verification.unproven?.length ? { unproven: verification.unproven } : {}),
+      ...(verification.continued?.length ? { continued: verification.continued } : {}),
     }, phase);
     if (proofs) this.recordProofVerdicts(phase, proofs, verification.ran);
     // A settle holds only for a verdict that closes the phase: anything else
@@ -2739,6 +4364,12 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // check below was skipped, and the phase halted `verify-failed` in the same
     // second. Every verify-failed halt of the measured week was that shape.
     if (measuring) {
+      // The run's unverified-line streaks (N-32): a line three verdicts in a
+      // row left inherited or unproven is told once — journal and Your turn.
+      const at = this.now().toISOString();
+      for (const line of countUnverified(state, phase, at, this.unverifiedReadings(phase, verification, broke), foldCommand)) {
+        this.record('run.verify-inherited-streak', { command: line.command.slice(0, 200), phases: line.phases, first: line.first }, phase);
+      }
       const ledger = verificationsFile(state.root, state.slug);
       if (attributed.inherited.length) {
         record.verification.inherited = attributed.inherited;
@@ -2751,7 +4382,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
       // Under the key a later baseline reuses it by (control-tower phase 105):
       // the environment digest and the directory within the repository.
       const where = verifiedTree
-        ? { env: verifyEnvDigest({ ...(setupText ? { setupText } : {}) }), dir: withinRepo(verifiedTree.top, runCwd) }
+        ? { env: (command: string) => lineEnvDigest(command, setupText), dir: withinRepo(verifiedTree.top, runCwd) }
         : undefined;
       appendLedger(ledger, this.ledgerRows(phase, 'verify', verification.ran, verifiedTree, attributed.own, undefined, where));
       for (const { chain, ran } of members) {
@@ -2809,34 +4440,9 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // Cut by its clock, twice (#95): not a red, never charged — a person's.
     if (verdict.timedOut.length) return this.verifyTimedOut(phase, verification, verdict.timedOut, stamps);
 
-    /* 2. the plan still lints */
-    const lint = readLint(await this.script('validate.sh', [state.slug]));
-    let skipped: SiblingLintSkip | null = null;
-    record.lint = { ok: lint.ok, summary: lint.summary, ...(lint.crashed ? { crashed: true } : {}) };
-    // A reading that PROVED NOTHING is not a verdict, and acting on one is how
-    // a run with nothing wrong with it ended up parked (#17). The engine died
-    // in the allocator, `readLint` called that a failing plan, and this halt
-    // fired after every completed phase of a 71-phase run — each time counting
-    // a consecutive failure and withdrawing the queue, which dequeued the
-    // scoped siblings waiting behind it. Say so in the journal, where it can be
-    // read later, and carry on: the streak, the queue and the phase are
-    // untouched, because nothing has been learned about any of them.
-    if (lint.crashed || lint.timedOut) {
-      this.record('phase.lint-unrun', {
-        why: lint.crashed ? 'crashed' : 'timeout', summary: lint.summary,
-      }, phase);
-    } else if (!lint.ok && (skipped = siblingLintSkip(lint, phase,
-      (sibling) => handoffHalfWritten(state.root, state.slug, sibling)))) {
-      // #225: every problem is a LIVE sibling's handoff still between its
-      // scaffold and its body — that lane's transient state, not this phase's
-      // work, and the sibling's own finish lints it again. Named, never charged.
-      this.record('phase.lint-sibling-skipped', { siblings: skipped.phases, issues: skipped.lines, summary: lint.summary }, phase);
-    } else if (!lint.ok) {
-      record.status = 'failed';
-      this.chargeFailure(phase, 'plan-lint', 'the plan stopped linting');
-      this.halt(`phase ${phase} left the plan failing validate.sh: ${lint.summary}`, phase, 'plan-lint');
-      return false;
-    }
+    /* 2. the plan still lints — and a red is charged to this phase only for
+     * what is this phase's (#487, #510) */
+    if (!await this.postFinishLint(phase)) return false;
 
     /* 3. and only now, a person — for whatever no machine could settle.
      *
@@ -2877,6 +4483,22 @@ export abstract class RunnerAttempt extends RunnerLoop {
       return false;
     }
 
+    // Never done over a line nobody ran (#422): the pass goes on past every red
+    // that is not the phase's own, so a line still skipped behind a red here is
+    // one it could not reach — a person's, never a charge.
+    const unrun = verification.notRun.filter((entry) => entry.reason === CASCADE_SKIP_REASON);
+    if (unrun.length) {
+      record.status = 'parked';
+      record.endedAt = new Date().toISOString();
+      record.note = `${unrun.length} §Verification line(s) never ran — the pass stopped at a red before `
+        + `${unrun.map((entry) => `\`${entry.text}\``).join(', ')}; run them, then Re-check. Not charged.`;
+      this.emit('phase', { phase, status: 'parked', note: record.note });
+      // The RUN parks too, as the unrunnable verdict's does: the board already
+      // reads done, and a parked record in a driving loop would be reconciled
+      // to done on the next tick — the very pass this guard exists to stop.
+      this.park(`phase ${phase} cannot read done: ${unrun.length} of its §Verification line(s) never ran`, phase, 'needs-human');
+      return false;
+    }
     record.status = 'done';
     record.endedAt = new Date().toISOString();
     this.lastDonePhase = phase;
@@ -3005,13 +4627,25 @@ export abstract class RunnerAttempt extends RunnerLoop {
 
     // The phase's OWN regime — plan-wide `off` with a per-phase `- **QA:** on`
     // is the measured shape the plan-wide read missed. Anything unreadable is
-    // a no: this path spends money.
-    let mode = '';
-    try { mode = (await this.engine(['--qa-mode', String(phase)])).stdout.trim(); } catch { return null; }
-    if (!/^on\b/.test(mode)) return null;
-    let verdict = '';
-    try { verdict = (await this.engine(['--qa-result', String(phase)])).stdout.trim().toLowerCase(); } catch { return null; }
-    if (verdict && verdict !== 'pending') return verdict; // a verdict exists — nothing owed, and it is the answer
+    // a no: this path spends money. And a no that SAYS so (steady-console
+    // phase 3, #535): the engine call never throws, so a dead `--qa-result`
+    // came back as `''` — read here as "owed" — and spent a round on a phase
+    // `test-status.md` had held at `pass` for an hour. Both reads go through
+    // their readers now. A regime read that DIED, or a verdict read that gave
+    // none of its five words, is no round, journalled with the read; the
+    // `qa-pending` rung is the backstop it always was. A regime that answered
+    // anything but `on` is simply not owed a verdict.
+    let mode;
+    try {
+      mode = readQaMode(await this.engine(['--qa-mode', String(phase)]));
+    } catch (error) {
+      return this.skipUnreadQa(phase, thrownUnreadable(error, 'phase-graph.sh', '--qa-mode'));
+    }
+    if (mode.unreadable) return this.skipUnreadQa(phase, mode.unreadable);
+    if (mode.mode !== 'on') return null;
+    const first = await this.readQaVerdict(phase);
+    if (first.kind === 'unreadable') return this.skipUnreadQa(phase, first.unreadable);
+    if (qaVerdictGiven(first.verdict)) return first.verdict; // a verdict exists — nothing owed, and it is the answer (#570: `-` is owed)
 
     if (!record.sessionId || isSessionGone(record)) {
       this.record('phase.qa-session-skipped', {
@@ -3031,7 +4665,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // names the session that holds the context, and the qa-pending ladder rung
     // is the capped backstop that reaches it after the thaw — which is what it
     // has always been for anything that escapes this path.
-    const frozen = this.fleetFrozen();
+    const frozen = this.fleetFrozen('paperwork');
     if (frozen) {
       this.record('phase.qa-session-skipped', {
         reason: `the console is frozen${frozen.by ? ` by ${frozen.by}` : ''}, so no verdict session was started`
@@ -3041,12 +4675,44 @@ export abstract class RunnerAttempt extends RunnerLoop {
       return 'pending';
     }
 
+    // Read once more immediately before a round boards (#535), as the recovery
+    // loop reads every round: a verdict recorded in the moments since the
+    // first read — by hand, from another clone — is exactly as real, and a
+    // round on a recorded verdict is the one outcome this path must not have.
+    const again = await this.readQaVerdict(phase);
+    if (again.kind === 'unreadable') return this.skipUnreadQa(phase, again.unreadable);
+    if (qaVerdictGiven(again.verdict)) return again.verdict;
+
     const round = await this.qaRound(phase, {
       // The reviewer's slice — reading and dispatching, not rebuilding — is the
       // QA mode's own caps: a quarter of the phase's dollars, a closeout's turns.
-      name: `${state.slug} p${phase} qa-verdict`,
+      name: laneSessionName(state.slug, phase, 'qa-verdict'),
+      verdictRead: again.verdict,
     });
     return round?.verdict ?? 'pending';
+  }
+
+  /** One `--qa-result` read as a reader must take it (#535): a word of its five, or the read that gave none. */
+  private async readQaVerdict(phase: number): Promise<QaResultRead> {
+    try {
+      return readQaResult(await this.engine(['--qa-result', String(phase)]));
+    } catch (error) {
+      return { kind: 'unreadable', unreadable: thrownUnreadable(error, 'phase-graph.sh', '--qa-result') };
+    }
+  }
+
+  /**
+   * A QA read nobody answered spends nothing (#535): `phase.qa-session-skipped`
+   * with the read, and `null` — the answer `maybeQaVerdict`'s callers already
+   * take for "no verdict here". The `qa-pending` rung chases it later.
+   */
+  private skipUnreadQa(phase: number, unreadable: Unreadable): null {
+    this.record('phase.qa-session-skipped', {
+      reason: `the engine did not answer for ${unreadable.mode || 'a QA read'} on phase ${phase} `
+        + `(${describeUnreadable(unreadable)}) — no round is spent on a verdict nobody read; the qa-pending rung chases it`,
+      unreadable,
+    }, phase);
+    return null;
   }
 
   /**
@@ -3091,6 +4757,12 @@ export abstract class RunnerAttempt extends RunnerLoop {
      * whole premise of that verb is that one does (QA round 2, L5).
      */
     recordedVerdict?: string;
+    /**
+     * The `--qa-result` word this round boarded on — `pending`, or `unreadable`
+     * when the read gave none — so the `phase.qa-session` line tells "owed"
+     * from "nobody read it" (steady-console phase 3, #535).
+     */
+    verdictRead?: string;
   }): Promise<{ verdict: string; round: number; report: string; costUsd: number; turns: number } | null> {
     const state = this.state;
     if (!state) return null;
@@ -3118,15 +4790,23 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // it has no conversation to continue and knows nothing about the plan.
     let prompt = brief;
     const boardFresh = async (): Promise<boolean> => {
-      let boot = '';
-      try { boot = (await this.engine(['--boot-prompt', String(phase)], { ...LOCK_MIRROR_ENV, ...this.issuePolicyEnv(), ...this.briefEnv() })).stdout; } catch { boot = ''; }
-      if (!boot.trim()) {
+      // Through the one boot-prompt reader (steady-console phase 3, #504): a
+      // prompt is stdout of a read that exited 0 and said something.
+      let boot: BootPromptRead;
+      try {
+        boot = readBootPrompt(await this.engine(['--boot-prompt', String(phase)], { ...LOCK_MIRROR_ENV, ...this.issuePolicyEnv(), ...this.briefEnv() }));
+      } catch (error) {
+        boot = { kind: 'unreadable', unreadable: thrownUnreadable(error, 'phase-graph.sh', '--boot-prompt') };
+      }
+      if (boot.kind !== 'ok') {
         this.record('phase.qa-session-skipped', {
-          reason: `the engine produced no boot prompt for phase ${phase}, so no fresh session could be boarded`,
+          reason: `the engine produced no boot prompt for phase ${phase}, so no fresh session could be boarded`
+            + (boot.kind === 'unreadable' ? ` (${describeUnreadable(boot.unreadable)})` : ` (${boot.error})`),
+          ...(boot.kind === 'unreadable' ? { unreadable: boot.unreadable } : {}),
         }, phase);
         return false;
       }
-      prompt = `${boot.trim()}\n\n---\n\n${brief}`;
+      prompt = `${boot.prompt.trim()}\n\n---\n\n${brief}`;
       return true;
     };
     if (opts.fresh) {
@@ -3180,6 +4860,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
       ...(fresh ? { fresh: true } : { sessionId: record.sessionId }),
       round, report, brief,
       ...(opts.verb ? { verb: opts.verb } : {}),
+      ...(opts.verdictRead ? { verdictRead: opts.verdictRead } : {}),
     }, phase);
     // The marker every pane reads: a review is in flight on a phase the board
     // reads done. Cleared in the `finally` below, and by the read-path settle
@@ -3280,8 +4961,10 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const booked = outcome.bookedUsd ?? outcome.costUsd;
     record.turns = (record.turns ?? 0) + outcome.turns;
 
-    let after = '';
-    try { after = (await this.engine(['--qa-result', String(phase)])).stdout.trim().toLowerCase(); } catch { /* recorded below as owed */ }
+    // Through the reader (#535): a read that gave no word is recorded below as
+    // owed — the round has run, so nothing more is spent on it.
+    const afterRead = await this.readQaVerdict(phase);
+    const after = afterRead.kind === 'ok' ? afterRead.verdict : '';
 
     // Re-read the ledger rather than trusting the round we briefed: the reviewer
     // may have recorded under a different number (a hand-run round from another
@@ -3380,13 +5063,15 @@ export abstract class RunnerAttempt extends RunnerLoop {
     if ('refused' in armed) return armed.refused;
     const { state } = armed;
 
-    this.driving = this.runQaRecovery(options).catch((error) => {
+    // Its ending is handed its own promise, as `recover`'s is (#513).
+    const recovery: Promise<void> = this.runQaRecovery(options).catch((error) => {
       log.error('runner.qa-recover.unhandled', { error });
       this.halt(
         `the QA recovery of phase ${phase} could not run: ${(error as Error)?.message ?? String(error)}`,
         phase, 'recovery-failed',
       );
-    }).finally(() => this.disarmRecovery(state));
+    }).finally(() => this.disarmRecovery(state, recovery));
+    this.driving = recovery;
     return state;
   }
 
@@ -3430,10 +5115,12 @@ export abstract class RunnerAttempt extends RunnerLoop {
         // the minutes a round takes is exactly as real as one this loop
         // produced, and re-reviewing a phase somebody has just passed is the
         // one outcome this loop must never have.
-        let verdict = '';
-        try {
-          verdict = (await this.engine(['--qa-result', String(phase)])).stdout.trim().toLowerCase();
-        } catch { /* unreadable: treated as owed, and the round below says so */ }
+        // Through the reader (#535). An unreadable read is still treated as
+        // owed HERE — a person or the qa-pending rung asked for this loop —
+        // and the round's `phase.qa-session` line says `verdictRead:
+        // unreadable`, so a reader can tell it from a verdict that was owed.
+        const read = await this.readQaVerdict(phase);
+        const verdict = read.kind === 'ok' ? read.verdict : '';
         if (releasesGate(verdict)) break;
 
         // A FIX session only exists for `qa-recover`. `qa-rerun` is the review
@@ -3466,10 +5153,11 @@ export abstract class RunnerAttempt extends RunnerLoop {
           // turn allowance rather than a closeout's. A review-only round keeps
           // the closeout cap it has always had (the QA mode's own).
           ...(verb === 'qa-rerun' ? {} : { turns: roundCaps.turns }),
-          name: `${state.slug} p${phase} ${verb}`,
+          name: laneSessionName(state.slug, phase, verb),
           // What the file says right now, read at the top of this round — so a
           // re-review's brief opens with a true sentence.
           ...(verdict ? { recordedVerdict: verdict } : {}),
+          verdictRead: read.kind === 'ok' ? read.verdict : 'unreadable',
           ...(verb === 'qa-recover'
             ? {
               instruction: ({ round: n, report, priorReport }) => qaFixInstruction({
@@ -3507,10 +5195,9 @@ export abstract class RunnerAttempt extends RunnerLoop {
         failures += 1;
       }
 
-      let verdict = '';
-      try {
-        verdict = (await this.engine(['--qa-result', String(phase)])).stdout.trim().toLowerCase();
-      } catch { /* unreadable — reported as exhausted below, which is what it is */ }
+      // Unreadable — reported as exhausted below, which is what it is (#535: through the reader).
+      const closing = await this.readQaVerdict(phase);
+      const verdict = closing.kind === 'ok' ? closing.verdict : '';
       if (releasesGate(verdict)) {
         // The gate is open. Nothing else to settle: the record already carries
         // the rounds, the board releases the dependents on its next read, and
@@ -3845,6 +5532,36 @@ export abstract class RunnerAttempt extends RunnerLoop {
     }
   }
 
+  /**
+   * What a session doing this phase's OWN work loads (steady-console phase 10,
+   * #575) — the one answer the attempt, a resume, the closeout and a repair
+   * spawn with. The boarding's `resolved` answer when the spawn follows one (an
+   * attempt: probed once, named to the model once); else `resolveMcp` here,
+   * once, for this spawn, and a set it degraded is journalled as the boarding
+   * journals one. A `require` park arms nothing — the caller parks
+   * (`parkOnMcp`) or refuses. Else the MCP file, `--strict-mcp-config` alone
+   * when every server asked for was lost, and the plugin set.
+   */
+  protected async sessionLoads(
+    phase: number, chosen: PhaseOptions = this.optionsFor(phase), resolved?: McpResolution,
+  ): Promise<WorkLoads> {
+    const mcp = resolved ?? await this.resolveMcp(phase, chosen);
+    if (mcp.park) return { mcp, park: mcp.park, request: {} };
+    if (!resolved && mcp.degraded.length) {
+      this.record('phase.mcp-degraded', { degraded: mcp.degraded, attached: mcp.usable }, phase);
+    }
+    const mcpConfig = await this.armMcp(phase, chosen, mcp);
+    const pluginSet = this.pluginSetFor(phase, chosen);
+    return {
+      mcp, park: null,
+      request: {
+        ...(mcpConfig ? { mcpConfig } : {}),
+        ...(mcp.strict ? { strictMcp: true as const } : {}),
+        ...(pluginSet ? { pluginSet } : {}),
+      },
+    };
+  }
+
   protected async preflightVerification(phase: number): Promise<string | null> {
     const state = this.state!;
     if (this.deps.verify) return null;
@@ -4036,6 +5753,8 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const state = this.state!;
     const record = phaseRecord(state, phase);
     const failed = broke.map((row) => row.command);
+    // A lane that held its place re-boards its own session first (#677).
+    this.keepPlaceAfterRed(phase);
     record.reopened = { at: this.now().toISOString(), failed, times: (record.reopened?.times ?? 0) + 1 };
     record.status = 'failed';
     record.endedAt = new Date().toISOString();
@@ -4145,6 +5864,17 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const record = phaseRecord(state, phase);
 
     let board = await this.board();
+    // A board read that could not ANSWER is not a board (#522, steady-console
+    // phase 2). Its empty buckets used to fall through to the closeout below —
+    // "no handoff was written" — and a finished session whose handoff read
+    // `complete` was nudged to close out. Read twice more, on the first two
+    // steps of the engine-busy series; a board that still cannot answer
+    // settles the phase on its own terms (`settleUnreadable`).
+    if (board.unreadable || board.timedOut) {
+      const reread = await this.rereadUnreadable(board);
+      board = reread.board;
+      if (board.unreadable || board.timedOut) return this.settleUnreadable(phase, board, reread.reads, declared);
+    }
     if (board.states[phase] === 'done') {
       if (declared && declared.status !== 'complete') {
         // The board wins: whatever the session thought it was waiting on, the
@@ -4212,9 +5942,10 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // resume vehicle never took. The same session carries on under double the
     // cap, a bounded number of times, and this method asks again.
     const spent = last?.mode === 'resume' ? spentCapOf(last) : null;
-    if (spent && last && raises < MAX_ATTEMPTS - 1 && await this.raiseResume(phase, last, spent)) {
-      return this.closed(phase, this.takeOutcome(phase), raises + 1);
-    }
+    const raised = spent && last && raises < MAX_ATTEMPTS - 1 ? await this.raiseResume(phase, last, spent) : false;
+    // The resume parked on its MCP servers before it spawned (#575).
+    if (raised === 'parked') return 'waiting';
+    if (raised) return this.closed(phase, this.takeOutcome(phase), raises + 1);
 
     const attempt = await this.closeout(phase, board.states[phase] ?? 'unknown');
     // The console was frozen, so no closeout session was started — and this
@@ -4253,6 +5984,9 @@ export abstract class RunnerAttempt extends RunnerLoop {
       }, phase);
       return 'frozen';
     }
+    // Parked on its MCP servers before the closeout could spawn (#575): a park
+    // with its errand, never a missing handoff charged to the phase.
+    if (attempt.mcpParked) return 'waiting';
     if (attempt.ran) {
       // The closeout session may have filed an outcome instead of a handoff —
       // the phase-8 shape exactly: "still waiting on the image build". Honor
@@ -4265,6 +5999,12 @@ export abstract class RunnerAttempt extends RunnerLoop {
         if (routed) return routed;
       }
       board = await this.board();
+      // The closeout's own ending, read off a board that answers — or not at all (#522).
+      if (board.unreadable || board.timedOut) {
+        const reread = await this.rereadUnreadable(board);
+        board = reread.board;
+        if (board.unreadable || board.timedOut) return this.settleUnreadable(phase, board, reread.reads, null);
+      }
       if (board.states[phase] === 'done') return 'done';
       if (board.states[phase] === 'stuck') return this.closedBlocked(phase, board, null);
     }
@@ -4321,6 +6061,67 @@ export abstract class RunnerAttempt extends RunnerLoop {
   }
 
   /**
+   * The board `closed()` reads, read up to twice more while it cannot answer —
+   * on the first two steps of the engine-busy series (15 s, then 30 s), never
+   * past a stop or a shutdown — with `reads` counting every read made (#522).
+   */
+  private async rereadUnreadable(board: Board): Promise<{ board: Board; reads: number }> {
+    const series = this.deps.engineBusyBackoffMs ?? ENGINE_BUSY_BACKOFF_MS;
+    let reads = 1;
+    for (const delayMs of series.slice(0, CLOSED_BOARD_REREADS)) {
+      if (!board.unreadable && !board.timedOut) break;
+      if (this.stopRequested || this.shuttingDown || this.abort?.signal.aborted) break;
+      await this.sleep(delayMs);
+      board = await this.board();
+      reads += 1;
+    }
+    return { board, reads };
+  }
+
+  /**
+   * #522 (steady-console phase 2): the board read that decides how a phase's
+   * session ended could not answer — on its first read and on both re-reads.
+   * That says nothing about the phase. No closeout is sent, nothing is charged,
+   * no `no-handoff` halt is written and the run is not paused: the phase
+   * settles `interrupted` with its session kept, `phase.board-unreadable` says
+   * why, and the next board that answers reconciles it — a handoff that reads
+   * `complete` closes it done, anything else resumes the session. A
+   * declaration the session left is journalled (`phase.outcome`, and named
+   * here) and not routed over a board nobody read; the resumed session
+   * declares again. The console's own cut — a stop, a shutdown — is still
+   * RC-6's (`settleCut`), and a recheck re-reads an old ending and changes
+   * nothing.
+   */
+  private settleUnreadable(
+    phase: number, board: Board, reads: number, declared: PhaseOutcome | null,
+  ): 'interrupted' {
+    const state = this.state!;
+    const record = phaseRecord(state, phase);
+    const last = this.rechecking === phase ? undefined : record.lastSession;
+    if (this.stopRequested || this.shuttingDown || this.abort?.signal.aborted
+      || last?.endedBy === 'shutdown' || last?.endedBy === 'stop') {
+      return this.settleCut(phase);
+    }
+    const unreadable = board.unreadable;
+    this.record('phase.board-unreadable', {
+      reads, why: unreadable?.why ?? 'timeout', code: unreadable?.code ?? null, signal: unreadable?.signal ?? null,
+      error: (board.error ?? '').slice(0, 300),
+      ...(declared ? { declared: declared.status } : {}),
+      ...(this.rechecking === phase ? { recheck: true } : {}),
+    }, phase);
+    if (this.rechecking === phase) return 'interrupted';
+    record.status = 'interrupted';
+    record.endedAt = new Date().toISOString();
+    record.resumeSessionId ??= record.sessionId;
+    record.note = `the board could not be read after the session ended (${board.error ?? 'no answer'}) — `
+      + 'the phase is read again, and resumed, when the engine answers';
+    this.unreadAtClose.add(phase);
+    this.emit('phase', { phase, status: record.status });
+    this.persist();
+    return 'interrupted';
+  }
+
+  /**
    * RC-6 (control-tower phase 46, #61): the console ended the phase's session —
    * it shut down, or a person stopped it. That is not a failure to diagnose and
    * not a missing handoff: the phase settles `interrupted` with its session
@@ -4366,7 +6167,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
    */
   private async raiseResume(
     phase: number, last: NonNullable<PhaseRecord['lastSession']>, spent: 'turns' | 'budget',
-  ): Promise<boolean> {
+  ): Promise<boolean | 'parked'> {
     const state = this.state!;
     const record = phaseRecord(state, phase);
     const base = capsFor({
@@ -4387,8 +6188,9 @@ export abstract class RunnerAttempt extends RunnerLoop {
       : `The console raised your turn cap to ${caps.maxTurns.value}: you spent the ${turns.value} turns it gave you mid-work.`;
     const said = await this.resumeWithInstruction(phase,
       `${words} Nothing is wrong with the work — carry on from exactly where you stopped, then close the phase out.`,
-      null, { caps, name: `${state.slug} p${phase} resume` });
+      null, { caps, name: laneSessionName(state.slug, phase, 'resume') });
     if (this.drainTasks(phase)) this.persist();
+    if (said && typeof said === 'object' && 'parked' in said) return 'parked';
     return said === null;
   }
 
@@ -4479,13 +6281,23 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // one word, for all six. No cooldown here: the supervised path reads one
     // file per attempt by construction. The refusal is a person's: the count is
     // the operator's Retry to clear, and nothing automatic clears it.
-    const charge = chargeDeclaration(record, declared.status, { now: Date.now() });
-    if (charge.verdict !== 'act') {
-      this.record(DECLARATION_REFUSED_EVENT, {
-        status: charge.status, why: 'cap', count: charge.count, max: charge.max, refused: charge.refused,
-        reason: declared.reason ?? null, by: 'session',
-      }, phase);
-      return this.refuseDeclaredWord(phase, record, state, charge);
+    //
+    // …save the one word the console itself asked for (#539): the context
+    // wrap-up's `partial`, from the session the steer reached, is acted on
+    // and not counted — charging it walked the session into a refusal the
+    // console caused.
+    const asked = consoleAskedDeclaration(record, declared.status, { reason: declared.reason, sessionId: declared.session_id });
+    if (asked) {
+      this.record(DECLARATION_UNCOUNTED_EVENT, { status: declared.status, why: 'console-asked', sessionId: asked }, phase);
+    } else {
+      const charge = chargeDeclaration(record, declared.status, { now: Date.now() });
+      if (charge.verdict !== 'act') {
+        this.record(DECLARATION_REFUSED_EVENT, {
+          status: charge.status, why: 'cap', count: charge.count, max: charge.max, refused: charge.refused,
+          reason: declared.reason ?? null, by: 'session',
+        }, phase);
+        return this.refuseDeclaredWord(phase, record, state, charge);
+      }
     }
     // A NEW declaration supersedes the last one — the first of
     // `consumeDeclaration`'s licences, and the only one that is about the
@@ -4534,16 +6346,19 @@ export abstract class RunnerAttempt extends RunnerLoop {
         }
         if (lockRef) {
           // Not a defect: a foreign lock the session correctly refused to
-          // force. Back to the queue — admission waits on the holder with the
-          // same wake sources as any lock conflict.
-          record.status = 'pending';
-          record.note = declared.reason ?? `blocked on ${lockRef}`;
-          record.lockWaitSince ??= new Date().toISOString();
+          // force — and its own word names the lock it waits for. It PARKS on
+          // that watch, the runner's `poll-park` (steady-console phase 8, #552):
+          // the watch clock polls `lock:` refs through `lockFree`, the landing
+          // resumes THIS session (`resumeSessionId`), and the declared clock and
+          // the wait budget bound it, as they bound a `waiting-external` wait.
+          // It used to go back to the queue `pending`, where admission — rightly
+          // — carved past a holder on another branch and tree, and a FRESH
+          // session boarded onto the same block 28 s later, a boot spent.
           this.record('phase.outcome-lock-blocked', {
-            reason: declared.reason ?? null, watch: declared.watch,
+            reason: declared.reason ?? null, watch: declared.watch, parked: 'poll-park',
             ...(clock ? { resumeAfter: clock.until, requested: clock.requested, capped: clock.capped } : {}),
           }, phase);
-          this.emit('phase', { phase, status: 'pending', note: record.note });
+          if (!this.parkWaiting(phase, declared, { ...(budget ? { budget } : {}), blocked: true })) return 'halted';
           return 'waiting';
         }
         // The declaration is evidence for the situation — its reason and
@@ -4746,8 +6561,15 @@ export abstract class RunnerAttempt extends RunnerLoop {
           sessionId: record.sessionId,
         });
         // Any partial keeps its lane while its WIP sits in a shared tree
-        // (#354), not only the wrap-up the console asked for.
-        if (climbed) await this.keepLaneIfOwed(phase, record, declared.reason ?? 'partial', record.boardingHint?.at);
+        // (#354), not only the wrap-up the console asked for — and a context
+        // or budget partial keeps it whatever the tree reads, the climbed one
+        // as much as the one the notice asked for (steady-console phase 14,
+        // #451): its resume outranks an intersecting sibling.
+        if (climbed) {
+          await this.keepLaneIfOwed(phase, record, declared.reason ?? 'partial', record.boardingHint?.at, undefined, {
+            wrapup: declared.reason === 'context' || declared.reason === 'budget',
+          });
+        }
         this.record('phase.outcome-partial', { reason: declared.reason ?? null, climbed }, phase);
         // Climbed: pending + hint, boards next tick. Not climbed: the ladder
         // parked it with an errand (or deferred it as failed); either way the
@@ -4783,9 +6605,16 @@ export abstract class RunnerAttempt extends RunnerLoop {
     const state = this.state!;
     const record = phaseRecord(state, phase);
     if (this.abort?.signal.aborted || this.stopRequested) return;
-    // One console pass per phase at a time: a baseline still measuring beside
-    // the session that just wrapped up finishes first (control-tower phase 105).
-    await this.awaitBaseline(phase);
+    // A session the phase left lingering is ended (#503). A baseline still
+    // measuring beside the session that just wrapped up goes ON (steady-console
+    // phase 20, #430): the gate reads the WIP at HEAD on its own checkout,
+    // the baseline the boarding head on its export — they share no tree, so
+    // the gate never waits for it, and the next attempt boards behind the gate
+    // alone. The verdict is what awaits the baseline, since it compares
+    // against it.
+    await this.endLingering(phase, 'verification');
+    const besideBaseline = this.baselines.has(phase);
+    const beside = besideBaseline ? { besideBaseline: true } : {};
     const text = await this.deps.verificationText(state.slug, phase);
     const approvals = this.verifyApprovalsFor(phase);
     const commands = extractCommands(text, 'verify', approvals).commands;
@@ -4796,13 +6625,14 @@ export abstract class RunnerAttempt extends RunnerLoop {
     if (!gate.lines.length || !sha) {
       this.record('phase.wip-gate', {
         sha, skipped: !sha ? 'git could not name the commit' : 'no line of this phase\'s §Verification is measured fast',
-        lines: 0,
+        lines: 0, ...beside,
       }, phase);
       return;
     }
     // The COMMITTED WIP is what siblings build on; anything uncommitted is set aside.
     const dirty = await uncommittedPaths(cwd).catch(() => null);
-    const made = dirty?.paths.some((entry) => !isPaperwork(entry.path)) ? await exportCheckout(dirty.top, sha).catch(() => null) : null;
+    const shape = dirty?.paths.some((entry) => !isPaperwork(entry.path)) ? await this.exportShape(phase, dirty.top, cwd) : null;
+    const made = shape && !('refused' in shape) ? await exportCheckout(dirty!.top, sha, shape).catch(() => null) : null;
     const checkout = made && !('refused' in made) ? made : null;
     const runCwd = checkout ? join(checkout.dir, withinRepo(dirty!.top, cwd)) : cwd;
     const startedAt = this.now().toISOString();
@@ -4816,11 +6646,15 @@ export abstract class RunnerAttempt extends RunnerLoop {
         preflightSkip: this.verifyEnv().preflightSkip,
         timeoutMs: FAST_GATE_BUDGET_MS, timeoutFor: (command) => gate.limitMs[foldCommand(command)] ?? FAST_GATE_BUDGET_MS,
         signal: this.abort?.signal ?? undefined,
-        onStart: (command, index, total) => this.noteVerifying(phase, 'wip-gate', { command, index, total }, { startedAt, exported: Boolean(checkout) }),
+        onStart: (command, index, total) => this.noteVerifying(phase, 'wip-gate', { command, index, total }, {
+          startedAt, exported: Boolean(checkout), limit: RunnerAttempt.gateLimitOf(gate.limitMs, command),
+        }),
+        onChild: (pid) => this.noteVerifyingChild(phase, pid, 'wip-gate'),
       });
       ran = RunnerAttempt.finalRows(summary.ran).filter((row) => !row.proven);
     } finally {
-      this.noteVerifying(phase, null);
+      // Its OWN entry ends, and the baseline's line is the lane's again (#430).
+      this.noteVerifying(phase, null, undefined, { only: 'wip-gate' });
       await checkout?.remove().catch(() => {});
     }
     if (this.abort?.signal.aborted || this.stopRequested) return;
@@ -4830,7 +6664,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
       const was = record.wipRed?.sha;
       delete record.wipRed;
       this.record('phase.wip-gate', {
-        sha, ok: true, lines: ran.length, ms, ...(checkout ? { exported: true } : {}), ...(was ? { cleared: was } : {}),
+        sha, ok: true, lines: ran.length, ms, ...(checkout ? { exported: true } : {}), ...(was ? { cleared: was } : {}), ...beside,
       }, phase);
       return;
     }
@@ -4839,7 +6673,8 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // one — git dates are whole seconds, so the clock also counts a commit made
     // in the second the phase boarded (WU-1 flaked on it, phase 89).
     const repo = dirty?.top ?? cwd;
-    const baseHead = record.baseline?.head;
+    // Its boarding head — the baseline's, or the one still measuring beside (#430).
+    const baseHead = record.baseline?.head ?? this.baselineJobs.get(phase)?.base?.head ?? undefined;
     const since = record.attemptWindows?.[0]?.startedAt ?? record.attemptStartedAt ?? record.startedAt;
     const files = (baseHead ? await filesCommittedBetween(repo, baseHead, sha).catch(() => null) : null)
       ?? (since ? await filesCommittedSince(repo, since, sha).catch(() => null) : null);
@@ -4851,7 +6686,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
     record.wipRed = wip;
     this.record('phase.wip-gate', {
       sha, ok: false, lines: ran.length, ms, red: wip.lines, ...(wip.files ? { files: wip.files } : {}),
-      ...(checkout ? { exported: true } : {}),
+      ...(checkout ? { exported: true } : {}), ...beside,
     }, phase);
   }
 
@@ -4866,7 +6701,37 @@ export abstract class RunnerAttempt extends RunnerLoop {
    * off`, the run stopping) — journalled `phase.fast-gate` either way but the
    * last. The caller (`Service.decideStop`) blocks at most once per session.
    */
-  async stopGate(phase: number): Promise<{ command: string; failures: string[] }[] | null> {
+  /**
+   * A person ran this line green in the terminal (steady-console phase 17,
+   * N-32, #517): the live run's streak for it ends, and so does its heads-up.
+   */
+  settleUnverifiedLine(command: string, persist = true): void {
+    if (this.state && settleUnverified(this.state, command, foldCommand) && persist) this.persist();
+  }
+
+  /**
+   * The tree the fast gate judges for `phase` (steady-console phase 24, #501): `workingTreeOf`
+   * every repository mounted in its verification cwd (`auditTreesOf` — a mirror's submodules
+   * included, so an uncommitted edit inside one moves it), joined — or null when any could not be
+   * named, and the gate runs. The Stop hook runs no green gate twice on the same answer.
+   */
+  async fastGateTree(phase: number): Promise<string | null> {
+    if (!this.state) return null;
+    try {
+      const cwd = await this.verifyCwd(phase);
+      const trees: string[] = [];
+      for (const repo of auditTreesOf(cwd)) {
+        const tree = await workingTreeOf(repo).catch(() => null);
+        if (!tree) return null;
+        trees.push(tree.tree);
+      }
+      return trees.length ? trees.join(':') : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async stopGate(phase: number): Promise<{ command: string; failures: string[]; unrecorded?: true }[] | null> {
     const state = this.state;
     if (!state || this.abort?.signal.aborted || this.stopRequested) return null;
     if (!this.fastGateOn(phase)) {
@@ -4892,18 +6757,66 @@ export abstract class RunnerAttempt extends RunnerLoop {
         preflightSkip: this.verifyEnv().preflightSkip,
         timeoutMs: FAST_GATE_BUDGET_MS, timeoutFor: (command) => gate.limitMs[foldCommand(command)] ?? FAST_GATE_BUDGET_MS,
         signal: this.abort?.signal ?? undefined,
-        onStart: (command, index, total) => this.noteVerifying(phase, 'fast-gate', { command, index, total }, { startedAt }),
+        onStart: (command, index, total) => this.noteVerifying(phase, 'fast-gate', { command, index, total }, {
+          startedAt, limit: RunnerAttempt.gateLimitOf(gate.limitMs, command),
+        }),
+        onChild: (pid) => this.noteVerifyingChild(phase, pid),
       });
       ran = RunnerAttempt.finalRows(summary.ran).filter((row) => !row.proven);
     } finally {
       this.noteVerifying(phase, null);
     }
     if (this.abort?.signal.aborted || this.stopRequested) return null;
-    const red = ran.filter((row) => !row.ok && !row.timedOut && !row.environment)
-      .map((row) => ({ command: foldCommand(row.command), failures: (row.failures ?? []).slice(0, 20) }));
+    // A red its recorded baseline already had is not the session's to fix
+    // (steady-console phase 17, #686): the gate holds only on the rest — the
+    // same split the verdict makes. A line the baseline has not recorded yet
+    // still holds, and the refusal says how to answer a red that was there first.
+    const baseline = phaseRecord(state, phase).baseline?.commands;
+    const recorded = (command: string): boolean => Boolean(baseline?.some((line) => !line.chain && line.command === foldCommand(command)));
+    const reds = ran.filter((row) => !row.ok && !row.timedOut && !row.environment);
+    const inherited = reds.filter((row) => {
+      if (!recorded(row.command)) return false;
+      const split = splitReds([row], baseline);
+      return !split.own.length && !split.undetermined.length;
+    });
+    const red = reds.filter((row) => !inherited.includes(row))
+      .map((row) => ({
+        command: foldCommand(row.command), failures: (row.failures ?? []).slice(0, 20),
+        ...(recorded(row.command) ? {} : { unrecorded: true as const }),
+      }));
     const ms = ran.reduce((sum, row) => sum + row.ms, 0);
-    this.record('phase.fast-gate', { ok: !red.length, lines: ran.length, ms, ...(red.length ? { red } : {}) }, phase);
+    this.record('phase.fast-gate', {
+      ok: !red.length, lines: ran.length, ms, ...(red.length ? { red } : {}),
+      ...(inherited.length ? { inherited: inherited.map((row) => foldCommand(row.command).slice(0, 200)) } : {}),
+    }, phase);
     return red;
+  }
+
+  /**
+   * The Stop hook's handoff lint (steady-console phase 4, #496): before a
+   * session that leaves a handoff lets its turn go, the console runs
+   * `validate.sh <slug> --phase N` — the handoff checks over this phase's own
+   * handoff files, never the whole plan's lint, so another phase's broken
+   * handoff never holds this session. Answers the failing lines (at most 20,
+   * each at most 300 characters), `[]` when the handoff passes, or null when
+   * the check could not run or the run is stopping — journalled
+   * `phase.handoff-lint` every time it ran. The caller (`Service.decideStop`)
+   * holds at most once per session, after `refuseExit` and the fast gate.
+   */
+  async stopHandoffLint(phase: number): Promise<string[] | null> {
+    const state = this.state;
+    if (!state || this.abort?.signal.aborted || this.stopRequested) return null;
+    const lint = readLint(await this.script('validate.sh', [state.slug, '--phase', String(phase)]));
+    if (this.abort?.signal.aborted || this.stopRequested) return null;
+    if (lint.crashed || lint.timedOut) {
+      this.record('phase.handoff-lint', { ok: null, summary: lint.summary, why: lint.crashed ? 'crashed' : 'timeout' }, phase);
+      return null;
+    }
+    const lines = lint.ok ? [] : keptLintLines(lintCharge(lint, phase, () => true).counted);
+    // A red verdict that names no line still holds, by its own words.
+    const failing = !lint.ok && !lines.length ? [lint.summary] : lines;
+    this.record('phase.handoff-lint', { ok: lint.ok, summary: lint.summary, lines: failing }, phase);
+    return failing;
   }
 
   /**
@@ -4975,8 +6888,29 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // stopped by the CLI's ceiling mid-work (control-tower phase 109, #188,
     // BG-3) — consumed here, the brief being its reader.
     lines.push(...this.agentsKilledLines(record));
+    lines.push(...await this.ownJobLines(record));
     if (!lines.length) return '';
     return `\n\nWHAT THE CONSOLE KNOWS ABOUT THIS TREE (read as this phase boarded — control-tower phase 89):\n${lines.join('\n')}\n`;
+  }
+
+  /**
+   * A job the phase's OWN previous session left running in its tree
+   * (steady-console phase 14, #451): what the reaper still sees of that
+   * session, and what the keep recorded that still runs (a keep outlives a
+   * console restart; the reaper's memory does not). "No lane into a tree where
+   * the previous session's process still runs" holds the siblings; the
+   * phase's own resume boards, told the pid and the command, because the job
+   * is its own evidence — so it waits on it instead of starting a second run.
+   */
+  private async ownJobLines(record: PhaseRecord): Promise<string[]> {
+    const reaper = this.deps.reaper ?? sessionReaper;
+    const seen = record.sessionId ? await reaper.liveJobsOf(record.sessionId).catch(() => []) : [];
+    const kept = await reaper.stillRunning(record.keepsLane?.jobs ?? []).catch(() => []);
+    const jobs = [...new Map([...kept, ...seen].map((job) => [job.pid, job])).values()];
+    return jobs.map((job) => `- Your previous session${record.sessionId ? ` (${record.sessionId})` : ''} left a job of its own `
+      + `running in this tree: pid ${job.pid} — \`${job.command}\`${job.startedAt ? `, started ${job.startedAt}` : ''}. `
+      + 'It is your own evidence: do not start a second run of it. Read what it has written so far, and when what you need '
+      + 'is its result, declare `waiting-external` on a file it writes (`--watch cmd:test -f <file>`) rather than waiting inside the turn.');
   }
 
   /** The brief's lines for `record.agentsKilled`, which they consume (control-tower phase 109, #188). */
@@ -5046,7 +6980,11 @@ export abstract class RunnerAttempt extends RunnerLoop {
   protected noteVerifying(
     phase: number, purpose: VerifyingLane['purpose'] | null,
     at?: { command: string; index: number; total: number },
-    opts: { startedAt?: string; exported?: boolean; stage?: 'setup'; only?: VerifyingLane['purpose'] } = {},
+    opts: {
+      startedAt?: string; exported?: boolean; stage?: 'setup'; only?: VerifyingLane['purpose']; attempt?: number;
+      /** The command's own limit and its source (steady-console phase 18, #476). */
+      limit?: { ms: number; source: VerifyLimitSource };
+    } = {},
   ): void {
     const state = this.state;
     if (!state) return;
@@ -5057,33 +6995,65 @@ export abstract class RunnerAttempt extends RunnerLoop {
       // (control-tower phase 105) is not ended by another pass's cleanup.
       if (opts.only && state.verifying[key]!.purpose !== opts.only) return;
       delete state.verifying[key];
-      if (!Object.keys(state.verifying).length) delete state.verifying;
+      // A pass that ran BESIDE the baseline ends (the WIP gate, steady-console
+      // phase 20, #430): the baseline's line, kept aside, is the lane's again.
+      const back = opts.only && opts.only !== 'baseline' && this.baselines.has(phase) ? this.baselineNow.get(phase) : undefined;
+      if (back) state.verifying[key] = back;
+      else if (!Object.keys(state.verifying).length) delete state.verifying;
     } else {
       const now = this.now().toISOString();
-      (state.verifying ??= {})[key] = {
+      // The clock outside this machine a verdict's command waits on — the one
+      // case a hang is the plan's to fix, behind a gate (#476).
+      const externalWait = purpose === 'verify' ? inTurnWait(at.command, this.verifyEnv()) : null;
+      const held = state.verifying?.[key];
+      const entry: VerifyingLane = {
         phase, purpose, command: at.command.replace(/\s+/g, ' ').trim().slice(0, 200), index: at.index + 1, total: at.total,
-        startedAt: opts.startedAt ?? state.verifying[key]?.startedAt ?? now, commandStartedAt: now,
-        ...(opts.exported ? { exported: true } : {}), pid: process.pid,
+        startedAt: opts.startedAt ?? held?.startedAt ?? now, commandStartedAt: now,
+        ...(opts.exported ? { exported: true } : {}),
+        // The command's pid is written when its process is up
+        // (`noteVerifyingChild`); until then it waits, and says since when.
+        consolePid: process.pid, queuedSince: now,
+        ...(opts.limit ? { limitMs: opts.limit.ms, limitSource: opts.limit.source } : {}),
+        ...(externalWait ? { externalWait: externalWait.slice(0, 200) } : {}),
         ...(opts.stage ? { stage: opts.stage } : {}),
+        // A retry is a new run of the line: its clock starts again (#657, #476).
+        ...(opts.attempt && opts.attempt > 1 ? { attempt: opts.attempt } : {}),
       };
+      if (purpose === 'baseline') this.baselineNow.set(phase, entry);
+      // A baseline beside the session never takes the lane from a pass that
+      // holds it — the wrap-up's WIP gate (#430): its line waits aside, and
+      // is written back when that pass ends.
+      if (purpose !== 'baseline' || !held || held.purpose === 'baseline') (state.verifying ??= {})[key] = entry;
     }
     this.persist();
     this.emit('run', { state });
   }
 
   /**
-   * The command a pass is running has its process (control-tower phase 105,
-   * #173): recorded on the lane's entry as `(pid, procStartedAt)`, so a reader
+   * The command a pass is running has its process: its pid is the entry's
+   * `pid`, and its clock starts again now — a seat it waited for is not time
+   * it ran (steady-console phase 18, #476). For a baseline it is recorded as
+   * `(pid, procStartedAt)` too (control-tower phase 105, #173), so a reader
    * that does not know this run is live reads a lane in its Setup or its
    * baseline as the work in flight it is (`laneInFlight`).
    */
-  protected noteVerifyingChild(phase: number, pid: number): void {
-    const check = this.state?.verifying?.[String(phase)];
+  protected noteVerifyingChild(phase: number, pid: number, purpose?: VerifyingLane['purpose']): void {
+    const held = this.state?.verifying?.[String(phase)];
+    // Another pass holds the lane (steady-console phase 20, #430): the
+    // process is written to its own pass's entry — the baseline's, kept aside
+    // — never to the holder's.
+    const check = purpose && held && held.purpose !== purpose
+      ? (purpose === 'baseline' ? this.baselineNow.get(phase) : undefined)
+      : held;
     if (!check) return;
+    check.pid = pid;
+    check.commandStartedAt = this.now().toISOString();
+    delete check.queuedSince;
     // The WALL clock, never the runner's (a test's) — it is compared with the
     // kernel's start time for the pid, exactly as a session's is.
-    check.child = { pid, procStartedAt: new Date().toISOString() };
+    if (check.purpose === 'baseline') check.child = { pid, procStartedAt: new Date().toISOString() };
     this.persist();
+    this.emit('run', { state: this.state! });
   }
 
   /**
@@ -5108,28 +7078,90 @@ export abstract class RunnerAttempt extends RunnerLoop {
 
   /**
    * The lane holder (one-pool phase 21, #354 #295): a phase that leaves the
-   * shared tree holding something of its own — its uncommitted WIP, or a
-   * detached job of its own measuring that tree (a `waiting-external` whose
-   * watch is a `cmd:` probe) — KEEPS its lane until it boards again. Every
-   * `partial`, not only the wrap-up the console asked for (#354: a context
-   * partial that climbed the ladder kept nothing, and a sibling of the same
-   * run boarded into its 16 uncommitted files), and every such wait (#295: a
-   * sibling edited the tree a detached verify was testing). A lane with its own
-   * worktree keeps nothing: no sibling boards into it. The drive loop holds a
-   * kept lane's scope against every sibling in the same tree while the phase
-   * is resumable (`run.lane-held`), and boarding spends it.
+   * shared tree holding something of its own KEEPS its lane until it boards
+   * again. Every `partial`, not only the wrap-up the console asked for (#354:
+   * a context partial that climbed the ladder kept nothing, and a sibling of
+   * the same run boarded into its 16 uncommitted files), and every wait on a
+   * job of its own (#295: a sibling edited the tree a detached verify was
+   * testing). A lane with its own worktree keeps nothing: no sibling boards
+   * into it. The drive loop holds a kept lane's scope against every sibling in
+   * the same tree while the phase is resumable (`run.lane-held`), and
+   * boarding spends it.
+   *
+   * Since steady-console phase 14 (#469 #451) a keep stands on FACTS, read
+   * from the tree, the reaper's record and the clock — never from a ref's
+   * text — and records which: `paths`, its own uncommitted files
+   * (`ownUncommittedShared`); `jobs`, the processes its last session left
+   * running (`liveJobsOf`); `probed`, a file a `cmd:` probe names, or a
+   * sibling of the probed stem, written inside one of its session windows. A
+   * `cmd:` ref with none of the three — a socket, a URL, a probe of the
+   * machine — keeps nothing (#469: a docker-socket ping held a whole run's
+   * tree). A context or budget wrap-up (`wrapup`) keeps whatever the three
+   * read: its resume outranks an intersecting sibling (#451, §Architecture 6).
    */
   private async keepLaneIfOwed(
     phase: number, record: PhaseRecord, reason: string, at = new Date().toISOString(), watch?: readonly string[],
+    opts: { wrapup?: boolean } = {},
   ): Promise<boolean> {
     if (this.lanes.get(phase)?.worktree) return false;
     const paths = await this.ownUncommittedShared(phase).catch(() => 0);
-    const job = (watch ?? []).find((ref) => ref.startsWith('cmd:'));
-    if (!paths && !job) return false;
+    const probes = (watch ?? []).filter((ref) => ref.startsWith('cmd:'));
+    const jobs = await this.liveJobsOfPhase(record, probes);
+    const probed = probes.length ? this.probedInWindows(phase, probes) : [];
+    const wrapup = opts.wrapup === true;
+    if (!paths && !jobs.length && !probed.length && !wrapup) return false;
+    const job = probes[0];
     const sessionId = record.sessionId ?? null;
-    record.keepsLane = { at, reason: job && !paths ? 'detached-verify' : reason, sessionId, paths, ...(job ? { watch: job } : {}) };
-    this.record('phase.lane-kept', { reason: record.keepsLane.reason, paths, sessionId, ...(job ? { watch: job } : {}) }, phase);
+    const kind = job && !paths && !wrapup ? 'detached-verify' : reason;
+    const facts = {
+      ...(job ? { watch: job } : {}), ...(jobs.length ? { jobs } : {}),
+      ...(probed.length ? { probed } : {}), ...(wrapup ? { wrapup: true as const } : {}),
+    };
+    // The checkout it holds, for the item that names it at the budget's end (#475).
+    const tree = await this.verifyCwd(phase).catch(() => null);
+    record.keepsLane = { at, reason: kind, sessionId, paths, ...facts, ...(tree ? { tree } : {}) };
+    this.record('phase.lane-kept', { reason: kind, paths, sessionId, ...facts }, phase);
     return true;
+  }
+
+  /** The jobs the phase's last session left running (#451 #469): the reaper's answer, or none. */
+  private async liveJobsOfPhase(record: PhaseRecord, probes: readonly string[]): Promise<LiveJob[]> {
+    if (!record.sessionId) return [];
+    const reaper = this.deps.reaper ?? sessionReaper;
+    return reaper.liveJobsOf(record.sessionId, probes.length ? probes : undefined).catch(() => []);
+  }
+
+  /**
+   * The files a `cmd:` probe names — each path past the probe's own program,
+   * and every sibling of a probed stem (`vl.log` beside `vl.rc`) — that were
+   * last written inside one of THIS phase's session windows, the last one
+   * open to now (its job may still be writing). Regular files only: a socket
+   * or a device is the machine's, never the session's (#469).
+   */
+  private probedInWindows(phase: number, probes: readonly string[]): string[] {
+    const windows = this.sessionWindows().filter((window) => window.phase === phase);
+    if (!windows.length) return [];
+    const spans = windows.map((window, i) => ({
+      from: Date.parse(window.startedAt) - 1_000,
+      to: i === windows.length - 1 || !window.endedAt ? Infinity : Date.parse(window.endedAt) + 1_000,
+    }));
+    const args = probes.map((ref) => ` ${ref.slice('cmd:'.length).trim().replace(/^\S+/, '')}`);
+    const found = new Set<string>();
+    const written = (path: string): void => {
+      try {
+        const stat = statSync(path);
+        if (stat.isFile() && spans.some((span) => stat.mtimeMs >= span.from && stat.mtimeMs <= span.to)) found.add(path);
+      } catch { /* not there: not written */ }
+    };
+    for (const path of namedByRefs(args).paths) {
+      if (!path.endsWith('.')) { written(path); continue; }
+      const dir = dirname(path);
+      const stem = basename(path);
+      let names: string[] = [];
+      try { names = readdirSync(dir); } catch { /* no directory, no sibling */ }
+      for (const name of names) if (name.startsWith(stem)) written(join(dir, name));
+    }
+    return [...found].sort();
   }
 
   /**
@@ -5189,10 +7221,11 @@ export abstract class RunnerAttempt extends RunnerLoop {
     this.record('phase.resume-automatic', {
       trigger: 'outcome', path: 'wrapup', count: record.wrapupResumes, sessionId, reason, by: 'console',
     }, phase);
-    // Its lane is kept while its own WIP sits uncommitted in a shared tree
-    // (control-tower phase 109, #192): it re-boards before any sibling whose
-    // scope meets it, in the very pass that released it.
-    await this.keepLaneIfOwed(phase, record, reason, hint.at);
+    // Its lane is kept (control-tower phase 109, #192) — since steady-console
+    // phase 14 (#451) whatever the tree reads, its work all committed too: it
+    // re-boards before any sibling whose scope meets it, in the very pass that
+    // released it and the next.
+    await this.keepLaneIfOwed(phase, record, reason, hint.at, undefined, { wrapup: true });
     this.record('phase.outcome-partial', { reason, climbed: false, wrapup: true }, phase);
     this.persist();
     this.emit('phase', { phase, status: record.status, note: record.note });
@@ -5340,7 +7373,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
       phase,
       // `unknown`'s family: a session that keeps declaring one word is a defect
       // report, and `unknown` is the situation whose every rung is an errand.
-      situation: 'unknown:declaration-cap',
+      situation: DECLARATION_CAP_SITUATION,
       at,
       tried: (slot.rungs ?? []).map((r) => `${r.rung}${r.outcome ? ` → ${r.outcome}` : ''}`),
       need: `a person to decide about phase ${phase}: its sessions keep declaring ${charge.status} `
@@ -5612,9 +7645,12 @@ export abstract class RunnerAttempt extends RunnerLoop {
    */
   private async closeout(
     phase: number, boardState: string,
-  ): Promise<{ ran: boolean; frozen?: true; note?: string; worked?: boolean }> {
+  ): Promise<{ ran: boolean; frozen?: true; mcpParked?: true; note?: string; worked?: boolean }> {
     const state = this.state!;
     const record = phaseRecord(state, phase);
+    // A closeout with no child spends nothing (#499); one that spawns is marked
+    // spending again at the door (`spawnSession`).
+    this.markLaneSpending(phase, false);
 
     if (record.closeout) return { ran: false, note: 'a closeout was already attempted for this phase' };
     // A recheck spawns nothing — the operator asked for a look, not a session
@@ -5632,7 +7668,7 @@ export abstract class RunnerAttempt extends RunnerLoop {
     // Deliberately NOT stamped on `record.closeout` — the one-shot marker above
     // is set only by an attempt that actually ran, so this is a genuine DEFER:
     // the phase is still owed its closeout, and a thawed run reaches this again.
-    const frozen = this.fleetFrozen();
+    const frozen = this.fleetFrozen('paperwork');
     if (frozen) {
       return {
         ran: false,
@@ -5653,6 +7689,13 @@ export abstract class RunnerAttempt extends RunnerLoop {
     if (!gate.ok) {
       return { ran: false, worked: true, note: closeoutSkipNote(gate, record.sessionId) };
     }
+    // The phase's own MCP servers and plugin set (#575) — a closeout used to
+    // spawn with neither. Under `require` with a server down it parks here.
+    const loads = await this.sessionLoads(phase);
+    if (loads.park) {
+      this.parkOnMcp(phase, loads.mcp, 'closeout');
+      return { ran: false, worked: true, mcpParked: true, note: loads.park };
+    }
     const started = new Date().toISOString();
     this.record('phase.closeout', { sessionId: record.sessionId, boardState, because: worked.why }, phase);
     this.emit('phase', { phase, status: 'verifying', closeout: true });
@@ -5669,9 +7712,10 @@ export abstract class RunnerAttempt extends RunnerLoop {
         addDirs: this.addDirsFor(phase),
         model: record.model ?? state.model,
         effort: record.effort ?? state.effort,
-        name: `${state.slug} p${phase} closeout`,
+        name: laneSessionName(state.slug, phase, 'closeout'),
         resumeFrom: gate.resume,
         settings: this.settingsPath ?? undefined,
+        ...loads.request,
         permissionProfile: this.profile(),
         partialMessages: this.deps.stream?.partialMessages ?? true,
         subagentText: this.deps.stream?.subagentText ?? true,

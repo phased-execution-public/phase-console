@@ -149,9 +149,16 @@ export const MAX_TIMER_MS = 2 ** 31 - 1;
  */
 export const LIMIT_RESUME_RETRY_MS = 60_000;
 
-/** One live update, with the id a reconnecting client replays from. */
+/**
+ * One live update, with the id a reconnecting client replays from. `data` is
+ * the WIRE form (`api/wire-frames.ts`): a run frame's summary, never a record.
+ */
 export type LiveEvent = { id: number; event: string; data: unknown };
-export type LiveListener = (event: string, data: unknown, id: number) => void;
+/**
+ * In-process listeners receive the event's own `data` — a run frame's whole
+ * record — and, fourth, its wire form, which is what a stream writes.
+ */
+export type LiveListener = (event: string, data: unknown, id: number, wire?: unknown) => void;
 
 /** Enough backlog to cover a browser reconnect, not a history. */
 export const EVENT_BUFFER = 200;
@@ -174,6 +181,12 @@ export type PlanSummary = Omit<PlanStats, 'done' | 'percent'> & {
    * current read timed out (#44): when that read landed, and its age when served.
    */
   boardStale?: { at: number; ageMs: number };
+  /**
+   * The roster's row (steady-console phase 43, #684): no board of this plan was
+   * read yet, and the list did not wait for one — its numbers are unknown, not
+   * 0, and a `boards` tick follows when the read lands.
+   */
+  boardPending?: true;
   issueCounts: { error: number; warning: number; info: number };
   hasHandoffs: boolean;
   /**
@@ -388,7 +401,12 @@ export type PlanDetail = {
   batches: SessionPlan | null;
   /** The sizing model as it reads this plan — the unit, the forecast in sessions, a session's context (phase 59). */
   sizing?: PlanSizing;
-  boardText: string;
+  /**
+   * The terminal's board, only when this revision's is already read
+   * (steady-console phase 6, N-59) — the detail never waits for it; the page
+   * reads it from `GET /api/plans/<slug>/board` when its Source fold opens.
+   */
+  boardText?: string;
   lint: LintResult | null;
   handoffs: {
     phase: number; file: string; title: string; status: string; completed?: string;
@@ -829,6 +847,16 @@ export const INBOX_SOURCES = [
 ];
 
 /**
+ * `run:` events that change nothing a person is asked about (steady-console
+ * phase 6, N-56): a lane's partial transcript and its 3-second progress digest.
+ * Each used to move the inbox's revision, so a live lane rebuilt the inbox —
+ * every plan, every run — about once a second for a memo nobody read. What a
+ * silent or stalled lane raises is read off the record on the inbox's own
+ * clock (`INBOX_MAX_AGE_MS`), and a lane's state moving still says `run:state`.
+ */
+export const INBOX_QUIET_EVENTS: readonly string[] = ['run:stream', 'run:progress'];
+
+/**
  * Why an ask was answered without a person, one sentence per resolution level.
  * The level is real information: "this phase is set to" and "the default" tell
  * an operator two different places to go if they want it otherwise.
@@ -858,6 +886,8 @@ export type PhaseDiagnosis = {
   resumable: boolean;
   note: string | null;
   workingTree: string[];
+  /** Why the working tree could not be read (steady-console phase 7, N-64); absent when it was. */
+  workingTreeUnreadable?: string;
   lock: string | null;
   actions: RecoveryAction[];
   /**
@@ -955,16 +985,71 @@ export function recoveryActions(
   }));
 }
 
-/** `git status --porcelain`, or empty when it cannot be read. */
-export async function gitPorcelain(root: string): Promise<string> {
-  const run = await shell('git', ['status', '--porcelain'], {
-    channel: 'git', intent: 'porcelain', cwd: root, timeout: 15_000,
+/**
+ * A git read, as a caller must take it: the text, or the fact that there was none
+ * (steady-console phase 7, N-64, #642). Phase 2's `Unreadable` shape, for git:
+ * an empty `git status` answers "clean", so a read cut at its ceiling in a
+ * 13 GB worktree that answered `''` told the approval card and the phase report
+ * the tree had no changes: the one thing nobody had observed.
+ */
+export type GitUnreadable = {
+  /** Cut at the ceiling, which the sentence names with its seconds. */
+  timedOut: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  /** The last 2,048 characters of stderr, else of stdout; empty when git said nothing. */
+  stderrTail: string;
+  ms: number;
+  /** `git status`, `git diff`: the first verb after the `-c` options, for the sentence. */
+  what: string;
+};
+export type GitRead = { kind: 'ok'; text: string } | { kind: 'unreadable'; unreadable: GitUnreadable };
+
+/**
+ * The git reads' ceilings, replaceable in one place for the tests (steady-console
+ * phase 7, N-64): a real cut needs a real slow `git`, and a test should not wait
+ * five seconds for one. `null` restores both defaults.
+ */
+const GIT_EVIDENCE_TIMEOUT_MS = 5_000;
+const GIT_PORCELAIN_TIMEOUT_MS = 15_000;
+let gitEvidenceTimeoutOverride: number | null = null;
+export function setGitEvidenceTimeout(ms: number | null): void {
+  gitEvidenceTimeoutOverride = ms;
+}
+
+function gitUnreadableOf(run: Awaited<ReturnType<typeof shell>>, args: readonly string[]): GitUnreadable {
+  const verbs = args.filter((arg, i) => !arg.startsWith('-') && args[i - 1] !== '-c');
+  const said = run.stderr.trim() || run.stdout.trim();
+  return {
+    timedOut: run.timedOut, code: run.code, signal: run.signal,
+    stderrTail: said.slice(-2_048), ms: run.ms, what: `git ${verbs[0] ?? 'read'}`,
+  };
+}
+
+/** The sentence an unreadable git read puts on a card or a report: never empty, always saying why. */
+export function describeGitUnreadable(u: GitUnreadable): string {
+  const lastLine = u.stderrTail.split('\n').map((line) => line.trim()).filter(Boolean).at(-1) ?? '';
+  const how = u.timedOut ? `was cut after ${Math.round(u.ms / 1000)} s`
+    : u.signal ? `died on ${u.signal}`
+      : u.code !== null ? `failed (exit ${u.code})`
+        : 'could not be started';
+  return `\`${u.what}\` ${how}${lastLine ? ` — ${lastLine.slice(0, 300)}` : ''}`;
+}
+
+/**
+ * `git status --porcelain`: the text, or unreadable. A caller that only needs
+ * the lines says `ok ? text : ...` itself; none turns unreadable into clean.
+ */
+export async function gitPorcelain(root: string): Promise<GitRead> {
+  const args = ['status', '--porcelain'];
+  const run = await shell('git', args, {
+    channel: 'git', intent: 'porcelain', cwd: root, timeout: gitEvidenceTimeoutOverride ?? GIT_PORCELAIN_TIMEOUT_MS,
     capture: { keep: 4 * 1024 * 1024, mode: 'head' },
     env: { ...process.env, NO_COLOR: '1', TERM: 'dumb' },
     // A root that is not a repository answers this every time it is asked.
     expectFailure: true,
   });
-  return run.ok ? run.stdout.trim() : '';
+  return run.ok ? { kind: 'ok', text: run.stdout.trim() } : { kind: 'unreadable', unreadable: gitUnreadableOf(run, args) };
 }
 
 /**
@@ -1025,14 +1110,16 @@ export function describeExit(session: SessionInfo): string {
   return `with code ${code}`;
 }
 
-/** Read-only git, for approval evidence. Never fails the request it decorates. */
-export async function gitRead(cwd: string, args: string[]): Promise<string> {
+/** Read-only git, for approval evidence: the text, or unreadable; a failed read is never an empty answer. */
+export async function gitRead(cwd: string, args: string[]): Promise<GitRead> {
   const run = await shell('git', args, {
-    channel: 'git', intent: 'evidence', cwd, timeout: 5_000,
+    channel: 'git', intent: 'evidence', cwd, timeout: gitEvidenceTimeoutOverride ?? GIT_EVIDENCE_TIMEOUT_MS,
     capture: { keep: 1024 * 1024, mode: 'head' },
     expectFailure: true,
   });
-  return run.ok ? run.stdout.trim().slice(0, 4_000) : '';
+  return run.ok
+    ? { kind: 'ok', text: run.stdout.trim().slice(0, 4_000) }
+    : { kind: 'unreadable', unreadable: gitUnreadableOf(run, args) };
 }
 
 /**
@@ -1297,6 +1384,8 @@ export function situationOfHalt(halt: RunState['halt']): string {
     case 'verify-failed': return 'verify-red';
     // A verification its clock cut (#95): a person's judgement, nothing to climb.
     case 'verify-timeout': return 'unknown';
+    // …and one a person cancelled while it ran (#476): theirs, as it was.
+    case 'verify-cancelled': return 'unknown';
     case 'no-handoff': return 'done-unrecorded';
     // The run-level parks LFC-1 named. `plan-deadlocked`'s holder is a phase
     // the board reads done whose verdict is `pending` or `fail`; the per-phase

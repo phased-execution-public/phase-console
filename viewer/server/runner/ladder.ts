@@ -44,6 +44,8 @@ import {
   triedRungKeys,
   untriedRungs,
   rungWasWithdrawn,
+  RUNG_WITHDRAWN_NOTE,
+  TREE_LOCKED_RUNG_NOTE,
   personRetryOwed,
   RUNG_FAILURE_CAUSES,
   MAX_ENV_RETRIES_PER_RUNG,
@@ -64,7 +66,7 @@ import {
  * (control-tower phase 5).
  */
 export {
-  countedRungs, triedRungKeys, untriedRungs, rungWasWithdrawn, personRetryOwed, RUNG_DRIVERS, RUNG_DRIVER_LABELS, VEHICLE_DRIVERS, drivableBy,
+  countedRungs, triedRungKeys, untriedRungs, rungWasWithdrawn, RUNG_WITHDRAWN_NOTE, TREE_LOCKED_RUNG_NOTE, personRetryOwed, RUNG_DRIVERS, RUNG_DRIVER_LABELS, VEHICLE_DRIVERS, drivableBy,
   operatorOnlyTables, RUNG_FAILURE_CAUSES, MAX_ENV_RETRIES_PER_RUNG, endedOnEnvironment, PERSON_SLOT_BY,
   ownerRung, routesToOwner,
 };
@@ -555,10 +557,12 @@ export function settleRung(
   costUsd?: number,
   note?: string,
   cause?: RungCause,
+  /** The run-level halt kind standing when a `withdrawn` settles (N-34). */
+  haltKind?: string | null,
 ): RungRecord | null {
   const open = [...(slot.rungs ?? [])].reverse().find((r) => r.outcome === 'running' || r.outcome == null) ?? null;
   if (!open) return null;
-  return settleRungRecord(slot, open, outcome, costUsd, note, cause);
+  return settleRungRecord(slot, open, outcome, costUsd, note, cause, haltKind);
 }
 
 /**
@@ -576,12 +580,20 @@ export function settleRungRecord(
   note?: string,
   /** Why, when the settler knows better than the default (`merit`) — an outage, a wall. */
   cause?: RungCause,
+  /**
+   * The run-level halt kind that withdrew it (steady-console phase 5, N-34):
+   * stamped on a `withdrawn` record so a streak of withdrawals under one halt
+   * counts (`countedRungs`). Never on a guard's refusal (#514).
+   */
+  haltKind?: string | null,
 ): RungRecord {
   open.outcome = outcome;
   // WHY, on every settlement (control-tower phase 5, #36): a void rung never
-  // ran; a cause an arm stamped before this — the credential wall, the outage
-  // — stands; anything else is a verdict on the remedy.
-  open.cause = outcome === 'withdrawn' ? 'never-ran' : (cause ?? open.cause ?? 'merit');
+  // ran — or a guard refused it before it could (#514); a cause an arm
+  // stamped before this — the credential wall, the outage — stands; anything
+  // else is a verdict on the remedy.
+  open.cause = outcome === 'withdrawn' ? (cause === 'guard' ? 'guard' : 'never-ran') : (cause ?? open.cause ?? 'merit');
+  if (outcome === 'withdrawn' && haltKind && cause !== 'guard') open.haltKind = haltKind;
   if (typeof costUsd === 'number' && Number.isFinite(costUsd)) open.costUsd = (open.costUsd ?? 0) + costUsd;
   if (note) open.note = note;
   if (outcome === 'fixed') { slot.fixed = true; slot.lastOutcome = 'fixed'; delete slot.lastReason; }
@@ -611,7 +623,7 @@ export function settleRungRecord(
  */
 export function rungSettledPayload(record: RungRecord): {
   rung: string; outcome: string; situation: string; params: Rung['params'] | null; costUsd: number;
-  cause?: RungCause; note?: string; turns?: number; endedBy?: string; cardId?: string;
+  cause?: RungCause; note?: string; turns?: number; endedBy?: string; cardId?: string; haltKind?: string;
 } {
   return {
     rung: record.rung,
@@ -624,6 +636,7 @@ export function rungSettledPayload(record: RungRecord): {
     ...(typeof record.turns === 'number' ? { turns: record.turns } : {}),
     ...(record.endedBy ? { endedBy: record.endedBy } : {}),
     ...(record.cardId ? { cardId: record.cardId } : {}),
+    ...(record.haltKind ? { haltKind: record.haltKind } : {}),
   };
 }
 
@@ -694,9 +707,17 @@ export function capErrand(
       ? "for this run in the run's settings, or for every run under Settings ▸ Automation"
       : 'under Settings ▸ Automation')
     + ' — then Continue.'
-    + (replenishes
-      ? ' Retry on this phase also forgives the rungs the environment and the console\'s own restarts cost it.'
-      : ' A Retry of this phase would not lift it: nothing it forgives is what the cap counted.');
+    // A reopened phase whose board reads done (steady-console phase 22, #494)
+    // has two doors of its own, whatever the cap: Re-check re-runs its
+    // §Verification with no session, and Retry boards a fix session in the
+    // person slot, which no rung cap counts. The card used to say Retry would
+    // not lift it — the one door that did.
+    + (key === 'verify-red:reopened'
+      ? ' Or act on the phase itself: Re-check re-runs its §Verification without a session, and Retry boards a '
+        + 'fix session in the person slot, outside the ladder\'s caps.'
+      : replenishes
+        ? ' Retry on this phase also forgives the rungs the environment and the console\'s own restarts cost it.'
+        : ' A Retry of this phase would not lift it: nothing it forgives is what the cap counted.');
   return {
     phase: facts.phase,
     situation: key,
@@ -1300,6 +1321,17 @@ const ASKS: Readonly<Record<string, Ask>> = Object.freeze({
     how: 'Press Retry: the phase boards on the subprocess. If the SDK door keeps failing, set the run\'s spawnBackend to subprocess.',
     title: 'Start the phase on the subprocess',
     steps: ['Press Recover & continue — the phase boards on the subprocess.', 'If the SDK door keeps failing, set the run\'s door to the subprocess.'],
+    check: READS_AGAIN,
+    options: LOOK_AGAIN,
+  },
+  'identity-changed': {
+    need: 'A person\'s choice: the account this run is bound to now signs in as somebody else.',
+    how: 'Continue on the new login, or move the run to the profile of the identity it started on — both are on the run\'s card. Nothing resumes it until one is chosen.',
+    title: 'Choose the login this run continues on',
+    steps: [
+      'Open the run\'s card: it names the identity the run started on and the one its account answers now.',
+      'Continue on the new login, or move the run to the profile of the identity it started on.',
+    ],
     check: READS_AGAIN,
     options: LOOK_AGAIN,
   },

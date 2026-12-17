@@ -46,6 +46,7 @@ import {
   turnCountsOf,
   workSentence,
   type PlanRow,
+  splitHidden,
 } from './model';
 import { BOARD_STATE_UI } from '@shared/status-vocab.js';
 import { describeWord } from '@shared/status-model.js';
@@ -718,5 +719,22 @@ describe('groups, views, totals and the words', () => {
     const many = ['all', 'api', 'billing', 'docs', 'mobile-app'];
     expect(repoLabel(many)).toEqual({ text: 'all, api +3', title: many.join(', ') });
     expect(repoLabel(['hub', 'shop']).text).toBe('hub, shop');
+  });
+});
+
+describe('splitHidden — the plans this console hides (steady-console phase 7, N-33)', () => {
+  it('sets apart the plans the server marked hidden, by slug and name, and keeps the rest in order', () => {
+    const rows = [
+      { slug: 'a', title: 'A' },
+      { slug: 'b', title: 'B plan', hidden: true },
+      { slug: 'c', title: '', hidden: true },
+      { slug: 'd', title: 'D' },
+    ] as unknown as PlanSummaryFull[];
+    const { shown, hidden } = splitHidden(rows);
+    expect(shown.map((s) => s.slug)).toEqual(['a', 'd']);
+    expect(hidden).toEqual([
+      { slug: 'b', title: 'B plan' },
+      { slug: 'c', title: 'c' },
+    ]);
   });
 });

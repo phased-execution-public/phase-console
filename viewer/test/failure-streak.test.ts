@@ -32,7 +32,7 @@ import { join } from 'node:path';
 import { Runner } from '../server/runner/runner.ts';
 import { verificationVerdict, verifyPhase } from '../server/runner/verify.ts';
 import {
-  newRun, phaseRecord, pruneStreak, reconcileRecordsAgainstBoard, resetStreak, streakPhases, streakSentence,
+  newRun, phaseRecord, pruneStreak, reconcileRecordsAgainstBoard, resetStreak, saveRun, streakPhases, streakSentence,
   type PhaseRecord, type RunState, type VerifyRun, type VerifySummary,
 } from '../server/runner/state.ts';
 import { journalFile } from '../server/runner/run-paths.ts';
@@ -646,3 +646,86 @@ test('FS-11: a phase whose §Verification timed out is never a link in the strea
     assert.notEqual(state.halt?.kind, 'failure-streak');
   } finally { h.cleanup(); }
 });
+
+/* ------------------------------------------------------------------ *
+ * FS-12 — a spent streak is a person's (steady-console phase 5, N-36)
+ *
+ * deal-stage-v2, 10-29 → 10-31: the healer's timed park cleared a
+ * failure-streak halt, the run read `waiting`, and its clock proposed a
+ * relaunch the runner refused every five minutes for 30 h (359 refusals).
+ * ------------------------------------------------------------------ */
+
+import { planConvergence, waitHoldWhy } from '../server/converge.ts';
+
+test('FS-12 (N-36): the wait clock holds a spent streak and a press-only halt kind, with the same words for every reader', () => {
+  const run = newRun({ slug: 'demo', root: '/nonexistent' });
+  run.status = 'waiting';
+  run.stoppedBy = 'system';
+  run.waitUntil = new Date(Date.now() - 10 * 60_000).toISOString();
+  run.maxConsecutiveFailures = 2;
+  run.consecutiveFailures = 2;
+  assert.match(waitHoldWhy(run) ?? '', /failure streak is spent \(2 of 2\) — a person's press relaunches it/);
+  run.consecutiveFailures = 1;
+  assert.equal(waitHoldWhy(run), null, 'a streak with room left holds nothing');
+  run.halt = { at: new Date().toISOString(), reason: 'two phases failed in a row', kind: 'failure-streak' };
+  assert.match(waitHoldWhy(run) ?? '', /its failure-streak halt is lifted by a person's press/);
+  run.halt = { at: new Date().toISOString(), reason: 'the login changed', kind: 'identity-changed' };
+  assert.match(waitHoldWhy(run) ?? '', /its identity-changed halt is lifted by a person's press/);
+});
+
+test('FS-13 (N-36): a plan stop on a run whose streak is spent is not relaunched by a clean lint — a person\'s press is', () => {
+  const run = newRun({ slug: 'demo', root: '/nonexistent' });
+  run.status = 'halted';
+  run.stoppedBy = 'system';
+  run.maxConsecutiveFailures = 2;
+  run.consecutiveFailures = 2;
+  run.halt = { at: new Date().toISOString(), reason: 'the plan did not lint', phase: 1, kind: 'plan-lint' };
+  const facts = (trigger: 'timer' | 'button') => ({
+    slug: 'demo', now: Date.now(), trigger, board: { 1: 'done', 2: 'ready' }, runs: [run], live: new Set<string>(),
+    locks: [], prefs: { resumeAtBoot: 'auto' }, pidAlive: () => false,
+    lint: { ok: true, summary: 'VALIDATE OK', timedOut: false, crashed: false },
+  });
+  const byClock = planConvergence(facts('timer') as never);
+  assert.deepEqual(byClock.actions.map((a) => a.kind), ['skip']);
+  assert.match((byClock.actions[0] as { why: string }).why, /lints clean, but the run's failure streak is spent \(2 of 2\)/);
+  const byPress = planConvergence(facts('button') as never);
+  assert.ok(byPress.actions.some((a) => a.kind === 'relaunch'), 'a press relaunches it');
+  // With room left in the streak the clean lint answers the stop, as before.
+  run.consecutiveFailures = 1;
+  assert.ok(planConvergence(facts('timer') as never).actions.some((a) => a.kind === 'relaunch'));
+});
+
+test('FS-14 (N-1, N-36): Runner.start on a spent streak refuses every door that is not a person\'s press, each journalled with its door', async () => {
+  const h = harness([1, 2]);
+  try {
+    const spawned: number[] = [];
+    const stored = newRun({ slug: 'demo', root: h.root });
+    stored.status = 'halted';
+    stored.stoppedBy = 'system';
+    stored.maxConsecutiveFailures = 2;
+    stored.consecutiveFailures = 2;
+    stored.halt = { at: new Date().toISOString(), reason: '2 phases failed in a row', phase: 1, kind: 'failure-streak' };
+    saveRun(stored);
+    const { doorActor } = await import('../server/actor.ts');
+    const doors = [
+      doorActor('converge-heal', { by: 'heal', via: 'timer', origin: 'converge:timer', trigger: 'verify-red', guard: 'ladder:reboard-fresh', counter: 'ladderPerPhaseRungs:1/3' }),
+      doorActor('watch-landed', { by: 'watch', via: 'event', origin: 'watch-clock', trigger: 'landed', guard: 'autoContinueRecovery', counter: 'watchResumes:1' }),
+      doorActor('wait-clock', { by: 'console', via: 'timer', origin: 'resumeOverdueWait:timer', trigger: 'overdue', guard: 'waitClockVerdict', counter: 'one per wait clock' }),
+      doorActor('mcp-require-timeout', { by: 'console', via: 'event', origin: 'mcp-health-clock', trigger: 'healed:srv', guard: 'parked-on-require', counter: 'one per park' }),
+    ];
+    for (const actor of doors) {
+      const runner = new Runner({
+        scriptsDir: h.scriptsDir, verificationText: () => '`true`',
+        spawn: async (req: SpawnReq) => { spawned.push(phaseOf(req)); h.done(phaseOf(req)); return success('s'); },
+      } as never);
+      const back = await runner.start({ slug: 'demo', root: h.root, resumeRunId: stored.id, autonomy: 'keep-going', actor } as never);
+      await runner.wait();
+      assert.equal(back.status, 'halted', `${actor.door} comes back untouched`);
+    }
+    const lines = journal(h.root, stored).filter((line) => line.event === 'run.relaunch-refused');
+    assert.deepEqual(lines.map((line) => [line.data.reason, line.data.door]), doors.map((actor) => ['failure-streak', actor.door]));
+    assert.deepEqual(spawned, [], 'nothing boarded');
+    assert.equal(journal(h.root, stored).filter((line) => line.event === 'run.start').length, 0);
+  } finally { h.cleanup(); }
+});
+

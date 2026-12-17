@@ -78,6 +78,11 @@ export const accountsApi = {
    * from the request.
    */
   accountClearRetired: (id: string) => post<AccountAnswer>(`/api/accounts/${q(id)}/clear-retired`, {}),
+  /** Sign a profile out — the CLI's own `claude auth logout`; the registration stays (steady-console phase 27, #548). */
+  accountSignOut: (id: string) => post<AccountAnswer>(`/api/accounts/${q(id)}/sign-out`, {}),
+  /** Set or clear *Not used here* (steady-console phase 27, N-26). */
+  accountNotUsed: (id: string, notUsed: boolean) =>
+    post<AccountAnswer>(`/api/accounts/${q(id)}/not-used`, { notUsed }),
   /**
    * Ask the API whether the account may run work: ONE declared one-turn session
    * under it, answered when it ends (`--allow-accounts`; 409 while a check of

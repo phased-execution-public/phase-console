@@ -48,3 +48,25 @@ console rewrites only its own `hookify.pe-` files and never touches a rule of yo
 loads hookify reads them, so a person can read the rule instead of hook code. The run's own
 `PreToolUse` hook and its `deny` list enforce the same walls whether or not hookify is installed.
 
+
+## Settings ▸ Automation
+
+The automation knobs that decide what a run does by itself live here:
+
+- **The queue** — `capacityPause`: whether a pause is *suggested* when the machine is loaded (the
+  default) or *never*. The suggestion sits under the load guard's row, and the console says *It only
+  ever suggests this.*
+- **The check** — `ciVerdicts` and `ciRouter`: a plan line marked `# ci: <check>` may take a CI
+  verdict instead of running on this machine. Both are off by default on every console; turning the
+  verdict on is an owner's act. The router is a read-only command run once per marked line with
+  `PE_CI_CHECK`, `PE_CI_COMMAND`, `PE_CI_SHA` and `PE_CI_REPO` set — exit 0 takes CI's verdict, anything
+  else runs the line here. Only a `success` conclusion is green and only `failure` red; anything else
+  runs the line here.
+- **The ladder** — the rung and dollar bounds, and the round of settings a stuck phase is climbed
+  with.
+- **The evaluator's account** — `evaluatorAccount` keeps its door on Settings ▸ Everything, not on
+  Accounts: the account the after-phase evaluator spends (or empty, for the run's pool less the
+  accounts that already did the phase's work).
+
+**Settings ▸ Everything** is where every preference the other pages do not own lives, each drawn with
+the door that changes it.

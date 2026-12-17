@@ -13,8 +13,11 @@
  * takes the server down.
  */
 
-import { appendFileSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { gzip, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
 
 import { STATE_DIR, defaultLogFile } from './config.ts';
 import { count } from './counters.ts';
@@ -58,6 +61,15 @@ export type Entry = {
  * none of them did, and the pair (live + `.1`) is still bounded at ~32 MB.
  */
 export const LOG_MAX_BYTES = Number(process.env.PHASE_CONSOLE_LOG_MAX_BYTES) || 16 * 1024 * 1024;
+/**
+ * How many rotated generations stand behind the live file (steady-console phase 7, N-60).
+ *
+ * `.1` stays PLAIN because two readers open it as text (the debug bundle's slice and retention's
+ * console-log sink); `.2` … `.5` are gzipped, so five generations cost little more disk than two
+ * plain ones did and a day-old line is still on the machine when somebody asks (#638: the
+ * evidence of an OOM was gone in 1.5 days).
+ */
+export const LOG_GENERATIONS = 5;
 /** Enough recent history for the UI to explain a degraded state, not a second log. */
 const RING_SIZE = 200;
 
@@ -117,8 +129,10 @@ function open(): void {
   try {
     mkdirSync(dirname(file), { recursive: true });
     rotateIfLarge();
+    finishLeftoverGeneration();
     try { bytes = statSync(file).size; } catch { bytes = 0; }
     ready = true;
+    announceRotation();
     removeOversizedRelic();
   } catch {
     // An unwritable state directory costs us the file log, not the server.
@@ -135,11 +149,103 @@ function rotateIfLarge(): void {
   }
 }
 
-/** Rename replaces any previous `.1`, so the pair never exceeds ~2 × MAX_BYTES. */
+const gzipAsync = promisify(gzip);
+
+/**
+ * Bumped whenever a rotation has to compress a plain `.2` itself, so that an async job still
+ * holding the same generation notices it was overtaken and discards its work instead of
+ * overwriting `.2.gz` with a copy of a file that has since moved on.
+ */
+let epoch = 0;
+let compression: Promise<void> = Promise.resolve();
+
+/** Resolves once every compression the log has started has finished — for tests, and for nobody else. */
+export function logCompressionSettled(): Promise<void> {
+  return compression;
+}
+
+/**
+ * Compress `<base>.2` into `<base>.2.gz`: gzip into a temp name, rename it into place, and only
+ * then remove the plain file, so a crash at any point leaves either the plain `.2` (compressed at
+ * the next `open()`) or both (the `.gz` is whole, because a rename is atomic).
+ */
+function compressSecond(base: string): void {
+  const mine = epoch;
+  compression = compression.then(async () => {
+    try {
+      const plain2 = `${base}.2`;
+      const gz = `${base}.2.gz`;
+      const packed = await gzipAsync(await readFile(plain2));
+      if (mine !== epoch) return;
+      await writeFile(`${gz}.tmp`, packed);
+      // The swap is checked and synchronous: a rotation runs on this thread,
+      // so nothing can move `.1` onto `.2` between the check and the unlink —
+      // an asynchronous unlink could land on the NEXT generation's `.2`.
+      if (mine !== epoch) { rmSync(`${gz}.tmp`, { force: true }); return; }
+      renameSync(`${gz}.tmp`, gz);
+      rmSync(plain2, { force: true });
+    } catch {
+      /* a vanished `.2` or a full disk costs one generation's compression, never the server */
+    }
+  });
+}
+
+/** A `.2` a crash left plain: compress it now (or, when its `.gz` is already whole, just drop it). */
+function finishLeftoverGeneration(): void {
+  if (!file) return;
+  try {
+    if (!existsSync(`${file}.2`)) return;
+    if (existsSync(`${file}.2.gz`)) rmSync(`${file}.2`, { force: true });
+    else compressSecond(file);
+  } catch { /* nothing to finish */ }
+}
+
+/**
+ * Shift the generations and start a fresh live file whose first line says so.
+ *
+ * Every rename happens here, in the write path, so the order is never racy: `.4.gz` → `.5.gz`
+ * (the old `.5.gz` is the one dropped) … `.2.gz` → `.3.gz`, then `.1` → `.2`. Only the gzip of
+ * `.2` is off the path. A plain `.2` still standing means the previous compression has not
+ * finished (rotations in quick succession): that one is compressed synchronously first, because
+ * renaming `.1` over it would lose a generation, and the async job is told it was overtaken.
+ */
 function rotate(): void {
   if (!file) return;
-  try { renameSync(file, `${file}.1`); } catch { /* a rotation race loses nothing */ }
+  const base = file;
+  for (let n = LOG_GENERATIONS - 1; n >= 2; n -= 1) {
+    try { renameSync(`${base}.${n}.gz`, `${base}.${n + 1}.gz`); } catch { /* that generation does not exist yet */ }
+  }
+  try {
+    if (existsSync(`${base}.2`)) {
+      epoch += 1;
+      // Straight into `.3.gz`: that is where the shift above has just moved the generation `.2` is.
+      writeFileSync(`${base}.3.gz.tmp`, gzipSync(readFileSync(`${base}.2`)));
+      renameSync(`${base}.3.gz.tmp`, `${base}.3.gz`);
+      rmSync(`${base}.2`, { force: true });
+    }
+  } catch { /* a generation that cannot be compressed is replaced below, as before */ }
+  try { renameSync(`${base}.1`, `${base}.2`); } catch { /* no `.1` yet */ }
+  try { renameSync(base, `${base}.1`); } catch { /* a rotation race loses nothing */ }
   bytes = 0;
+  let compressed = 0;
+  for (let n = 2; n <= LOG_GENERATIONS; n += 1) if (existsSync(`${base}.${n}.gz`)) compressed += 1;
+  if (existsSync(`${base}.2`)) compressSecond(base);
+  rotated = { compressed };
+}
+
+/** What the next write announces: set by a rotation, taken by `announceRotation`. */
+let rotated: { compressed: number } | null = null;
+
+/**
+ * The new live file's first line (steady-console phase 7, N-60). Said through `log.info` so it is
+ * counted, ringed and found by the docs parity like any other line; a rotation only RECORDS that
+ * it happened because `open()` rotates before the file is ready, when a write would re-enter it.
+ */
+function announceRotation(): void {
+  const note = rotated;
+  if (!note) return;
+  rotated = null;
+  log.info('log.rotated', { generations: LOG_GENERATIONS, compressed: note.compressed });
 }
 
 /**
@@ -341,7 +447,7 @@ function write(level: Level, event: string, data?: Record<string, unknown>): voi
   open();
   if (!file) return;
   try {
-    if (bytes > LOG_MAX_BYTES) rotate();
+    if (bytes > LOG_MAX_BYTES) { rotate(); announceRotation(); }
     const line = `${JSON.stringify(entry)}\n`;
     appendFileSync(file, line, 'utf8');
     bytes += Buffer.byteLength(line);

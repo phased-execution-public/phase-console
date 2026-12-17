@@ -13,7 +13,7 @@
  *   LR-2  A refresh that timed out is retried — or kept, when the script had
  *         already said the lease moved. Never a stand-down.
  *   LR-3  A crash, a usage error or silence is no verdict, and is retried.
- *   LR-4  Refreshes run outside the 8-slot engine pool that page reads fill.
+ *   LR-4  Refreshes run outside the 8-slot engine pool that reads fill.
  */
 import './state-sandbox.ts';
 
@@ -107,7 +107,7 @@ test('LR-1/2/3: the runner acts on the verdict — stand down only on a refusal,
   assert.match(lost, /code: action\.code, timedOut: action\.timedOut/, 'the stand-down journals the code and timedOut it acted on');
 });
 
-test('LR-4: a refresh runs outside the engine pool that page reads fill', async () => {
+test('LR-4: a refresh runs outside the engine pool that reads fill', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pe-lr-'));
   try {
     const slow = join(dir, 'slow.sh');
@@ -118,8 +118,9 @@ test('LR-4: a refresh runs outside the engine pool that page reads fill', async 
     chmodSync(lock, 0o755);
     const opts = { scriptsDir: dir, root: dir };
 
-    // Nine page reads: eight hold every slot, one queues behind them.
-    const reads = Array.from({ length: 9 }, () => engineRun(opts, 'slow.sh', []));
+    // Nine reads: eight hold every slot, one queues behind them. (Runner class:
+    // page reads hold at most six slots since steady-console phase 6, N-59.)
+    const reads = Array.from({ length: 9 }, () => engineRun(opts, 'slow.sh', [], undefined, { class: 'runner' }));
     assert.equal(engineQueue().active, 8, 'the pool is full');
     assert.equal(engineQueue().queued, 1);
 

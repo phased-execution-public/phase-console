@@ -181,6 +181,17 @@ export type Entitlement = {
 export type EntitlementView = Entitlement & {
   /** Which record answered: the credential's own row, or its organisation's. */
   via: 'credential' | 'org' | 'none';
+  /**
+   * `suspect` only: ISO — when the contradiction will have stood for
+   * `SUSPECT_CLEAR_MS` (#541). The first good read from then on clears it; a
+   * check the API takes, or a spend, clears it sooner.
+   */
+  clearsAt?: string;
+  /**
+   * The quarantine the breaker put on the credential after its refusals (measured-console phase 24),
+   * when one stands — the view carries it so an item and the standing can say so (steady-console phase 27).
+   */
+  quarantine?: { at: string; strikes: number; reason: string };
 };
 
 export type LearnedCredential = {
@@ -306,6 +317,8 @@ function narrowEvidence(e: Record<string, unknown>): RetirementEvidence {
   return {
     source: e.source === 'api' ? 'api' : 'text',
     matched: typeof e.matched === 'string' ? e.matched.slice(0, 200) : '',
+    // The API's own sentence beside the kind (#455) — `EVIDENCE_SAID_MAX`.
+    ...(typeof e.said === 'string' && e.said ? { said: e.said.slice(0, 300) } : {}),
     ...(typeof e.session === 'string' ? { session: e.session } : {}),
     ...(typeof e.phase === 'number' ? { phase: e.phase } : {}),
     ...(typeof e.slug === 'string' ? { slug: e.slug } : {}),
@@ -475,7 +488,7 @@ export class LearnedAccounts {
     const row = data.credentials[fingerprint];
     const org = orgId ?? row?.orgId;
     const orgWord = org ? data.orgs[org]?.entitlement : undefined;
-    if (orgWord?.state === 'retired' || orgWord?.state === 'suspect') return { ...orgWord, via: 'org' };
+    if (orgWord?.state === 'retired' || orgWord?.state === 'suspect') return { ...orgWord, ...clearsOf(orgWord), via: 'org' };
     if (!row) return { state: 'unknown', via: 'none' };
     const own = row.entitlement;
     if (own.state === 'cooling') {
@@ -484,7 +497,7 @@ export class LearnedAccounts {
         return { state: 'entitled', at: own.at, reason: 'the cool-down has passed', via: 'credential' };
       }
     }
-    return { ...own, via: 'credential' };
+    return { ...own, ...clearsOf(own), via: 'credential' };
   }
 
   /** The name a removed registration was known by, if this store ever saw one for `label`. */
@@ -706,22 +719,33 @@ export class LearnedAccounts {
    * retirement asked — a `suspect` is cleared, and an `unknown` is proved.
    * Its organisation's classifier word goes the same way. A retirement a
    * person or a refused check wrote is not the classifier's and is untouched.
-   * Answers the move, or null when nothing moved.
+   * Answers the move of the word this credential SHOWS, or null when that
+   * did not move.
+   *
+   * What is written and what is answered are two questions. The word that
+   * shows can read `retired` before and after while the store changed under
+   * it: the organisation's classifier word cleared from over a login a person
+   * retired. The write was once made only when the shown word moved, so that
+   * clearance was computed, logged and thrown away — and every other login of
+   * the organisation stayed out with it.
    */
   noteProof(
     fingerprint: string, proof: { at: string; by: LeaveBy; reason: string }, label?: string,
   ): { from: EntitlementState; to: EntitlementState } | null {
-    return this.withLock((data) => {
+    const moved = this.withLock((data) => {
       const row = this.row(data, fingerprint, label);
       const from = this.viewOf(data, fingerprint, row.orgId).state;
-      this.demote(data, row, proof);
-      this.settleSuspect(data, row, proof, 0);
+      const demoted = this.demote(data, row, proof);
+      const settled = this.settleSuspect(data, row, proof, 0);
+      let proved = false;
       if (row.entitlement.state === 'unknown') {
         row.entitlement = { state: 'entitled', at: proof.at, by: proof.by, reason: proof.reason };
+        proved = true;
       }
-      const to = this.viewOf(data, fingerprint, row.orgId).state;
-      return from === to ? null : { from, to };
+      if (!demoted && !settled && !proved) return null;
+      return { from, to: this.viewOf(data, fingerprint, row.orgId).state };
     });
+    return moved && moved.from !== moved.to ? moved : null;
   }
 
   /**
@@ -1044,6 +1068,12 @@ export const ENTITLEMENT_ORDER: readonly EntitlementState[] = ENTITLEMENT_STATES
 function contradicts(word: Entitlement | undefined, atIso: string): boolean {
   return word?.state === 'retired' && word.by === 'classifier'
     && Date.parse(atIso) > Date.parse(word.at ?? '');
+}
+
+/** When a `suspect` clears by itself: its own time plus the suspect clock. Nothing for any other word. */
+function clearsOf(word: Entitlement): { clearsAt?: string } {
+  const at = word.state === 'suspect' ? Date.parse(word.at ?? '') : NaN;
+  return Number.isFinite(at) ? { clearsAt: new Date(at + SUSPECT_CLEAR_MS).toISOString() } : {};
 }
 
 /** The `suspect` a contradicted retirement becomes — the retirement kept inside it. */

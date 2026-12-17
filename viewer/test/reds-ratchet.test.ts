@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 import { KNOWN_REDS, judgeReds, readKnownReds } from '../scripts/reds-ratchet.mjs';
 import { isExpired, parseQuarantine, quarantinedPaths, QUARANTINE_SUITES } from '../shared/quarantine-model.js';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const VIEWER = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ROOT = join(VIEWER, '..');
@@ -58,7 +59,7 @@ test('RR-3: the CLI gate fails a stage log naming a red it does not know', () =>
 test('RR-4: known-reds.json is well-formed — every red names its stage, its issue and its day', () => {
   const { reds } = readKnownReds(KNOWN_REDS);
   assert.ok(Array.isArray(reds));
-  const stages = spawnSync('bash', [join(ROOT, 'scripts', 'gates.sh'), '--list'], { encoding: 'utf8' }).stdout.split('\n');
+  const stages = spawnSync(vettedBash(), [join(ROOT, 'scripts', 'gates.sh'), '--list'], { encoding: 'utf8' }).stdout.split('\n');
   for (const red of reds) assert.ok(stages.includes(red.stage), `${red.id}: ${red.stage} is not a gate stage`);
   assert.equal(JSON.parse(readFileSync(KNOWN_REDS, 'utf8')).reds.length, reds.length);
 });
@@ -81,6 +82,6 @@ test('QR-2: the shipped quarantine.env parses, and the TS reader agrees with bas
   const file = join(ROOT, 'scripts', 'quarantine.env');
   const rows = parseQuarantine(readFileSync(file, 'utf8'));
   for (const row of rows) assert.equal(row.problem, undefined, `${row.id}: ${row.problem}`);
-  const bash = spawnSync('bash', ['-c', `. '${file}'; printf '%s' "$QUARANTINE_ROWS"`], { encoding: 'utf8' });
+  const bash = spawnSync(vettedBash(), ['-c', `. '${file}'; printf '%s' "$QUARANTINE_ROWS"`], { encoding: 'utf8' });
   assert.equal(bash.stdout.split('\n').filter((line) => line.trim()).length, rows.length);
 });

@@ -1,0 +1,84 @@
+
+Running 3 tests using 1 worker
+
+  ✘  1 [chromium] › tests/checkout.spec.ts:2:5 › shows the basket total (2ms)
+  ✘  2 [chromium] › tests/checkout.spec.ts:2:5 › shows the basket total (retry #1) (2ms)
+  ✘  3 [chromium] › tests/checkout.spec.ts:4:7 › payment › rejects an expired card (3ms)
+  ✘  4 [chromium] › tests/checkout.spec.ts:4:7 › payment › rejects an expired card (retry #1) (3ms)
+  ✓  5 [chromium] › tests/checkout.spec.ts:6:5 › lists the products (1ms)
+
+
+  1) [chromium] › tests/checkout.spec.ts:2:5 › shows the basket total ──────────────────────────────
+
+    Error: expect(received).toBe(expected) // Object.is equality
+
+    Expected: 3
+    Received: 2
+
+      1 | import { test, expect } from '@playwright/test';
+    > 2 | test('shows the basket total', async () => { expect(1 + 1).toBe(3); });
+        |                                                            ^
+      3 | test.describe('payment', () => {
+      4 |   test('rejects an expired card', async () => { expect('expired').toBe('valid'); });
+      5 | });
+        at /work/shop/tests/checkout.spec.ts:2:60
+
+    Error Context: test-results/checkout-shows-the-basket-total-chromium/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: expect(received).toBe(expected) // Object.is equality
+
+    Expected: 3
+    Received: 2
+
+      1 | import { test, expect } from '@playwright/test';
+    > 2 | test('shows the basket total', async () => { expect(1 + 1).toBe(3); });
+        |                                                            ^
+      3 | test.describe('payment', () => {
+      4 |   test('rejects an expired card', async () => { expect('expired').toBe('valid'); });
+      5 | });
+        at /work/shop/tests/checkout.spec.ts:2:60
+
+    Error Context: test-results/checkout-shows-the-basket-total-chromium-retry1/error-context.md
+
+  2) [chromium] › tests/checkout.spec.ts:4:7 › payment › rejects an expired card ───────────────────
+
+    Error: expect(received).toBe(expected) // Object.is equality
+
+    Expected: "valid"
+    Received: "expired"
+
+      2 | test('shows the basket total', async () => { expect(1 + 1).toBe(3); });
+      3 | test.describe('payment', () => {
+    > 4 |   test('rejects an expired card', async () => { expect('expired').toBe('valid'); });
+        |                                                                   ^
+      5 | });
+      6 | test('lists the products', async () => { expect(true).toBe(true); });
+      7 |
+        at /work/shop/tests/checkout.spec.ts:4:67
+
+    Error Context: test-results/checkout-payment-rejects-an-expired-card-chromium/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: expect(received).toBe(expected) // Object.is equality
+
+    Expected: "valid"
+    Received: "expired"
+
+      2 | test('shows the basket total', async () => { expect(1 + 1).toBe(3); });
+      3 | test.describe('payment', () => {
+    > 4 |   test('rejects an expired card', async () => { expect('expired').toBe('valid'); });
+        |                                                                   ^
+      5 | });
+      6 | test('lists the products', async () => { expect(true).toBe(true); });
+      7 |
+        at /work/shop/tests/checkout.spec.ts:4:67
+
+    Error Context: test-results/checkout-payment-rejects-an-expired-card-chromium-retry1/error-context.md
+
+  2 failed
+    [chromium] › tests/checkout.spec.ts:2:5 › shows the basket total ───────────────────────────────
+    [chromium] › tests/checkout.spec.ts:4:7 › payment › rejects an expired card ────────────────────
+  1 passed (958ms)

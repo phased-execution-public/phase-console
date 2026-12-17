@@ -20,6 +20,13 @@
  *  - UA-3  a unit that cannot be re-rendered refuses the restart, naming the
  *          command a person runs — at the door, before an update is spent.
  *  - UA-4  `/api/state` reports `process.execArgv`, and the unit's arguments.
+ *  - UA-5  the unit's ProcessType (verify-slowness, 2026-12-11): one that names
+ *          none — launchd's light limits, the utility band for the console and
+ *          every verification line it runs — or another than `Interactive`
+ *          reads as drifted; a restart re-renders it, adding the key and
+ *          moving nothing else, and reloads it; the installer renders the same.
+ *          A unit right on disk whose job launchd still holds as another
+ *          spawn type (a reload that never started) is reloaded too.
  *
  * Every unit here lives in a temporary directory, every launchctl is a fake
  * that records its argv, and the one real shell spawned is handed that fake by

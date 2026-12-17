@@ -104,8 +104,13 @@ export function consoleName(data) {
  */
 export function notificationOptions(data) {
   const step = stepOf(data);
+  // The remedy under the need: the "how" the webhook always carried reaches
+  // the lock screen as the second line (#739).
+  const body = data.detail
+    ? `${data.body || 'Something needs you.'}\n${data.detail}`
+    : data.body || 'Something needs you.';
   return {
-    body: data.body || 'Something needs you.',
+    body,
     // Same tag replaces rather than stacks: a run that re-renders three times
     // is one line on a lock screen, not three.
     tag: data.tag || 'phase-console',

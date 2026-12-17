@@ -24,6 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { DEFAULT_WAIT_BUDGET, WAIT_MAX_PER_PHASE, evaluateWait, waitBudgetFrom } = await import('../server/runner/wait-budget.ts');
 const { spentBudgetPark } = await import('../server/runner/runner-loop.ts');
@@ -41,7 +42,7 @@ function engine(args: string[]): string {
   try {
     mkdirSync(join(dir, 'docs', 'plans'), { recursive: true });
     cpSync(join(SKILL_DIR, 'tests', 'fixtures', 'plans', 'operator-acts.md'), join(dir, 'docs', 'plans', 'operator-acts.md'));
-    const run = spawnSync('bash', [join(SKILL_DIR, 'scripts', 'phase-graph.sh'), 'operator-acts', ...args], {
+    const run = spawnSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'phase-graph.sh'), 'operator-acts', ...args], {
       encoding: 'utf8', env: { PATH: process.env.PATH, HOME: dir, DOCS_ROOT: dir, XDG_STATE_HOME: join(dir, 'state') },
     });
     assert.equal(run.status, 0, run.stderr);

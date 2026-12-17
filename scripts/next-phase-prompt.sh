@@ -157,12 +157,21 @@ if [ "$n_ready" -gt 1 ]; then
   # sessions at the same time; anything overlapping is still one at a time.
   # shellcheck source=/dev/null
   . "$(dirname "$ENGINE")/scope.sh"
+  # Read each ready phase's scope ONCE, then compare the pairs — the engine
+  # was asked once per PAIR before, n(n-1) passes for n ready phases (72 for
+  # 9: ~13 minutes) (#708).
+  scopes_file="${TMPDIR:-/tmp}/pe-ready-scopes-$$.tsv"
+  trap 'rm -f "$scopes_file"' EXIT
+  : > "$scopes_file"
+  for p in $ready; do
+    printf '%s\t%s\n' "$p" "$(bash "$ENGINE" "$slug" --repos "$p" 2>/dev/null || echo all)" >> "$scopes_file"
+  done
   pairs=""; overlap=""
   for a in $ready; do
     for b in $ready; do
       [ "$a" -lt "$b" ] || continue
-      sa="$(bash "$ENGINE" "$slug" --repos "$a" 2>/dev/null || echo all)"
-      sb="$(bash "$ENGINE" "$slug" --repos "$b" 2>/dev/null || echo all)"
+      sa="$(awk -F'\t' -v p="$a" '$1 == p { print $2 }' "$scopes_file")"
+      sb="$(awk -F'\t' -v p="$b" '$1 == p { print $2 }' "$scopes_file")"
       if scope_intersects "$sa" "$sb"; then overlap="$overlap ${a}∩${b}"; else pairs="$pairs ${a}∥${b}"; fi
     done
   done

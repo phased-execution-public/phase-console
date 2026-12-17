@@ -71,19 +71,25 @@ function planOfPath(path: string): string {
   const handoff = /^docs\/handoffs\/([^/]+)\//.exec(path);
   if (handoff) return handoff[1]!.toLowerCase();
   const plan = /^docs\/plans\/([^/]+)\.md$/.exec(path);
-  return plan ? plan[1]!.toLowerCase() : '';
+  if (plan) return plan[1]!.toLowerCase();
+  // A plan's memory pages (steady-console phase 24, #538).
+  const memory = /^docs\/memory\/([^/]+)\//.exec(path);
+  return memory ? memory[1]!.toLowerCase() : '';
 }
 
 /**
  * Is a root-relative path one of THIS plan's documents? Its handoff folder, its
- * plan file, and the plan's companions (`<slug>-issues/`, `<slug>-ui-register.md`
- * …). A plan whose own slug begins `<slug>-` would read as a companion — the
- * safe direction, since it only ever withholds a line.
+ * plan file, the plan's companions (`<slug>-issues/`, `<slug>-ui-register.md`
+ * …) and its memory folder, `docs/memory/<slug>/`, which every phase-finish
+ * writes beside its handoff (#538). A plan whose own slug begins `<slug>-`
+ * would read as a companion — the safe direction, since it only ever withholds
+ * a line.
  */
 function ownDoc(path: string, slug: string): boolean {
   if (!slug) return false;
   return path.startsWith(`docs/handoffs/${slug}/`) || path === `docs/plans/${slug}.md`
-    || path.startsWith(`docs/plans/${slug}-`) || path.startsWith(`docs/plans/${slug}/`);
+    || path.startsWith(`docs/plans/${slug}-`) || path.startsWith(`docs/plans/${slug}/`)
+    || path.startsWith(`docs/memory/${slug}/`);
 }
 
 /** Two abbreviations of one commit agree on their common prefix (git's floor is 7). */

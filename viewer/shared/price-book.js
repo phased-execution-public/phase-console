@@ -12,13 +12,16 @@
  * that first row, the earliest the book knows. A model the book does not know is `UNPRICED`,
  * never $0.
  *
- * Sources, every row read 2026-10-17 (`PRICE_BOOK_READ`):
- *  - Anthropic — platform.claude.com/docs/en/about-claude/pricing; the four current models are the
- *    ecosystem audit's §3 table (`docs/audits/ecosystem-integration-2026-10-17/05-…` §3) with both
- *    cache writes: five minutes at 1.25 × input, one hour at 2 × input. Claude Code writes the
- *    one-hour cache, so `cacheWritePerM` — what a call's `cache_creation_input_tokens` is priced at
- *    — is the one-hour rate. Haiku 5.5's row is its rate up to 100K of prompt; over it the rates
- *    are five times higher, a tier no reader here applies (Haiku is not a session model).
+ * Sources. Every Anthropic row read 2026-12-17 (`PRICE_BOOK_READ`) from
+ * platform.claude.com/docs/en/about-claude/pricing, its Model pricing table: base input, the
+ * five-minute cache write (1.25 × input), the one-hour write (2 × input), the cache read at the
+ * page's per-model multiplier (0.025× on Fable 5.2/5.1 and Mythos 5.2/5.1, 0.05× on Opus 5.5 and
+ * Sonnet 5.5, 0.1× elsewhere) and output. Claude Code writes the one-hour cache, so
+ * `cacheWritePerM` — what a call's `cache_creation_input_tokens` is priced at — is the one-hour
+ * rate. Haiku 5.5's row is its rate up to 100K of prompt; over it the rates are five times
+ * higher, a tier no reader here applies (Haiku is not a session model). The rows the pages flag
+ * retired keep their rows — the pages still price them, and an old ledger row may name them. The
+ * DeepSeek and OpenAI rows stay as read 2026-10-17:
  *  - DeepSeek — api-docs.deepseek.com/quick_start/pricing: a cache write is billed as a miss, at
  *    input; the rates are the peak ones, halved off-peak (`offPeak`).
  *  - OpenAI — developers.openai.com/api/docs/pricing: the standard tier up to 272K of input; a
@@ -35,8 +38,11 @@
  * catalog and `test/price-book.test.ts`.
  */
 
-/** The day every row of this book was read from its provider's page. */
-export const PRICE_BOOK_READ = '2026-10-17';
+/**
+ * The day the book last read its providers' pages — the `from` of a NEW row. Rows read earlier
+ * keep their own day, stated per row: a price changes by a new row, never by editing an old one.
+ */
+export const PRICE_BOOK_READ = '2026-12-17';
 
 /** What `priceAt` answers for a model nobody prices — never a price of zero. */
 export const UNPRICED = 'unpriced';
@@ -106,21 +112,38 @@ const row = (
  * @type {ReadonlyArray<Readonly<BookRow>>}
  */
 export const PRICE_BOOK = Object.freeze([
-  row('anthropic', 'claude-fable-5-1', 10, 50, 0.25, 12.5, 20),
-  row('anthropic', 'claude-fable-5', 10, 50, 1, 12.5, 20),
-  row('anthropic', 'claude-opus-5-5', 4, 20, 0.2, 5, 8, { measured: true }),
-  row('anthropic', 'claude-opus-5', 5, 25, 0.5, 6.25, 10, { measured: true }),
-  row('anthropic', 'claude-opus-4-8', 5, 25, 0.5, 6.25, 10),
-  row('anthropic', 'claude-sonnet-5-5', 2, 10, 0.1, 2.5, 4),
-  row('anthropic', 'claude-sonnet-5', 2, 10, 0.2, 2.5, 4),
-  row('anthropic', 'claude-sonnet-4-6', 3, 15, 0.3, 3.75, 6),
-  row('anthropic', 'claude-haiku-5-5', 0.1, 0.5, 0.01, 0.125, 0.2),
-  row('anthropic', 'claude-haiku-4-5', 1, 5, 0.1, 1.25, 2),
-  row('deepseek', 'deepseek-v4-pro', 1.32, 3.96, 0.044, 1.32, 1.32, { offPeak: DEEPSEEK_OFF_PEAK }),
-  row('deepseek', 'deepseek-flash', 0.3, 1.2, 0.006, 0.3, 0.3, { offPeak: DEEPSEEK_OFF_PEAK }),
-  row('openai', 'gpt-6-astra', 10, 50, 1, 12.5, 12.5),
-  row('openai', 'gpt-6.1-sol', 2, 10, 0.1, 2.5, 2.5),
-  row('openai', 'gpt-6-luna', 0.1, 0.5, 0.01, 0.125, 0.125),
+  row('anthropic', 'claude-fable-5-2', 8, 40, 0.2, 10, 16),
+  row('anthropic', 'claude-mythos-5-2', 8, 40, 0.2, 10, 16),
+  row('anthropic', 'claude-fable-5-1', 10, 50, 0.25, 12.5, 20, { from: '2026-10-17' }),
+  row('anthropic', 'claude-mythos-5-1', 10, 50, 0.25, 12.5, 20),
+  row('anthropic', 'claude-fable-5', 10, 50, 1, 12.5, 20, { from: '2026-10-17' }),
+  row('anthropic', 'claude-mythos-5', 10, 50, 1, 12.5, 20),
+  row('anthropic', 'claude-opus-5-5', 4, 20, 0.2, 5, 8, { from: '2026-10-17', measured: true }),
+  row('anthropic', 'claude-opus-5', 5, 25, 0.5, 6.25, 10, { from: '2026-10-17', measured: true }),
+  row('anthropic', 'claude-opus-4-8', 5, 25, 0.5, 6.25, 10, { from: '2026-10-17' }),
+  row('anthropic', 'claude-opus-4-7', 5, 25, 0.5, 6.25, 10),
+  row('anthropic', 'claude-opus-4-6', 5, 25, 0.5, 6.25, 10),
+  row('anthropic', 'claude-opus-4-5', 5, 25, 0.5, 6.25, 10),
+  row('anthropic', 'claude-opus-4-1', 15, 75, 1.5, 18.75, 30),
+  row('anthropic', 'claude-opus-4', 15, 75, 1.5, 18.75, 30),
+  row('anthropic', 'claude-sonnet-5-5', 2, 10, 0.1, 2.5, 4, { from: '2026-10-17' }),
+  row('anthropic', 'claude-sonnet-5', 2, 10, 0.2, 2.5, 4, { from: '2026-10-17' }),
+  row('anthropic', 'claude-sonnet-4-6', 3, 15, 0.3, 3.75, 6, { from: '2026-10-17' }),
+  row('anthropic', 'claude-sonnet-4-5', 3, 15, 0.3, 3.75, 6),
+  row('anthropic', 'claude-sonnet-4', 3, 15, 0.3, 3.75, 6),
+  row('anthropic', 'claude-haiku-5-5', 0.1, 0.5, 0.01, 0.125, 0.2, { from: '2026-10-17' }),
+  row('anthropic', 'claude-haiku-4-5', 1, 5, 0.1, 1.25, 2, { from: '2026-10-17' }),
+  row('deepseek', 'deepseek-v4-pro', 1.32, 3.96, 0.044, 1.32, 1.32, {
+    from: '2026-10-17',
+    offPeak: DEEPSEEK_OFF_PEAK,
+  }),
+  row('deepseek', 'deepseek-flash', 0.3, 1.2, 0.006, 0.3, 0.3, {
+    from: '2026-10-17',
+    offPeak: DEEPSEEK_OFF_PEAK,
+  }),
+  row('openai', 'gpt-6-astra', 10, 50, 1, 12.5, 12.5, { from: '2026-10-17' }),
+  row('openai', 'gpt-6.1-sol', 2, 10, 0.1, 2.5, 2.5, { from: '2026-10-17' }),
+  row('openai', 'gpt-6-luna', 0.1, 0.5, 0.01, 0.125, 0.125, { from: '2026-10-17' }),
 ]);
 
 /**

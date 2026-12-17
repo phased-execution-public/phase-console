@@ -59,7 +59,7 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 
-import { log } from './log.ts';
+import { LOG_GENERATIONS, log } from './log.ts';
 import { isOpenStep, readLedger } from './human-steps.ts';
 import { runSidecarId } from './runner/run-paths.ts';
 import { RETENTION_DEFAULTS, type RetentionPolicy, type RetentionSink, sanitiseRetention } from './retention-policy.ts';
@@ -97,6 +97,8 @@ export type InventoryFile = {
   record?: boolean;
   /** A kept run worktree whose size is not known yet — counted as 0 bytes until it is. */
   unmeasured?: boolean;
+  /** `run-worktrees` only — the size lookup says this tree hit the `du` ceiling (steady-console phase 7, N-61). */
+  tooLarge?: boolean;
   /** An append-only ledger pruned row by row: its oldest row's time (ms), read off its first line. */
   oldestAt?: number;
 };
@@ -127,6 +129,8 @@ export type RetentionScan = {
    * scan (control-tower phase 112, #171).
    */
   treeBytes?: (dir: string, facts?: { live: boolean }) => number | undefined;
+  /** Whether a tree's last scan hit the ceiling and is being left alone (`treeDiskTooLarge`). */
+  tooLarge?: (dir: string) => boolean;
 };
 
 /**
@@ -218,6 +222,11 @@ export function collectRetention(scan: RetentionScan): RetentionInventory {
   // ---- the instance directory
   push(files, plain('console-log', join(scan.instanceDir, 'console.log')));
   push(files, plain('console-log', join(scan.instanceDir, 'console.log.1')));
+  // The writer's compressed generations (steady-console phase 7, N-60/N-61): counted in the sink's
+  // bytes, never flagged — the planner reads only the live file's name.
+  for (let n = 2; n <= LOG_GENERATIONS; n += 1) {
+    push(files, plain('console-log', join(scan.instanceDir, `console.log.${n}.gz`)));
+  }
   for (const name of ['console.out.log', 'console.err.log']) {
     push(files, plain('supervisor-stdio', join(scan.instanceDir, name)));
   }
@@ -416,6 +425,7 @@ export function collectRetention(scan: RetentionScan): RetentionInventory {
       // A tree whose record is gone is an orphan of a swept run: as finished as anything gets.
       finished: clocks?.finished.get(runId) ?? true,
       ...(bytes === undefined ? { unmeasured: true } : {}),
+      ...(bytes === undefined && from.tooLarge?.(dir) ? { tooLarge: true } : {}),
     });
   }
 }
@@ -458,6 +468,9 @@ export function planRetention(
 
   // ---- console.log: the writer owns the rotation; a sweep only says the number.
   for (const file of of('console-log')) {
+    // Only the live file: a rotated generation is what the writer already did about it, and a
+    // sweep that flagged `console.log.1` said so every day for ever (steady-console phase 7, N-61).
+    if (basename(file.path) !== 'console.log') continue;
     if (file.bytes > policy.consoleLogMaxBytes) {
       actions.push({
         kind: 'oversized',
@@ -587,38 +600,9 @@ export function planRetention(
     }
   }
 
-  // ---- kept run worktrees: their OWN age and byte budget, reported and never
-  // deleted here (#75) — a git worktree is removed by the prune that knows its
-  // repository. A live run's tree is never a candidate.
-  const trees = of('run-worktrees').filter((file) => file.finished && !file.live).sort((a, b) => a.at - b.at);
-  const flagged = new Set<string>();
-  for (const file of trees) {
-    if (!olderThan(file, now, policy.runWorktreeRetainDays * DAY)) continue;
-    flagged.add(file.path);
-    actions.push({
-      kind: 'oversized',
-      sink: 'run-worktrees',
-      path: file.path,
-      bytes: file.bytes,
-      why: `a kept run worktree past ${policy.runWorktreeRetainDays} days; remove it with its run's worktree prune`,
-    });
-  }
-  // KEPT trees only: a live run's checkout is in use, not kept, and a tree not
-  // measured yet has no bytes to be over budget with.
-  let treeBytes = trees.reduce((sum, file) => sum + file.bytes, 0);
-  for (const file of trees) {
-    if (treeBytes <= policy.runWorktreesMaxBytes) break;
-    if (file.unmeasured) continue;
-    treeBytes -= file.bytes;
-    if (flagged.has(file.path)) continue;
-    actions.push({
-      kind: 'oversized',
-      sink: 'run-worktrees',
-      path: file.path,
-      bytes: file.bytes,
-      why: `kept run worktrees past ${policy.runWorktreesMaxBytes} bytes together; oldest finished first`,
-    });
-  }
+  // ---- kept run worktrees: no action here at all (steady-console phase 7, N-61). They used to be
+  // `oversized` rows, warned every day for ever with nothing to press; `keptRunTrees` lists them for
+  // the report, the inbox raises one item, and its Prune removes them through `sweepStale`.
 
   // ---- rulings: reported, never pruned. The file IS the record.
   for (const file of of('rulings')) {
@@ -848,6 +832,56 @@ function copyTruncate(path: string, keepBytes: number): void {
   }
 }
 
+/**
+ * One kept finished run tree past its age or the byte budget — what the inbox's one item lists and
+ * Prune sweeps (steady-console phase 7, N-61). `bytes` is `null` when the tree is not measured, and
+ * `tooLarge` says why: its scan hit the ceiling, so "too large to measure" is the honest size.
+ */
+export type KeptTree = {
+  slug: string;
+  runId: string;
+  path: string;
+  bytes: number | null;
+  tooLarge: boolean;
+  ageDays: number;
+  why: string;
+};
+
+/**
+ * The kept finished trees past `runWorktreeRetainDays`, or over `runWorktreesMaxBytes` together
+ * (oldest first until they fit). A live run's tree is in use, not kept, and a tree not measured
+ * yet has no bytes to be over budget with. Pure, like the planner beside it.
+ */
+export function keptRunTrees(inventory: RetentionInventory, policy: RetentionPolicy, now: number): KeptTree[] {
+  const trees = inventory.files
+    .filter((file) => file.sink === 'run-worktrees' && file.finished && !file.live)
+    .sort((a, b) => a.at - b.at);
+  const out = new Map<string, KeptTree>();
+  const add = (file: InventoryFile, why: string): void => {
+    if (out.has(file.path)) return;
+    out.set(file.path, {
+      slug: file.slug ?? '',
+      runId: file.runId ?? '',
+      path: file.path,
+      bytes: file.unmeasured ? null : file.bytes,
+      tooLarge: file.tooLarge === true,
+      ageDays: Math.floor((now - file.at) / DAY),
+      why,
+    });
+  };
+  for (const file of trees) {
+    if (olderThan(file, now, policy.runWorktreeRetainDays * DAY)) add(file, `a kept run worktree past ${policy.runWorktreeRetainDays} days`);
+  }
+  let treeBytes = trees.reduce((sum, file) => sum + file.bytes, 0);
+  for (const file of trees) {
+    if (treeBytes <= policy.runWorktreesMaxBytes) break;
+    if (file.unmeasured) continue;
+    treeBytes -= file.bytes;
+    add(file, `kept run worktrees past ${policy.runWorktreesMaxBytes} bytes together; oldest finished first`);
+  }
+  return [...out.values()];
+}
+
 /** Perform a plan. Every failure is reported rather than thrown: a sweep that stops at the first unremovable file leaves the rest of the disk full. */
 export function applyRetention(actions: readonly RetentionAction[]): RetentionResult {
   const result: RetentionResult = { swept: 0, bytes: 0, oversized: 0, failed: [] };
@@ -909,6 +943,8 @@ export type RetentionReport = {
   sinks: RetentionSinkReport[];
   bytes: number;
   actions: RetentionAction[];
+  /** Kept finished run trees past their age or byte budget (steady-console phase 7, N-61). */
+  keptTrees: KeptTree[];
 };
 
 const SINKS: readonly RetentionSink[] = [
@@ -952,5 +988,6 @@ export function retentionReport(
     sinks,
     bytes: sinks.reduce((sum, one) => sum + one.bytes, 0),
     actions,
+    keptTrees: keptRunTrees(inventory, policy, now),
   };
 }

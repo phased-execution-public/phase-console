@@ -51,6 +51,7 @@
 import type { PlantedConfig } from '../git-guard.ts';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 
 import { SPAWN_FIRST_EVENT_MS, SPAWN_INIT_IDLE_MS } from '../../shared/attention-model.js';
 import { isProductiveEvent, suspectedStepOf, wakesTheSession, type SuspectedStep } from './liveness.ts';
@@ -114,6 +115,15 @@ const FORBIDDEN_VALUES: Record<string, { values: string[]; safe: string; unlocke
  */
 const BYPASS_DOWNGRADED = /Permission mode downgraded to default/i;
 
+/**
+ * A lane's session name, as every listing shows it (`--name`): it says it is a
+ * lane first, so it never reads like an interactive peer (steady-console phase
+ * 29, N-31). The phase keeps the `p<N>` word the other surfaces use.
+ */
+export function laneSessionName(slug: string, phase: number, what?: string): string {
+  return `lane ${slug} p${phase}${what ? ` ${what}` : ''}`;
+}
+
 /** Did the CLI just tell us it refused the bypass mode we asked for? */
 export function isBypassDowngrade(text: string): boolean {
   return BYPASS_DOWNGRADED.test(text);
@@ -145,8 +155,42 @@ export function isBypassDowngrade(text: string): boolean {
  * "The user doesn't want to proceed with this tool use. The tool use was
  * rejected" (measured, `test/fixtures/spikes/sigint.md`), and reading that as a
  * refusal would file every console stop as a permission wall.
+ *
+ * And the CLI's automatic denial where nobody can answer (#558, run
+ * `137bc9dad2f3`): "Permission for this tool use was denied. It requires
+ * approval, and this session has no approval surface — nobody can answer a
+ * permission prompt here — so it was denied automatically."
  */
-const REFUSAL_RE = /^Claude requested permissions to (?:use|write to|edit|read)\b/;
+const REFUSAL_RE = /^(?:Claude requested permissions to (?:use|write to|edit|read)\b|Permission for this tool use was denied\b[^\n]{0,120}\bno approval surface\b)/;
+
+/**
+ * The CLI's words when a hook it calls over HTTP could not be reached and the
+ * hook's `onFailure: "block"` refused the call (steady-console phase 9, #536):
+ * `PreToolUse:Edit hook error: [http://127.0.0.1:4123/hooks/pre-tool-use]:
+ * failed; blocking because onFailure is "block" read ECONNRESET` — the error
+ * after a space, or after a newline (CLI 2.1.339). A transport failure: the
+ * answer never came, nothing said no.
+ */
+const HOOK_TRANSPORT_RE = /^([A-Za-z]+:\S+) hook error: \[([^\]\s]+)\]: failed; blocking because onFailure is "block"\s+(\S[\s\S]*)$/;
+
+/** Does this `user` frame carry the blocked result of this hook's transport failure (#536)? */
+function carriesTransportOf(message: Record<string, unknown>, hook: string): boolean {
+  const blocks = (message.message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(blocks)) return false;
+  return blocks.some((block) => {
+    const item = block as { type?: string; is_error?: boolean; content?: unknown };
+    return item.type === 'tool_result' && item.is_error === true && hookTransportOf(resultFullText(item.content))?.hook === hook;
+  });
+}
+
+/** A result that is a hook's transport failure: the hook, its URL and the error — its code when it names one. */
+export function hookTransportOf(text: string): { hook: string; url: string; error: string } | null {
+  const match = HOOK_TRANSPORT_RE.exec(text.trim());
+  if (!match) return null;
+  const said = match[3]!.replace(/\s+/g, ' ').trim();
+  const code = /\b(E[A-Z0-9_]{3,})\b/.exec(said)?.[1];
+  return { hook: match[1]!.slice(0, 120), url: match[2]!.slice(0, 200), error: (code ?? said).slice(0, 120) };
+}
 
 export function inferRetryCategory(detail: string | undefined): string | undefined {
   if (!detail) return undefined;
@@ -226,8 +270,14 @@ export type PermissionMode = (typeof PERMISSION_MODES)[number];
  * Coming back, the session is asked to repeat the tag at the head of its reply,
  * which is what turns "some text somewhere in the phase's output" into an
  * answer the console can attribute to the question that caused it.
+ *
+ * `baseline` is the console's own note that a phase's §Verification baseline
+ * is in (steady-console phase 15, #452): untagged, it set the untagged-write
+ * flag, the close rule armed the idle closer at the turn's end, and every
+ * phase that heard its baseline mid-turn held its lane ten idle minutes. It
+ * is never re-tagged `msg:`, which is the mailbox's proof of delivery.
  */
-export const OPERATOR_MARK = /\[\[(ask|steer|relay|msg):([0-9a-z]{4,16})\]\]/i;
+export const OPERATOR_MARK = /\[\[(ask|steer|relay|msg|baseline):([0-9a-z]{4,16})\]\]/i;
 
 /** The tag in a piece of text, normalised, or null. */
 export function operatorMark(text: string): string | null {
@@ -243,9 +293,10 @@ export function operatorMark(text: string): string | null {
  * the same message can legitimately arrive twice (a restart sweep re-sending a
  * row a dead console left `delivering`, a boot prompt carrying a note a live
  * send already delivered), and the mark is the only thing that lets the
- * recipient tell.
+ * recipient tell. `baseline` is the console's baseline note (steady-console
+ * phase 15, #452): tagged so the close rule can drain it like any other mark.
  */
-export function markFor(kind: 'ask' | 'steer' | 'relay' | 'msg', id: string): string {
+export function markFor(kind: 'ask' | 'steer' | 'relay' | 'msg' | 'baseline', id: string): string {
   return `[[${kind}:${id}]]`;
 }
 
@@ -380,6 +431,15 @@ export type StreamEvent =
    */
   | {
     kind: 'tool-result'; id: string; ok: boolean; ms?: number; detail?: string; parent?: string; refused?: boolean;
+    /**
+     * A refusal no `system/permission_denied` announced (#558): the result's
+     * words are its only witness until the turn's `permission_denials` ledger,
+     * so the runner records its wall from them — a declaration made in the same
+     * turn cites it. Never set beside an announced denial.
+     */
+    unannounced?: true;
+    /** When a refused result arrived — its refusal's own time (N-33). Only beside `refused`. */
+    at?: string;
     tool?: string; target?: string; commits?: string[];
     /**
      * The stall reading over the result's WHOLE text (control-tower phase 44,
@@ -406,6 +466,12 @@ export type StreamEvent =
     reason?: string;
     /** The CLI's `decision_reason_type` — `hook`, `rule`, `mode`… */
     reasonType?: string;
+    /**
+     * When the denial happened (steady-console phase 9, N-33, #611): the
+     * announcement's arrival; for a ledger entry, the arrival of the refused
+     * result its `toolUseId` names, else its call's start — never the flush.
+     */
+    at?: string;
     source: 'stream' | 'result';
   }
   /** The session's own task list, as `TodoWrite` last wrote it. */
@@ -486,6 +552,8 @@ export type StreamEvent =
     taskType?: string; tool?: string; description?: string; ownedBySubagent?: boolean;
     /** The starting call's id — a background agent's words carry it as `parent` (control-tower phase 109, #188). */
     toolUseId?: string;
+    /** The starting call's one-line summary — a background `Bash`'s command, so a poll is told from work (steady-console phase 15, N-12). */
+    summary?: string;
   }
   | { kind: 'background'; op: 'ended'; taskId: string; status?: string }
   /**
@@ -495,6 +563,14 @@ export type StreamEvent =
    */
   | { kind: 'input-closed'; cause: InputCloseCause; at: string }
   | { kind: 'hook'; name: string; event: string; outcome?: string }
+  /**
+   * A hook this console serves could not be reached (steady-console phase 9,
+   * #536): the CLI blocked the call because the answer never came —
+   * `hookTransportOf` read its result. Never a refusal, never a denial, never
+   * a wall; the `hook` error the CLI reported just before it is this event's,
+   * and is not emitted on its own.
+   */
+  | { kind: 'hook-transport'; tool: string; hook: string; error: string; toolUseId: string; url?: string }
   /**
    * A message the operator sent into a running session. Emitted twice for one
    * message and rendered once: the runner emits it undelivered the instant it
@@ -725,6 +801,13 @@ export type SpawnRequest = {
    */
   bgWaitCeilingMs?: number;
   /**
+   * How long after the input closed — the `result` in, an outcome recorded —
+   * the spawn waits for the process to exit before it resolves `lingering`
+   * (steady-console phase 15, #503). `LINGER_GRACE_MS` unless a test says
+   * otherwise; 0 switches it off.
+   */
+  lingerGraceMs?: number;
+  /**
    * How long this session may produce NOTHING AT ALL before it is ended.
    *
    * The bound `idleCloseMs` cannot express: that one refuses to arm until the
@@ -875,6 +958,25 @@ export type SpawnOutcome = {
   caps?: SessionCaps;
   /** The session's API calls folded (`runner/usage.ts`): context, caching, rebuilds. Zero calls when none streamed. */
   tokens?: TokenCounters;
+  /**
+   * The process was still alive when the spawn resolved (steady-console phase
+   * 15, #503): its input had closed with the turn's `result` in and an outcome
+   * recorded, and `LINGER_GRACE_MS` later the CLI was still waiting on what it
+   * ran in the background. The attempt settles on these facts as on an exit;
+   * the leader is the reaper's (`SessionReaper.linger`) until `until` — the
+   * CLI's own ceiling after the close — and `tasks` are what it waits on.
+   */
+  lingering?: LingeringSession;
+};
+
+/** A session's process that outlived its settle (#503) — `SpawnOutcome.lingering`, `PhaseRecord.lingering`. */
+export type LingeringSession = {
+  pid: number;
+  /** When its input closed (ISO). */
+  since: string;
+  /** When the reaper ends it, if it has not exited by then (ISO). */
+  until: string;
+  tasks: { id: string; description: string; taskType?: string }[];
 };
 
 export type SpawnFn = (request: SpawnRequest) => Promise<SpawnOutcome>;
@@ -958,6 +1060,123 @@ const IDLE_CLOSE_MS = 10 * 60 * 1_000;
  * the CLI will read as its NEXT turn, out of the drain.
  */
 export const FOLDED_MARK_GRACE_MS = 500;
+/**
+ * How long after its input closed — the turn's `result` in and an outcome
+ * recorded — a session's spawn waits for its process to exit before it
+ * resolves anyway, `lingering` (steady-console phase 15, #503). The CLI waits
+ * for an in-turn background shell before it exits; measured, a finished
+ * session held its lane and the usage brake's one seat for 25 minutes on a
+ * `task verify:local` it had started in the turn. The attempt settles on the
+ * facts; the process is the reaper's until the CLI's own ceiling.
+ */
+export const LINGER_GRACE_MS = 15_000;
+
+/**
+ * What a turn's `result` decides about the session's input (steady-console
+ * phase 15, #452, N-13) — the close rule, as one pure function.
+ */
+export type CloseInput = {
+  /** The result ends a NEW turn. A duplicate of the previous one is no close decision at all. */
+  newTurn: boolean;
+  /** A conversation's input is the operator's: only an abort closes it. */
+  conversation?: boolean;
+  /** The result's `queued_turn_count`; absent when the CLI did not say. */
+  queuedTurns?: number;
+  /** The turn ended `aborted_*`: it only stopped, and vouches for nothing it read. */
+  aborted?: boolean;
+  /** How long before the result the newest UNTAGGED write since the previous result went in (ms); absent when there was none. */
+  untaggedAgeMs?: number;
+  /** Each tag written and not yet echoed, with how long before the result it went in (ms). */
+  unecho: readonly { mark: string; ageMs: number }[];
+  /** A waker of the session's own — its agent or monitor in the background — is still running. */
+  holding: boolean;
+  /** The background hold's clock (`bgWaitCeilingMs`) has run out. */
+  holdExpired: boolean;
+  /** An outcome is recorded: the result's structured output, or the outcome file written since the spawn began. */
+  declared: boolean;
+};
+
+/** Why a turn's end left the input open — the fields of `spawn.close-deferred` and `spawn.idle-close`. */
+export type CloseDeferred = {
+  wroteUntagged: boolean;
+  unecho: string[];
+  holding: boolean;
+  queuedTurns: number | null;
+  declared: boolean;
+};
+
+export type CloseDecision = {
+  /**
+   * `turn-end` and `background-ceiling` close the input now; `idle` defers the
+   * close to the idle closer (and, while `hold`, the background hold's clock);
+   * null is no close decision — a duplicate result, or a conversation.
+   */
+  cause: 'turn-end' | 'background-ceiling' | 'idle' | null;
+  /** The tags the result vouches were read — dropped from `unecho`. */
+  drained: string[];
+  /** The untagged write was read too — its flag is dropped. */
+  untaggedDrained: boolean;
+  /** Hold the input for the session's own waker: arm the background hold's clock if it is not running. */
+  hold: boolean;
+  /** Present on every deferral: what deferred it. */
+  deferred?: CloseDeferred;
+};
+
+/**
+ * The close rule, stated once (control-tower phase 109, #170; one-pool phase
+ * 24, #259; steady-console phase 15, #452, N-13).
+ *
+ * The input closes at a result that ends a NEW turn when nothing written is
+ * still unread and nothing of the session's own will wake it. Three facts
+ * decide "unread":
+ *
+ *  - a completed turn with nothing queued behind it (`queued_turn_count: 0`)
+ *    has READ everything written before it ended — a tagged message the CLI
+ *    folded into the turn without an echo (#259), and an untagged write alike
+ *    (#452), so no future writer holds the input by forgetting a tag — except
+ *    what went in within `FOLDED_MARK_GRACE_MS` of the result, which the CLI
+ *    reads as its next turn;
+ *  - a tag still unechoed, or an untagged write the result does not vouch
+ *    for, defers the close to the turn that write started — bounded by the
+ *    idle closer;
+ *  - an outcome RECORDED (N-13) with nothing queued: the session has said its
+ *    word, and the turn that said it is over, so the input closes whatever the
+ *    two above hold — the runner reads a declaration only when the process
+ *    exits, and a `waiting-external` phase read `running` until the idle closer.
+ *
+ * A waker of the session's own (an agent or a monitor in the background)
+ * holds the input either way, until its clock runs out (`background-ceiling`).
+ * A duplicate result decides nothing, and a conversation's input is never the
+ * close rule's. Every deferral says why (`deferred`).
+ */
+export function closeDecision(input: CloseInput): CloseDecision {
+  const vouches = input.queuedTurns === 0 && !input.aborted;
+  const drained = vouches ? input.unecho.filter((m) => m.ageMs >= FOLDED_MARK_GRACE_MS).map((m) => m.mark) : [];
+  const untaggedDrained = vouches && input.untaggedAgeMs !== undefined && input.untaggedAgeMs >= FOLDED_MARK_GRACE_MS;
+  if (!input.newTurn || input.conversation) return { cause: null, drained, untaggedDrained, hold: false };
+  const wroteUntagged = input.untaggedAgeMs !== undefined && !untaggedDrained;
+  const unecho = input.unecho.map((m) => m.mark).filter((mark) => !drained.includes(mark));
+  const holding = input.holding && !input.holdExpired;
+  const defer = (hold: boolean): CloseDecision => ({
+    cause: 'idle', drained, untaggedDrained, hold,
+    deferred: { wroteUntagged, unecho, holding, queuedTurns: input.queuedTurns ?? null, declared: input.declared },
+  });
+  const said = input.declared && vouches;
+  if (!said && (wroteUntagged || unecho.length)) return defer(false);
+  if (holding) return defer(true);
+  return { cause: input.holding && input.holdExpired ? 'background-ceiling' : 'turn-end', drained, untaggedDrained, hold: false };
+}
+
+/**
+ * Is this `structured_output` a declared outcome — a status word, never `none`
+ * (`shared/outcome-schema.js`)? What the close rule's `declared` reads from a
+ * result, before the outcome file.
+ */
+export function structuredDeclares(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const status = (value as { status?: unknown }).status;
+  return typeof status === 'string' && status !== '' && status !== 'none';
+}
 /**
  * How many unparseable NDJSON lines are logged in full before the rest are
  * only counted. A CLI writing malformed output writes a lot of it.
@@ -1071,6 +1290,55 @@ export function buildArgv(request: SpawnRequest): string[] {
   if (request.agents) argv.push('--agents', request.agents);
   if (request.jsonSchema) argv.push('--json-schema', request.jsonSchema);
   return sanitize(argv, { allowBypass: bypass, allowSettingSources: settingSources });
+}
+
+/**
+ * The built-in tools that cannot change a file, a repository or a process
+ * (steady-console phase 8, #459). A session holding nothing else is
+ * READ-ONLY: the spawn door runs it with `PE_READ_ONLY=1`, its presence hook
+ * says `read_only`, and its inferred scope is `[]` with basis `read-only` —
+ * registered and listed, never a holder of anybody's admission.
+ */
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'TodoWrite',
+]);
+/** The tools that start a subagent — read-only only when every `--agents` entry is. */
+const AGENT_TOOLS: ReadonlySet<string> = new Set(['Agent', 'Task']);
+
+/**
+ * Can this request's session write? Decided from the request alone, at the
+ * one door (#459): `tools` non-empty and each one read-only, where `Agent` /
+ * `Task` counts only when the request names its agents (`--agents`) and every
+ * entry lists its tools, each read-only. An MCP server the console attaches —
+ * a session's `mcp__…` tools, its `--mcp-config` — does not change the
+ * verdict. No `tools` at all is the CLI's whole default set: never read-only,
+ * and neither is a person's terminal, which this door never starts.
+ */
+export function readOnlyRequest(request: Pick<SpawnRequest, 'tools' | 'agents'>): boolean {
+  const tools = request.tools ?? [];
+  if (!tools.length) return false;
+  let agents: boolean | null = null;
+  for (const tool of tools) {
+    if (READ_ONLY_TOOLS.has(tool)) continue;
+    if (AGENT_TOOLS.has(tool)) {
+      agents ??= agentsReadOnly(request.agents);
+      if (agents) continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Every `--agents` entry names its tools, and each is read-only (an `mcp__…` tool aside). */
+function agentsReadOnly(json: string | undefined): boolean {
+  if (!json) return false;
+  let parsed: unknown;
+  try { parsed = JSON.parse(json); } catch { return false; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const entries = Object.values(parsed as Record<string, { tools?: unknown }>);
+  if (!entries.length) return false;
+  return entries.every((entry) => Array.isArray(entry?.tools) && entry.tools.length > 0
+    && entry.tools.every((tool) => typeof tool === 'string' && (READ_ONLY_TOOLS.has(tool) || tool.startsWith('mcp__'))));
 }
 
 /** The one place a forbidden flag can be removed, so it is the only place to audit. */
@@ -1231,7 +1499,12 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
   const argv = buildArgv(request);
   const shown = [...argv];
 
-  const child = open(request, argv, childEnv({ ...request.env, PE_SESSION_ID: sessionIdForChild }));
+  // `PE_READ_ONLY` is the door's word, never the caller's (#459): `1` when the
+  // request's tools cannot write, `''` otherwise — so an inherited value never
+  // reaches a session that can edit.
+  const child = open(request, argv, childEnv({
+    ...request.env, PE_SESSION_ID: sessionIdForChild, PE_READ_ONLY: readOnlyRequest(request) ? '1' : '',
+  }));
   // Its descendants are recorded while it lives, and the test runners among
   // them that outlive it are ended with it (one-pool phase 26, #222). A
   // backend whose `claude` starts a moment later says so with `'spawn'`.
@@ -1257,6 +1530,10 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
   let stopReason: string | null | undefined;
   let stderr = '';
   const retryCategories: string[] = [];
+  // The session's last `rate_limit_event`, handed to the classifier (#490): a
+  // window that read `rejected` is the limit the session met, whatever the
+  // error it then ended on said.
+  let lastLimits: { status: string; window?: string; resetsAt?: number; usingOverage?: boolean } | undefined;
   // What the init frame said the request resolved to (#91).
   let resolvedModel: string | undefined;
   // The CLI's API-ERROR channel, apart from everything the model wrote (#57):
@@ -1264,6 +1541,9 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
   // and the result's own `errors`. stderr joins them at the close.
   const apiErrors: string[] = [];
   const apiParts: string[] = [];
+  // …and the words that came WITH each kind (#455): the flagged message's own
+  // text, or the retry event's message — what the API said beside what it returned.
+  const apiSaid: Record<string, string> = {};
   const noteApiPart = (text: string): void => {
     apiParts.push(text.slice(0, MAX_API_PART));
     if (apiParts.length > KEEP_API_PARTS) apiParts.shift();
@@ -1312,6 +1592,17 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
   let permissionDenials: PermissionDenial[] = [];
   /** `tool_use` ids the stream said were denied, so a result entry is not a second event. */
   const deniedIds = new Set<string>();
+  /** Calls a hook's transport failure blocked (#536): never a denial, whatever the ledger lists. */
+  const transportIds = new Set<string>();
+  /**
+   * A hook's `error`, held for one frame (#536): the CLI reports a hook it
+   * could not reach as `hook_response` outcome `error`, then the blocked call's
+   * result in the transport's words (measured: run `cf8f2712ffc5`, phase 18,
+   * stream seq 88447–88448 and 88463–88464). When that result follows, the error
+   * was the transport's — its `hook-transport` event says so, and `phase.hook`
+   * never counts it. Any other frame releases it, in order.
+   */
+  let heldHookError: Extract<StreamEvent, { kind: 'hook' }> | null = null;
   /** A tool call's name and aim, by id — what a `permission_denied` line does not repeat. Bounded like `toolStartedAt`. */
   const toolInfo = new Map<string, { name: string; summary: string }>();
   /**
@@ -1348,9 +1639,11 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
    *                          of the same message is one entry, and two messages
    *                          folded into one turn both drain, so folding is no
    *                          longer a leak.
-   *   `sentSinceLastResult`  a flag, not a tally, and only for an *untagged*
-   *                          caller — one whose messages `unecho` cannot track.
-   *                          Setting it twice is the same as setting it once.
+   *   `untaggedAt`           when the newest *untagged* write since the
+   *                          previous result went in — a flag with a clock, for
+   *                          a caller whose messages `unecho` cannot track; a
+   *                          result with nothing queued drains it as it drains
+   *                          a mark (#452). Setting it twice is setting it once.
    *   `lastResultTurns`      the previous `result`'s `num_turns`, and
    *   `movedSinceResult`     whether the conversation moved after it — the two
    *                          facts that tell an extra `result` for a turn
@@ -1360,8 +1653,10 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
    */
   /** The boot-prompt turn has produced its result: the phase's work is done. */
   let phaseTurnDone = false;
-  /** An UNTAGGED message written since the previous result. See above. */
-  let sentSinceLastResult = false;
+  /** When the newest UNTAGGED message since the previous result was written, or null. See above. */
+  let untaggedAt: number | null = null;
+  /** The newest result's `queued_turn_count` — what the idle closer's line repeats. */
+  let lastQueuedTurns: number | null = null;
   /** Tags of operator messages written but not yet echoed back by the CLI. */
   const unecho = new Set<string>();
   /** When each tag in `unecho` was written — what `FOLDED_MARK_GRACE_MS` reads. */
@@ -1405,9 +1700,36 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     return Date.now() - started;
   };
 
+  /**
+   * When each failed call's result arrived, by id (steady-console phase 9,
+   * N-33, #611): the result's `permission_denials` ledger is read at the end
+   * of the turn, minutes after the session read its refusal, so a denial it
+   * names is dated by that result — never by the flush that listed it.
+   * Bounded like `toolStartedAt`.
+   */
+  const erroredAt = new Map<string, number>();
+  const noteErrored = (id: string, at: number): void => {
+    erroredAt.set(id, at);
+    if (erroredAt.size <= MAX_PENDING_TOOLS) return;
+    const oldest = erroredAt.keys().next().value;
+    if (oldest !== undefined) erroredAt.delete(oldest);
+  };
+  /** A ledger denial's own time: its refused result's arrival, else its call's start, else now. */
+  const deniedAt = (id: string | undefined): string => {
+    const ms = id ? (erroredAt.get(id) ?? toolStartedAt.get(id)) : undefined;
+    return new Date(ms ?? Date.now()).toISOString();
+  };
+
+  // A session that outlives its word (#503) — see `armLinger` below.
+  let lingerTimer: NodeJS.Timeout | null = null;
+  let inputClosedAt = 0;
+  /** Set once the spawn resolved lingering: what the child says after that reaches no caller. */
+  let detached = false;
+
   const finish = (outcome: SpawnOutcome) => {
     if (settled) return;
     settled = true;
+    if (lingerTimer) { clearTimeout(lingerTimer); lingerTimer = null; }
     clearFirstEventTimer();
     clearInitIdle();
     for (const timer of escalation) clearTimeout(timer);
@@ -1419,6 +1741,8 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
   };
 
   const emit = (event: StreamEvent) => {
+    // A lingering process's words are nobody's attempt (#503): the spawn resolved.
+    if (detached) return;
     lastEventAt = Date.now();
     sawEvent = true;
     // The init→result bound measures silence in PRODUCTIVE events, by the same
@@ -1442,6 +1766,13 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
       if (firstEventTimer) { clearTimeout(firstEventTimer); firstEventTimer = null; }
     }
     try { request.onEvent?.(event); } catch { /* a listener must not kill the run */ }
+  };
+
+  /** Let a held hook error out — it was a hook's own answer, not a transport failure (#536). */
+  const releaseHookError = (): void => {
+    const held = heldHookError;
+    heldHookError = null;
+    if (held) emit(held);
   };
 
   /**
@@ -1477,7 +1808,7 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
    * the console used to answer that it was not running at all.
    */
   let closedFor: InputCloseCause | null = null;
-  /** The background hold's clock, and whether it has run out — see `holdForBackground`. */
+  /** The background hold's clock, and whether it has run out — see `armBackgroundHold`. */
   let backgroundHold: NodeJS.Timeout | null = null;
   let holdExpired = false;
   const noteInputClosed = (cause: InputCloseCause): void => {
@@ -1485,6 +1816,57 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     closedFor = cause;
     if (backgroundHold) { clearTimeout(backgroundHold); backgroundHold = null; }
     emit({ kind: 'input-closed', cause, at: new Date().toISOString() });
+    armLinger(cause);
+  };
+
+  /*
+   * A session whose process outlives its word (steady-console phase 15, #503).
+   * With the input closed, the turn's `result` in and an outcome recorded, the
+   * session has nothing left to say — but the CLI waits for an in-turn
+   * background shell before it exits, and the lane, the grant and the usage
+   * brake's seat used to wait with it. `LINGER_GRACE_MS` after the close the
+   * spawn resolves `lingering` although the child lives: the attempt settles on
+   * the facts, and the leader is the reaper's — sampled on, ended through the
+   * ladder with its group at the CLI's own ceiling after the close
+   * (`SessionReaper.linger`), its later events nobody's attempt. A waker of
+   * its own still running (an agent, a monitor) is a session still working,
+   * and never lingers. (Its state — `lingerTimer`, `inputClosedAt`, `detached` —
+   * is declared above `finish`, which clears the timer.)
+   */
+  const armLinger = (cause: InputCloseCause): void => {
+    const grace = request.lingerGraceMs ?? LINGER_GRACE_MS;
+    if (grace <= 0 || settled || cause === 'abort' || cause === 'epipe' || request.conversation) return;
+    inputClosedAt = Date.now();
+    lingerTimer = setTimeout(() => {
+      lingerTimer = null;
+      // A `close` already settled it (and cleared this timer). A leader that
+      // exited while a grandchild holds its pipe has no `close` yet — and is
+      // exactly a session whose shell outlives its word.
+      if (settled || !child.pid) return;
+      if (!phaseTurnDone || turnOpen || holdingBackground() || !outcomeRecorded()) return;
+      lingerNow(child.pid);
+    }, grace);
+    lingerTimer.unref?.();
+  };
+  const lingerNow = (leader: number): void => {
+    const until = inputClosedAt + Math.max(1, request.bgWaitCeilingMs ?? BG_WAIT_CEILING_MS);
+    const lingering: LingeringSession = {
+      pid: leader,
+      since: new Date(inputClosedAt).toISOString(),
+      until: new Date(until).toISOString(),
+      tasks: [...backgroundTasks].map(([id, task]) => ({
+        id, description: task.description, ...(task.taskType ? { taskType: task.taskType } : {}),
+      })),
+    };
+    // Read before the runner consumes it: a parked session's detached jobs are spared, as `ended` spares them.
+    sessionReaper.linger(leader, until, { spare: parkedOutcome(outcomeFile) });
+    request.signal?.removeEventListener('abort', onAbort);
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    stdoutLines.flush();
+    releaseHookError();
+    flushPartials();
+    detached = true;
+    finish(endOutcome(null, null, lingering));
   };
 
   // EPIPE on a child that has already gone is normal, not a fault: it means the
@@ -1541,16 +1923,29 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     }, Math.max(1, request.bgWaitCeilingMs ?? BG_WAIT_CEILING_MS));
     backgroundHold.unref?.();
   };
-  const holdForBackground = (): boolean => {
-    if (holdExpired || !holdingBackground()) return false;
-    // One clock for the whole hold, from its first turn — never re-armed by a
-    // later one, so a monitor waking the session every few minutes cannot hold
-    // the input open for ever.
-    if (!backgroundHold) {
-      armBackgroundHold();
-    }
-    return true;
+
+  /* ---- the session's word, and what holds its input ---- */
+
+  /**
+   * Has this session recorded an outcome (steady-console phase 15, N-13,
+   * #503)? A result's declaring `structured_output`, or the outcome file
+   * written since this spawn began — the runner consumes an older one before
+   * it spawns (`armOutcomeFile`), so a file here is this session's word.
+   */
+  const outcomeFile = request.env?.PE_OUTCOME_FILE;
+  const outcomeRecorded = (): boolean => {
+    if (structuredDeclares(structuredOutput)) return true;
+    if (!outcomeFile) return false;
+    try { return statSync(outcomeFile).mtimeMs >= started - 1_000; } catch { return false; }
   };
+  /** The close rule's deferral fields as they stand now — what the idle closer's line repeats. */
+  const deferredNow = (): CloseDeferred => ({
+    wroteUntagged: untaggedAt !== null,
+    unecho: [...unecho],
+    holding: holdingBackground() && !holdExpired,
+    queuedTurns: lastQueuedTurns,
+    declared: outcomeRecorded(),
+  });
 
   /* ---- the idle watchdog ---- */
 
@@ -1624,7 +2019,8 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
       const reason = unecho.size
         ? `${unecho.size} operator message(s) were never echoed back`
         : 'the session stopped streaming with stdin still open';
-      log.warn('spawn.idle-close', { afterMs: quiet, reason, pid: child.pid });
+      // …with what held it open, as `spawn.close-deferred` names it (#452).
+      log.warn('spawn.idle-close', { afterMs: quiet, reason, pid: child.pid, ...deferredNow() });
       emit({ kind: 'idle', afterMs: quiet, reason });
       closeStdin('idle');
     }, Math.max(1, delay));
@@ -1646,7 +2042,7 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
       // failure. Everything the console sends is tagged.
       const mark = operatorMark(text);
       if (mark) { unecho.add(mark); unechoAt.set(mark, Date.now()); }
-      else sentSinceLastResult = true;
+      else untaggedAt = Date.now();
       injected++;
       // A message opens a turn; only its completed `result` closes it.
       turnOpen = true;
@@ -1863,6 +2259,8 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     const type = message.type;
     const sub = typeof message.subtype === 'string' ? message.subtype : undefined;
     const parent = typeof message.parent_tool_use_id === 'string' ? message.parent_tool_use_id : undefined;
+    // A held hook error goes out ahead of any frame but the blocked result it belongs to (#536).
+    if (heldHookError && !(type === 'user' && carriesTransportOf(message, heldHookError.name))) releaseHookError();
     // The conversation moved: what separates a new turn's `result` from a
     // repeat of the last one (see the `result` handler).
     if (type === 'user' || type === 'assistant' || type === 'stream_event'
@@ -1968,6 +2366,8 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
         ...(known?.summary ? { target: known.summary } : {}),
         ...(reason ? { reason: reason.slice(0, MAX_RESULT_TEXT) } : {}),
         ...(typeof message.decision_reason_type === 'string' ? { reasonType: message.decision_reason_type } : {}),
+        // Its own time: the announcement arrives as the CLI denies (N-33).
+        at: new Date().toISOString(),
         source: 'stream',
       });
       return;
@@ -1987,6 +2387,7 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
           ? message.task_type.slice(0, 40) : undefined;
         const toolUseId = typeof message.tool_use_id === 'string' ? message.tool_use_id : '';
         const tool = toolUseId ? toolInfo.get(toolUseId)?.name : undefined;
+        const summary = toolUseId ? toolInfo.get(toolUseId)?.summary : undefined;
         backgroundTasks.set(taskId, {
           description, ...(taskType ? { taskType } : {}), ...(tool ? { tool } : {}),
           ...(message.owned_by_subagent === true ? { ownedBySubagent: true } : {}),
@@ -2002,6 +2403,7 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
           ...(description ? { description } : {}),
           ...(message.owned_by_subagent === true ? { ownedBySubagent: true } : {}),
           ...(toolUseId ? { toolUseId: toolUseId.slice(0, 80) } : {}),
+          ...(summary ? { summary } : {}),
         });
       } else if (taskId) {
         backgroundTasks.delete(taskId);
@@ -2016,12 +2418,20 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     // Hook lifecycle, when asked for. Only the settled ones are worth a line:
     // started/progress would treble the volume and say nothing new.
     if (type === 'system' && sub === 'hook_response') {
-      emit({
+      const hook: Extract<StreamEvent, { kind: 'hook' }> = {
         kind: 'hook',
         name: String(message.hook_name ?? 'hook'),
         event: String(message.hook_event ?? ''),
         outcome: typeof message.outcome === 'string' ? message.outcome : undefined,
-      });
+      };
+      // An error may be a hook this console serves that could not be reached
+      // (#536): the next frame says which.
+      if (hook.outcome === 'error') {
+        releaseHookError();
+        heldHookError = hook;
+        return;
+      }
+      emit(hook);
       return;
     }
 
@@ -2032,6 +2442,12 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
       const utilization = typeof info.utilization === 'number' ? info.utilization : undefined;
       const usingOverage = typeof info.isUsingOverage === 'boolean' ? info.isUsingOverage : undefined;
       if (usingOverage && creditFromUsd === undefined) creditFromUsd = costUsd;
+      lastLimits = {
+        status: String(info.status ?? 'unknown'),
+        ...(typeof info.rateLimitType === 'string' ? { window: info.rateLimitType } : {}),
+        ...(typeof info.resetsAt === 'number' ? { resetsAt: info.resetsAt } : {}),
+        ...(usingOverage === undefined ? {} : { usingOverage }),
+      };
       emit({
         kind: 'limits',
         status: String(info.status ?? 'unknown'),
@@ -2063,9 +2479,11 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     if (type === 'system' && sub === 'api_retry') {
       const error = typeof message.error === 'string' && message.error ? message.error : undefined;
       const documented = error && (API_RETRY_ERRORS as readonly string[]).includes(error) ? error : undefined;
-      const detail = firstString(message, ['message', 'detail']) ?? error;
+      const words = firstString(message, ['message', 'detail']);
+      const detail = words ?? error;
       const category = documented ?? inferRetryCategory(detail);
       if (category) retryCategories.push(category);
+      if (documented && words) apiSaid[documented] = words.slice(0, MAX_API_PART);
       const count = (key: string): number | undefined =>
         (typeof message[key] === 'number' ? message[key] as number : undefined);
       const maxRetries = count('max_retries');
@@ -2142,10 +2560,15 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
       }
       if (apiSpeaking) {
         if (apiError) apiErrors.push(apiError);
+        const spoken: string[] = [];
         for (const block of content?.content ?? []) {
           const item = block as { type?: string; text?: string };
-          if (item.type === 'text' && item.text) noteApiPart(item.text);
+          if (item.type === 'text' && item.text) {
+            noteApiPart(item.text);
+            spoken.push(item.text);
+          }
         }
+        if (apiError && spoken.length) apiSaid[apiError] = spoken.join('\n').slice(0, MAX_API_PART);
       }
       for (const block of content?.content ?? []) {
         const item = block as { type?: string; text?: string; name?: string; id?: string; input?: unknown };
@@ -2266,16 +2689,26 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
         const item = block as { type?: string; tool_use_id?: string; is_error?: boolean; content?: unknown };
         if (item.type !== 'tool_result' || typeof item.tool_use_id !== 'string' || !item.tool_use_id) continue;
         results++;
+        const arrived = Date.now();
         const ms = toolDuration(item.tool_use_id);
         const detail = resultDetail(item.content);
+        if (item.is_error === true) noteErrored(item.tool_use_id, arrived);
         // The words the session READ when the CLI said no: paired to a denial
         // by id, or in the CLI's own refusal sentence. Never an interrupted
         // call's "the tool use was rejected" (see `REFUSAL_RE`).
-        const refused = item.is_error === true && (deniedIds.has(item.tool_use_id) || REFUSAL_RE.test(detail));
+        const full = resultFullText(item.content);
+        // A hook this console serves could not be reached (#536): the call was
+        // blocked because no answer came — a transport failure, never a refusal.
+        const transport = item.is_error === true ? hookTransportOf(full) : null;
+        if (transport) {
+          transportIds.add(item.tool_use_id);
+          if (heldHookError?.name === transport.hook) heldHookError = null;
+        }
+        const announced = deniedIds.has(item.tool_use_id);
+        const refused = !transport && item.is_error === true && (announced || REFUSAL_RE.test(detail));
         // The commits this call's git printed, from the UNCLIPPED text — the
         // scope-drift credit's "by its session" (control-tower phase 63, #88).
         // A subagent's count: delegated work is the phase's work.
-        const full = resultFullText(item.content);
         const commits = printedCommits(full);
         // A subagent's output is its own; the lane's reading is its own conversation's.
         const suspected = parent ? null : suspectedStepOf(full);
@@ -2287,6 +2720,8 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
           detail,
           ...(refused ? {
             refused: true,
+            ...(announced ? {} : { unannounced: true as const }),
+            at: new Date(arrived).toISOString(),
             tool: toolInfo.get(item.tool_use_id)?.name ?? 'tool',
             // What was refused, so the journal line names a target as the
             // denial ledger's does (TRS-8) — not only the sentence the session read.
@@ -2298,6 +2733,13 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
           ...(commits.length ? { commits } : {}),
           ...(suspected ? { suspected } : {}),
         });
+        if (transport) {
+          emit({
+            kind: 'hook-transport',
+            tool: toolInfo.get(item.tool_use_id)?.name ?? transport.hook.replace(/^[^:]*:/, ''),
+            hook: transport.hook, error: transport.error, toolUseId: item.tool_use_id, url: transport.url,
+          });
+        }
       }
       if (results) return;
 
@@ -2371,6 +2813,9 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
           if (!entry || typeof entry !== 'object') return [];
           const denial = entry as { tool_name?: unknown; tool_use_id?: unknown; tool_input?: unknown };
           const toolUseId = typeof denial.tool_use_id === 'string' && denial.tool_use_id ? denial.tool_use_id : undefined;
+          // The CLI lists a call a hook's transport failure blocked as denied
+          // (`reasonType: hook`); nothing denied it (#536).
+          if (toolUseId && transportIds.has(toolUseId)) return [];
           const target = summarise(denial.tool_input);
           return [{
             tool: typeof denial.tool_name === 'string' && denial.tool_name ? denial.tool_name : 'tool',
@@ -2381,7 +2826,8 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
         for (const denial of permissionDenials) {
           if (denial.toolUseId && deniedIds.has(denial.toolUseId)) continue;
           if (denial.toolUseId) deniedIds.add(denial.toolUseId);
-          emit({ kind: 'permission-denied', ...denial, source: 'result' });
+          // Dated by the refused result the session read, not by this flush (N-33).
+          emit({ kind: 'permission-denied', ...denial, at: deniedAt(denial.toolUseId), source: 'result' });
         }
       }
       // A `defer` (phase 14, spike S3): the call is kept on the result for a
@@ -2435,23 +2881,39 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
       // written before it ended (#259): the CLI folded it into the turn without
       // an echo. Left in `unecho`, that tag held stdin open until the idle
       // closer, ten minutes later, on every wrap-up steer the console sends.
-      if (message.queued_turn_count === 0 && !terminalReason?.startsWith('aborted') && unecho.size) {
-        const before = Date.now() - FOLDED_MARK_GRACE_MS;
-        const folded = [...unecho].filter((mark) => (unechoAt.get(mark) ?? 0) <= before);
-        for (const mark of folded) { unecho.delete(mark); unechoAt.delete(mark); }
-        if (folded.length) log.info('spawn.folded-unechoed', { marks: folded, pid: child.pid });
-      }
+      // …and the rule is one pure decision (`closeDecision`, steady-console
+      // phase 15, #452, N-13): an untagged write drains as a mark does, and an
+      // outcome recorded closes the input at the result that said it.
+      const at = Date.now();
+      const queued = typeof message.queued_turn_count === 'number' && Number.isFinite(message.queued_turn_count)
+        ? Math.max(0, message.queued_turn_count) : undefined;
+      lastQueuedTurns = queued ?? null;
+      const decision = closeDecision({
+        newTurn,
+        conversation: Boolean(request.conversation),
+        ...(queued === undefined ? {} : { queuedTurns: queued }),
+        aborted: Boolean(terminalReason?.startsWith('aborted')),
+        ...(untaggedAt === null ? {} : { untaggedAgeMs: at - untaggedAt }),
+        unecho: [...unecho].map((mark) => ({ mark, ageMs: at - (unechoAt.get(mark) ?? 0) })),
+        holding: holdingBackground(),
+        holdExpired,
+        declared: outcomeRecorded(),
+      });
+      for (const mark of decision.drained) { unecho.delete(mark); unechoAt.delete(mark); }
+      if (decision.drained.length) log.info('spawn.folded-unechoed', { marks: decision.drained, pid: child.pid });
+      if (decision.untaggedDrained) untaggedAt = null;
       if (!newTurn) { armIdle(); return; }
       phaseTurnDone = true;
-      const wroteUntagged = sentSinceLastResult;
-      sentSinceLastResult = false;
+      untaggedAt = null;
       // A conversation's stdin is the operator's, and only an abort closes it.
-      if (request.conversation) return;
+      if (decision.cause === null) return;
+      if (decision.cause !== 'idle') { closeStdin(decision.cause); return; }
       // …and not while the session's own agents or monitors still work: their
-      // notification starts its next turn (#170, `holdForBackground`).
-      if (!wroteUntagged && !unecho.size && !holdForBackground()) {
-        closeStdin(holdExpired && holdingBackground() ? 'background-ceiling' : 'turn-end');
-      } else armIdle();
+      // notification starts its next turn (#170) — one clock for the whole
+      // hold, from its first turn, never re-armed by a later one.
+      if (decision.hold && !backgroundHold) armBackgroundHold();
+      log.info('spawn.close-deferred', { pid: child.pid, ...decision.deferred });
+      armIdle();
     }
   };
 
@@ -2477,20 +2939,11 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     finish(fail(reason, started, shown, resolveCaps(request)));
   });
 
-  child.on('close', (code, sig) => {
-    request.signal?.removeEventListener('abort', onAbort);
-    stdinOpen = false;
-    // What it left behind: its group, and its orphaned test runners — unless it
-    // parked on a wait, the shape of a job it detached on purpose (#222).
-    if (child.pid) {
-      const leader = child.pid;
-      void sessionReaper.ended(leader, { spare: parkedOutcome(request.env?.PE_OUTCOME_FILE) })
-        .catch((error) => log.warn('session.reap-failed', { error: String(error) }));
-    }
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-    stdoutLines.flush();
-    flushPartials();
-
+  /**
+   * The outcome of this spawn: at the child's `close`, or — lingering (#503) —
+   * while it lives, with no exit code and its open tasks on `lingering`.
+   */
+  const endOutcome = (code: number | null, sig: NodeJS.Signals | null, lingering?: LingeringSession): SpawnOutcome => {
     // Result text first: it is the CLI's own account of why it stopped. stderr
     // follows because some failures never reach a result message at all.
     const text = [resultText, stderr].filter(Boolean).join('\n');
@@ -2515,19 +2968,17 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
     const openTasks = [...backgroundTasks].map(([id, task]) => ({
       id, description: task.description, ...(task.taskType ? { taskType: task.taskType } : {}),
     }));
-    // A background task does not outlive its process, whatever the stream last
-    // said about it. Announced here so a lane the runner goes on using — a
-    // closeout, a resume — never counts a dead session's task as outstanding.
-    for (const task of openTasks) emit({ kind: 'background', op: 'ended', taskId: task.id, status: 'process-exited' });
-    finish({
+    return {
       signal: {
         subtype,
         code: code ?? (sig === 'SIGTERM' ? 143 : sig === 'SIGKILL' ? 137 : sig === 'SIGINT' ? 130 : null),
         stopReason,
         text,
         retryCategories,
+        ...(lastLimits ? { limits: { ...lastLimits } } : {}),
         ...(apiText ? { apiText } : {}),
         ...(apiErrors.length ? { apiErrors: [...apiErrors] } : {}),
+        ...(Object.keys(apiSaid).length ? { apiSaid: { ...apiSaid } } : {}),
         model: request.model,
         isError,
         permissionDenials,
@@ -2540,7 +2991,7 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
         costUsd,
         ...(ending?.reason ? { endedReason: ending.reason } : {}),
         ...(terminalReason ? { terminalReason } : {}),
-        ...(openTasks.length ? { backgroundTasks: openTasks } : {}),
+        ...(openTasks.length && !lingering ? { backgroundTasks: openTasks } : {}),
       },
       sessionId,
       ...(resolvedModel ? { resolvedModel } : {}),
@@ -2562,7 +3013,31 @@ export const spawnVia = (request: SpawnRequest, open: SessionOpener): Promise<Sp
       ...(creditFromUsd === undefined ? {} : { creditFromUsd }),
       caps: resolveCaps(request),
       tokens: { ...usage.counters },
-    });
+      ...(lingering ? { lingering } : {}),
+    };
+  };
+
+  child.on('close', (code, sig) => {
+    request.signal?.removeEventListener('abort', onAbort);
+    stdinOpen = false;
+    // What it left behind: its group, and its orphaned test runners — unless it
+    // parked on a wait, the shape of a job it detached on purpose (#222).
+    if (child.pid) {
+      const leader = child.pid;
+      void sessionReaper.ended(leader, { spare: parkedOutcome(request.env?.PE_OUTCOME_FILE) })
+        .catch((error) => log.warn('session.reap-failed', { error: String(error) }));
+    }
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    stdoutLines.flush();
+    releaseHookError();
+    flushPartials();
+
+    const outcome = endOutcome(code, sig);
+    // A background task does not outlive its process, whatever the stream last
+    // said about it. Announced here so a lane the runner goes on using — a
+    // closeout, a resume — never counts a dead session's task as outstanding.
+    for (const id of backgroundTasks.keys()) emit({ kind: 'background', op: 'ended', taskId: id, status: 'process-exited' });
+    finish(outcome);
   });
 });
 

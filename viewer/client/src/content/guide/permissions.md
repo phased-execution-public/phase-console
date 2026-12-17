@@ -298,6 +298,25 @@ filed `unanswerable`, with the reason that holds:
 A relayed question the session did defer across the restart is answered by rule as the console comes
 back, with the outage counted in its wait.
 
+## Delegation
+
+A **delegation** lets a person you name approve one plan's manual gates and answer its cards, without
+becoming the owner. It is granted in Settings ▸ Permissions ▸ **Delegations**, or from a terminal with
+`gate-approve.sh <slug> --delegate <who> --expires <ISO|Nd>`, for one plan, at most 30 days, covering the
+plan's gates and cards. A delegate's approval records `Door: delegated:<id>` on the gate record, and a
+delegate answering a card may press **Allow once** or **Deny** — never a remembered rule, never another
+plan's card, never a card priced `high`. A grant is refused from any session's or pipe's door, and an
+expired or revoked grant ends the door at once while approvals already given stand. The delegations
+ledger, `docs/handoffs/<slug>/gate-delegations.md`, lists every grant with its `Door` — `console` or
+`terminal` — and its state.
+
+A gate's note is kept whole in `docs/handoffs/<slug>/gate-notes/phase-NN.md` — over 8,000 characters the
+press is refused with the count, and nothing is cut. The gate card shows the note's lead with the file's
+name beside it.
+
+Two presses a run's settings keep, on the verification fold, that no session may make: **Evaluator off**
+on a plan, and **Take the waiver back** on a waived line.
+
 ## Writing a rule
 
 The builder, **Add a rule** in Settings ▸ Permissions, covers the forms people get wrong from memory: pick

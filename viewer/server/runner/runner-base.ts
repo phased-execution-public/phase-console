@@ -8,17 +8,18 @@
  * private members. `protected` here means "another link uses it", nothing
  * more. Read the chain in order; `runner.ts` holds the concrete class.
  */
-import { configTreesOf, plantedSince, treeConfigBaseline, type PlantedConfig } from '../git-guard.ts';
-import { originPin, pushFastForward, unpushedIn, type OriginPin } from './unpushed.ts';
+import { auditTreesOf, configTreesOf, plantedSince, treeConfigBaseline, type PlantedConfig } from '../git-guard.ts';
+import { headOf, landedBy, originPin, pushFastForward, unpushedIn, type LandedBy, type OriginPin, type UnpushedTree } from './unpushed.ts';
 import type { ResolvedPolicy } from '../../shared/policy-model.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 import { HANDLED_SESSION_FILE } from '../turn/handled.ts';
 import { INSTANCE_STATE_DIR } from '../config.ts';
 import { log } from '../log.ts';
 import { holdBinds } from '../fleet-hold.ts';
+import { hintedHolderWords } from '../../shared/queue-model.js';
 import { onShutdown, offShutdown, type ShutdownContext } from '../lifecycle.ts';
 import { run as engineRun, readMemoryBlock, readGateStatus, readLint, readText, type Board } from '../engine.ts';
 import { mcpDirective, skillDirective } from '../skills.ts';
@@ -31,6 +32,7 @@ import { continueMcpParkedRecord, DEFAULT_MCP_REQUIRE_TIMEOUT_MS, type McpContin
 import {
   markFor, refusedOutcome, sideAgents, spawnClaude, type SdkDoorAnswer, type SpawnBackend, type SpawnFn, type SpawnHandle, type SpawnOutcome, type SpawnRequest, type StreamEvent,
 } from './spawn.ts';
+import { sessionReaper, type LingerEnd } from './reap.ts';
 import { sessionSchemaArg } from '../../shared/outcome-schema.js';
 import {
   bookedDelta, creditBooked, MAX_COST_MARKS, permissionPromptsFor, relayArmingFor, resolveCaps, sessionRecordOf, type Cap, type CapTable,
@@ -48,6 +50,7 @@ import {
   type PersistedEscalation,
 } from './freeze.ts';
 import { extractCommands, resolveLead, unresolvableLeads, verifyPhase } from './verify.ts';
+import type { UndeterminedRed } from './verify-ledger.ts';
 import { loadVerifyEnv, type VerifyEnv } from './verify-env.ts';
 import {
   failureContext, resumeBrief, resumeInstruction, unblockBrief, type BriefFacts,
@@ -61,7 +64,7 @@ import { ingestRulings, rulingsFile, type Ruling } from './rulings.ts';
 // too — only the ledger path below it is Pro.
 import { DEFAULT_MESSAGING } from '../../shared/message-model.js';
 import {
-  isRegistered, laneNames, orphanIndexLocks, realish, restoreSettledMirror, scopeConfined,
+  isRegistered, laneNames, movableIndexLock, orphanIndexLocks, realish, removableIndexLock, restoreSettledMirror, scopeConfined,
   type LaneNames, type OrphanIndexLock, type RadarState, type RunGitView,
   managedRoots,
   stagingHome,
@@ -75,7 +78,7 @@ import {
   type EvidenceDeps, type PhaseEvidence, type Situation,
 } from './situation.ts';
 import {
-  accountRung, chargeRung, errandFor, nextRung, rungKey, rungsFor, rungSettledPayload, rungWasWithdrawn, personRetryOwed, settleRung, settleRungRecord,
+  accountRung, chargeRung, errandFor, nextRung, rungKey, rungsFor, rungSettledPayload, rungWasWithdrawn, RUNG_WITHDRAWN_NOTE, TREE_LOCKED_RUNG_NOTE, personRetryOwed, settleRung, settleRungRecord,
   DEFAULT_LADDER_CAPS, type LadderCaps, type Rung,
 } from './ladder.ts';
 import type { RungRecord, Actor, WaitBeside } from './state.ts';
@@ -93,9 +96,11 @@ import {
 } from './state.ts';
 import { consumeOutcome, outcomeFileFor, readOutcome, type PhaseOutcome } from './outcome.ts';
 import {
-  AdmissionAborted, autopilotOwner, type Scheduler, type ScopeGrant,
+  AdmissionAborted, autopilotOwner, type LanePlace, type Scheduler, type ScopeGrant,
 } from './scheduler.ts';
 import { formatScope, repoKeyOf, scopesIntersect } from '../../shared/scope.js';
+import { KEEPER_STATUSES, VERDICT_OWED_STATUSES, owesVerification } from './state.ts';
+import { PERSON_SLOT_BY } from '../../shared/ladder-model.js';
 import { Journal } from './journal.ts';
 import { Transcript } from './transcript.ts';
 import { checkAuth, type AuthStatus } from './auth.ts';
@@ -104,7 +109,7 @@ import {
   type Approvals, type PermissionProfile,
 } from './approvals.ts';
 import {
-  CLOSEOUT_MAX_TURNS, DEFAULT_BUDGET_RAISE_PCT, LADDER_STATES, ladderClassifies, LEASE_REFRESH_MS, LIMIT_ACTION_COOLDOWN_MS, LIMIT_RETRY_BURST, LIMIT_RETRY_WINDOW_MS, LIVENESS_GIT_EVERY_MS, LIVENESS_TICK_MS, LOCK_BACKOFF_MAX_MS, LOCK_CAP_PARK_NOTE, LOCK_WAIT_CAP_MS, MAX_ATTEMPTS, MAX_INJECT_KEYS, MCP_AUTH_PARK_NOTE, MCP_PARK_NOTE, SHUTDOWN_LADDER_MS, SIGTERM_GRACE_MS, TEARDOWN_SETTLES, VERIFICATION_PARK_NOTE, VERIFY_ANSWER_MS, VERIFY_TIMEOUT_MS, DEFAULT_WAIT_BUDGET_MS, WAIT_DEFAULT_MS, WAIT_MAX_PER_PHASE, applySettings, authRefusal, briefForRung, closeoutPrompt, condenseSaid, escalateModel, fixVerificationInstruction, frameQuestion, frameSteer, prBlockText, preflight, reasonOf, survivingChildren, unattendedDirective, waitResumePrompt, wakeSignal, type AskResult, type Lane, type McpResolution, type ReboardRequest, type RecoverMode, type RecoverOptions, type RunSettingsPatch, type RunnerDeps, type RunnerEvent, type StartOptions,
+  CLOSEOUT_MAX_TURNS, DEFAULT_BUDGET_RAISE_PCT, LADDER_STATES, ladderClassifies, LEASE_REFRESH_MS, LIMIT_ACTION_COOLDOWN_MS, LIMIT_RETRY_BURST, LIMIT_RETRY_WINDOW_MS, LIVENESS_GIT_EVERY_MS, LIVENESS_TICK_MS, LOCK_BACKOFF_MAX_MS, LOCK_CAP_PARK_NOTE, LOCK_WAIT_CAP_MS, MAX_ATTEMPTS, MAX_INJECT_KEYS, MCP_AUTH_PARK_NOTE, MCP_PARK_NOTE, SHUTDOWN_LADDER_MS, SIGTERM_GRACE_MS, TEARDOWN_SETTLES, VERIFICATION_PARK_NOTE, VERIFY_ANSWER_MS, VERIFY_TIMEOUT_MS, DEFAULT_WAIT_BUDGET_MS, WAIT_DEFAULT_MS, WAIT_MAX_PER_PHASE, applySettings, authRefusal, briefForRung, closeoutPrompt, condenseSaid, escalateModel, fixVerificationInstruction, frameQuestion, frameSteer, prBlockText, preflight, reasonOf, survivingChildren, unattendedDirective, waitResumePrompt, wakeSignal, type AskResult, type Lane, type McpResolution, type WorkLoads, type ReboardRequest, type RecoverMode, type RecoverOptions, type RunSettingsPatch, type RunnerDeps, type RunnerEvent, type StartOptions,
   LOCK_MIRROR_ENV,
 } from './runner-core.ts';
 import type { Runner } from './runner.ts';
@@ -206,9 +211,14 @@ export type BoardingVerdict =
   | { boarded: true }
   | { queued: { position: number | null; behind?: { kind: string; slug: string; phase: number | null; owner: string } } };
 
-/** What a halt may carry beside its sentence: a refusal's evidence (#57), a reached cap (one-pool phase 7). */
+/**
+ * What a halt may carry beside its sentence: a refusal's evidence (#57), a
+ * reached cap (one-pool phase 7), a red lint's problem lines (steady-console
+ * phase 4, #487 — at most 20 of at most 300 characters, `keptLintLines`).
+ */
 export type HaltExtra = {
   evidence?: RetirementEvidence;
+  issues?: readonly string[];
 };
 
 /** The sessions that ARE a phase's lane — the ones whose hook a tool card holds (#220). */
@@ -230,6 +240,10 @@ export abstract class RunnerBase {
   protected abstract armLeaseTimer(lane: Lane, owner: string): void;
   protected abstract armLivenessTicker(): void;
   protected abstract armParkPoke(phase: number, untilIso: string): void;
+  /** Release a retry-storm park (steady-console phase 10, #530) — see `Runner.releaseRetryStorm`; answers whether it did. */
+  protected abstract releaseRetryStorm(phase: number, by: 'probe' | 'clock'): boolean;
+  /** Drop the connectivity probe subscriptions of retry-storm parks — one phase's, or every one. */
+  protected abstract dropStormProbes(phase?: number): void;
   /** Re-read every usage wall this run's phases are parked on (control-tower phase 54, #78); answers how many moved. */
   abstract rereadWalls(trigger: 'reading' | 'spend' | 'reprobe' | 'switch'): number;
   protected abstract clearWallProbe(phase: number): void;
@@ -238,9 +252,22 @@ export abstract class RunnerBase {
     verification: VerifySummary,
     askable?: VerifySummary['notRun'],
   ): Promise<boolean>;
+  /**
+   * Reds nothing can tell from the baseline's (steady-console phase 17, #566),
+   * put to a person on ONE card: inherited (Allow) or the phase's own (Deny),
+   * and who said so. Null when the phase parked or halted instead.
+   */
+  protected abstract askUndetermined(
+    phase: number,
+    reds: readonly UndeterminedRed[],
+  ): Promise<{ inherited: boolean; by: string } | null>;
   protected abstract attempt(phase: number, prompt: string, model: string, owner: string, lane: Lane, chosen?: PhaseOptions, opts?: AttemptOptions): Promise<{ carryOn: boolean; completed: boolean; }>;
   protected abstract board(): Promise<Board>;
   protected abstract boardingBlocked(): 'stopped' | 'halted' | 'pause' | 'frozen' | null;
+  /** Drop what a dead gate read or a park left on a phase that is starting (steady-console phase 3, #508) — `RunnerLoop`. */
+  protected abstract dropStaleHolds(record: PhaseRecord, why: 'boarded' | 'recovery'): void;
+  /** Lift the run's `nothing-ready` halt where phase N's session starts — `RunnerLoop`. */
+  protected abstract liftNothingReady(phase: number, why: 'boarded' | 'recovery'): void;
   protected abstract checkpointForShutdown(context?: ShutdownContext): Promise<void>;
   protected abstract clearLeaseTimer(lane: Lane): void;
   protected abstract clearParkPoke(phase: number): void;
@@ -255,6 +282,14 @@ export abstract class RunnerBase {
   /** Every baseline still measuring beside a session, awaited (control-tower phase 105). */
   protected abstract settleBaselines(): Promise<void>;
   protected abstract boardingWipBlock(phase: number, lane: Lane): Promise<string>;
+  /**
+   * Board a FRESH session of `phase` inside `lane`, a lane whose grant a
+   * recovery already holds (steady-console phase 14, #502) — the loop's own
+   * boarding (`RunnerLoop.runPhaseAdmitted`), so the brief, the boot mail and
+   * the attempt's bookkeeping are one code path. `lost` is the session the
+   * brief starts over from. Answers the boarding's `carryOn`.
+   */
+  protected abstract boardFreshOnGrant(phase: number, lane: Lane, hint: BoardingHint, lost: string): Promise<boolean>;
   protected abstract disarmLivenessTicker(): void;
   protected abstract endLaneStall(phase: number): void;
   protected abstract syncGitProbe(): void;
@@ -360,10 +395,11 @@ export abstract class RunnerBase {
   protected settleOpenRung(
     phase: number, outcome: NonNullable<RungRecord['outcome']>, note?: string, costUsd?: number,
     cause?: RungCause,
+    haltKind?: string | null,
   ): RungRecord | null {
     const slot = this.state?.recoveries?.[String(phase)];
     if (!slot) return null;
-    const settled = settleRung(slot, outcome, costUsd, note, cause);
+    const settled = settleRung(slot, outcome, costUsd, note, cause, haltKind);
     if (settled) this.record('phase.rung-settled', rungSettledPayload(settled), phase);
     return settled;
   }
@@ -395,8 +431,11 @@ export abstract class RunnerBase {
     // instead: the rung is closed, nothing is charged, and `countedRungs`
     // ignores it, so the remedy is still there to climb on the next tick.
     if (!record?.attemptStartedAt || record.attemptStartedAt < since) {
-      if (!rungWasWithdrawn(record, { at: since })) return;
       for (const open of slot.rungs!.filter((r) => (r.outcome === 'running' || r.outcome == null) && r.at < since)) {
+        // Whatever the record reads now — `pending`, `gated`, `parked`,
+        // `interrupted` (steady-console phase 3, #553): no attempt began, so
+        // nothing was tried. A rung whose turn is no session keeps #16's rule.
+        if (!record || !rungWasWithdrawn(record, { at: since, rung: open.rung })) continue;
         // A PERSON's Retry is not the ladder's to withdraw (control-tower phase
         // 91, #131): a halt that emptied the queue took its lane, not the
         // press. While the record still carries the person's hint the rung
@@ -405,7 +444,9 @@ export abstract class RunnerBase {
           this.record('phase.retry-kept', { rung: open.rung, at: open.at, by: open.by }, phase);
           continue;
         }
-        settleRungRecord(slot, open, 'withdrawn', undefined, 'the lane never spawned — the record never moved past pending');
+        // The run-level halt that took the lane is stamped (N-34): a streak of
+        // withdrawals under one halt counts toward the phase's caps.
+        settleRungRecord(slot, open, 'withdrawn', undefined, RUNG_WITHDRAWN_NOTE, undefined, state.halt?.kind ?? null);
         this.record('phase.rung-settled', { ...rungSettledPayload(open), by: 'attempt-end' }, phase);
       }
       return;
@@ -425,7 +466,11 @@ export abstract class RunnerBase {
             ? { outcome: 'interrupted', note: record?.note ? `the attempt was interrupted — ${record.note.slice(0, 120)}` : 'the attempt was interrupted' }
             : status === 'pending' && record?.boardingHint
               ? { outcome: 'interrupted', note: `the ladder re-boarded the phase (${record.boardingHint.rung}) before this rung settled` }
-              : { outcome: 'failed', note: `the record reads ${status}` };
+              // A boarding an index.lock stopped before its session (#682):
+              // the remedy never ran, and the lock — not the rung — is why.
+              : status === 'pending' && record?.halt?.kind === 'run-tree-locked'
+                ? { outcome: 'interrupted', note: TREE_LOCKED_RUNG_NOTE }
+                : { outcome: 'failed', note: `the record reads ${status}` };
     // WHY (control-tower phase 5, #36): an attempt the API refused entry to
     // — the credential wall the runner stamped on the record during THIS
     // lane — says nothing about the remedy it was climbing. The rung is not
@@ -459,11 +504,24 @@ export abstract class RunnerBase {
   }
   protected abstract release(phase: number, owner: string): Promise<void>;
   protected abstract mirrorLock(phase: number, verb: 'claim' | 'release'): Promise<void>;
+  /** Wait for the lock mirrors in flight to land, at most `maxMs`: true when they did (#487's second read). */
+  protected abstract lockMirrorsSettled(maxMs: number): Promise<boolean>;
   protected abstract resolveMcp(phase: number, chosen: PhaseOptions): Promise<McpResolution>;
+  /**
+   * What a session doing this phase's OWN work loads (steady-console phase 10,
+   * #575): `resolveMcp` — or the boarding's `resolved` answer — then, under a
+   * `require` park, nothing; else the MCP file (`armMcp`), `--strict-mcp-config`
+   * for an emptied set and the plugin set (`pluginSetFor`). Declared here because
+   * `resumeWithInstruction` and the repair live in a base class; the caller
+   * decides what a park does (`parkOnMcp`).
+   */
+  protected abstract sessionLoads(phase: number, chosen?: PhaseOptions, resolved?: McpResolution): Promise<WorkLoads>;
   protected abstract resumedStatus(): RunStatus;
   protected abstract retryContext(record: PhaseRecord, halt?: string | null): string;
   protected abstract scopeDirs(phase: number): Promise<string[]>;
-  protected abstract script(script: string, args: string[]): Promise<import("../engine.ts").EngineResult>;
+  protected abstract script(
+    script: string, args: string[], extra?: Pick<import("../engine.ts").EngineExtra, 'retryTimeout'>,
+  ): Promise<import("../engine.ts").EngineResult>;
   protected abstract settleAwaitingVerification(): void;
   /** A sleep a stop, a halt, a wake — or the caller's own `cut` — ends early. */
   protected abstract sleep(ms: number, cut?: AbortSignal): Promise<void>;
@@ -490,6 +548,84 @@ export abstract class RunnerBase {
    * `state.activePhase` and `state.freeze` are all derived from it.
    */
   protected lanes = new Map<number, Lane>();
+
+  /**
+   * Say whether this phase's lane is spending its account (steady-console
+   * phase 10, #499) — what the usage brake counts (`Scheduler.liveOn`). True at
+   * every spawn through the one door (`spawnSession`); false as the lane goes
+   * into the console's own §Verification (`confirmPass`) or a closeout with no
+   * child. A lane with no grant counts nothing either way.
+   */
+  protected markLaneSpending(phase: number, spending: boolean): void {
+    const grant = this.lanes.get(phase)?.grant;
+    if (grant) this.deps.scheduler?.markSpending(grant, spending);
+  }
+
+  /**
+   * The lane's session has ended and the phase only waits for, or runs, the
+   * console's own §Verification or baseline: keep its PLACE — its scope, its
+   * order — and give back its SEAT (steady-console phase 47, #674, #677;
+   * `Scheduler.holdPlace`). A ready phase of any run boards into the seat
+   * while the verdict is still owed; a session spawned on this lane again
+   * takes a seat back first (`reseatLane`), and a red verdict re-boards the
+   * phase reserved, ahead of the others (`keepPlaceAfterRed`).
+   */
+  protected holdLanePlace(phase: number, why: LanePlace['for']): void {
+    const grant = this.lanes.get(phase)?.grant;
+    if (!grant || !this.deps.scheduler?.holdPlace(grant, why)) return;
+    const state = this.state!;
+    state.places = { ...state.places, [String(phase)]: { phase, since: this.now().toISOString(), for: why } };
+    this.record('phase.place-held', { for: why }, phase);
+    this.persist();
+    this.emit('run', { state });
+  }
+
+  /** The lane no longer holds its place without a session: seated again, or ended. */
+  protected clearLanePlace(phase: number): void {
+    const state = this.state;
+    if (!state?.places?.[String(phase)]) return;
+    const { [String(phase)]: _gone, ...rest } = state.places;
+    if (Object.keys(rest).length) state.places = rest;
+    else delete state.places;
+  }
+
+  /**
+   * A lane that held its place went RED and the phase re-opens (steady-console
+   * phase 47, #677): it resumes its own session ahead of the others — reserved
+   * in this run's fill and at admission (`landingReserve`, journalled
+   * `phase.admitted {reserved}`), and its scope and seat kept in the console's
+   * queue until that admission (`Scheduler.keepPlace`).
+   */
+  protected keepPlaceAfterRed(phase: number): void {
+    const grant = this.lanes.get(phase)?.grant;
+    if (!grant?.place) return;
+    this.landingReserve.add(phase);
+    this.deps.scheduler?.keepPlace(grant);
+  }
+
+  /**
+   * Before a session spawns on a lane holding its place, take a seat back
+   * (steady-console phase 47, #677): a seat is a session's. Served ahead of
+   * every queued phase (`Scheduler.seat`). Answers false when the wait was cut
+   * — the run stopped, or its grants were dropped — and the spawn is refused.
+   */
+  protected async reseatLane(phase: number, mode: string): Promise<boolean> {
+    const grant = this.lanes.get(phase)?.grant;
+    const scheduler = this.deps.scheduler;
+    if (!grant?.place || !scheduler) return true;
+    const heldMs = this.now().getTime() - grant.place.since;
+    try {
+      const waitedMs = await scheduler.seat(grant, this.abort ? { signal: this.abort.signal } : {});
+      this.clearLanePlace(phase);
+      this.record('phase.place-seated', { mode, heldMs, waitedMs }, phase);
+      this.persist();
+      this.emit('run', { state: this.state! });
+      return true;
+    } catch (error) {
+      if (error instanceof AdmissionAborted) return false;
+      throw error;
+    }
+  }
 
   /**
    * A tool card for this phase was raised (`open`) or decided (one-pool phase
@@ -545,8 +681,15 @@ export abstract class RunnerBase {
     dir: string; root: string; declared?: string; refused?: string;
     /** `Verify in: .` (or none) at a mirror root that is no git tree, moved to its one mount (#311). */
     mount?: string;
-    /** Where a docs-only line runs: the docs root, when the plan's lines are judged at a mirror's root (#357). */
+    /**
+     * Where a docs-only line runs: the docs root, whenever the lines are judged
+     * in a run mirror whose root is not the docs root (#357; steady-console
+     * phase 19, #515 — a mirror whose root is mounted, and a mounted `Verify
+     * in:`, included) — beside `mirrorRoot`, the mirror's root, from which the
+     * line's own directory is carried over to the docs root.
+     */
     docsRoot?: string;
+    mirrorRoot?: string;
   }> {
     const root = resolve(this.laneRoot(phase));
     const declared = (await this.deps.verifyIn?.(this.state!.slug, phase))?.trim();
@@ -559,31 +702,35 @@ export abstract class RunnerBase {
     const state = this.state!;
     const mirror = Boolean(state.workRoot && state.mountedRepos?.length) && resolve(state.workRoot!) === root;
     const bare = mirror && !(state.mountedRepos ?? []).some((rel) => !rel || rel === '.') && !existsSync(join(root, '.git'));
+    // EVERY mirror whose root is not the docs root sends its docs-only lines
+    // there (steady-console phase 19, #515). It was the bare mirror alone, on
+    // the reading that a mounted root's `docs/` is the phase's own edit; but
+    // that copy stops where the run forked, while the handoffs, plans and
+    // release notes a session writes live in the docs root, so `test -s
+    // docs/…/release-d.md` read red after the work was proven.
+    const docs = mirror && resolve(state.root) !== root ? { docsRoot: state.root, mirrorRoot: root } : {};
     if (bare && (!declared || declared === '.')) {
-      // Only a BARE mirror sends docs-only lines to the docs root: one whose
-      // root is mounted is the run branch's own tree of the root, `docs/`
-      // included, and a phase that edited a doc there is judged on its edit.
-      const docsRoot = resolve(state.root) !== root ? state.root : undefined;
+      const docsRoot = docs.docsRoot;
       const mounts = (state.mountedRepos ?? []).filter((rel) => rel && rel !== '.');
       const only = mounts.length === 1 ? mounts[0]! : null;
       // …and a plan whose lines `cd <mount>` (or name `<mount>/…`) already
       // speak from the root: moving them into the mount would break them.
       if (only && existsSync(join(root, only)) && !(await this.linesNameMount(phase, only))) {
-        return { dir: join(root, only), root, ...(declared ? { declared } : {}), mount: only, ...(docsRoot ? { docsRoot } : {}) };
+        return { dir: join(root, only), root, ...(declared ? { declared } : {}), mount: only, ...(docsRoot ? docs : {}) };
       }
-      return { dir: root, root, ...(declared ? { declared } : {}), ...(docsRoot ? { docsRoot } : {}) };
+      return { dir: root, root, ...(declared ? { declared } : {}), ...docs };
     }
-    if (!declared) return { dir: root, root };
+    if (!declared) return { dir: root, root, ...docs };
     const target = resolve(root, declared);
     if (!(target === root || target.startsWith(`${root}/`))) {
-      return { dir: root, root, declared, refused: 'it resolves outside the repository root' };
+      return { dir: root, root, declared, refused: 'it resolves outside the repository root', ...docs };
     }
     try {
       if (!statSync(target).isDirectory()) throw new Error('not a directory');
     } catch {
-      return { dir: root, root, declared, refused: 'no such directory under the repository root' };
+      return { dir: root, root, declared, refused: 'no such directory under the repository root', ...docs };
     }
-    return { dir: target, root, declared };
+    return { dir: target, root, declared, ...docs };
   }
 
   /** Does any §Verification or Setup line of this phase `cd` into `mount`, or name a path under it? (#311) */
@@ -990,6 +1137,25 @@ export abstract class RunnerBase {
    * a session committing there would leave its work on no branch at all. One
    * field read when nothing is settled.
    */
+  /**
+   * End the session a phase left lingering (steady-console phase 15, #503):
+   * one that recorded its outcome, had its input closed and was still alive
+   * past the linger grace, so its attempt settled without it. Before the phase
+   * boards again (`boarding`) or runs its §Verification (`verification`) the
+   * leader is ended and its group reaped — a job a `waiting-external` watch
+   * names is spared, as at any session's end. The record's mark goes first, so
+   * a second caller finds nothing to end. No mark, nothing done.
+   */
+  protected async endLingering(phase: number, why: Exclude<LingerEnd, 'ceiling'>): Promise<void> {
+    const record = this.state ? phaseRecord(this.state, phase) : undefined;
+    const lingering = record?.lingering;
+    if (!record || !lingering) return;
+    delete record.lingering;
+    const reaper = this.deps.reaper?.endLingering ? this.deps.reaper : sessionReaper;
+    const reaped = await reaper.endLingering!(lingering.pid, why);
+    this.record('phase.session-lingered', { ended: why, pid: lingering.pid, reaped: reaped.length, sessionId: lingering.sessionId ?? null }, phase);
+  }
+
   protected async restoreIdleMirror(cause: 'spawn' | 'not-green'): Promise<void> {
     const state = this.state;
     const settled = state?.mirrorSettled;
@@ -1231,6 +1397,13 @@ export abstract class RunnerBase {
    */
   protected closingWords = new Map<number, string>();
   /**
+   * The phases whose session ended on a board nobody could read (steady-console
+   * phase 2, #522): `closed()` settled them `interrupted`, which says nothing
+   * about the phase, so the lane carries the run on whatever its autonomy — the
+   * next board that answers reconciles them. Consumed by the lane, once.
+   */
+  protected unreadAtClose = new Set<number>();
+  /**
    * The docs watcher's poke. The FLAG is the truth; the promise only ends the
    * drive loop's sleep — a wake that lands between the race settling and the
    * signal re-arming is still seen, because the loop top reads the flag.
@@ -1250,7 +1423,13 @@ export abstract class RunnerBase {
    * (control-tower phase 86, #149 ask 4): a Pause withdraws it and new words
    * replace its instruction, where a recovery that has spawned has no boundary.
    */
-  protected recoveryQueued: { phase: number; controller: AbortController; options: { instruction?: string } } | null = null;
+  protected recoveryQueued: { phase: number; controller: AbortController; options: { instruction?: string; mode?: RecoverMode } } | null = null;
+  /**
+   * The phases this drive's boot re-adoption put back in the queue (steady-
+   * console phase 3, #553, `requeueAfterShutdown`): their window was already
+   * ended by the loop that boarded them, so no relaunch rule restates it.
+   */
+  protected requeuedThisDrive = new Set<number>();
 
   /** Keep `board` as the newest read and let the queue re-scan against it. */
   protected noteBoard(board: Board): void {
@@ -1286,6 +1465,21 @@ export abstract class RunnerBase {
   protected gatesDirty = false;
   /** When each `gated` phase's gate was last re-read (epoch ms) — `rereadGates`' throttle. */
   protected gateReadAt = new Map<number, number>();
+  /**
+   * Phases whose boarding gate read was unreadable twice (steady-console phase
+   * 3, #508), and when each may be read again (epoch ms). Held here, never on
+   * the record: an unreadable read is not a gate, so the record stays as it was
+   * — a `pending` phase stays `pending` — and is not a candidate until then.
+   */
+  protected gateUnreadUntil = new Map<number, number>();
+  /**
+   * Phases whose lane stopped the drive loop on a run-level halt that a
+   * person's `resume` has since lifted (steady-console phase 3, #504,
+   * `retryUnreadableHalt`): the loop forgets their stop and admits again.
+   * Consumed by the loop — at its top when the lane had already settled, at
+   * the settle when the lift came first.
+   */
+  protected liftedStops = new Set<number>();
 
   /**
    * Another plan's docs changed (one-pool phase 23, #239). A `plan <slug>:<N>`
@@ -1312,11 +1506,43 @@ export abstract class RunnerBase {
   /** `<phase>:<deps>` refusals already journalled — said once per unmet set, not every tick. */
   protected admissionRefused = new Set<string>();
 
+  /**
+   * The dependencies a queued phase still waits on: the ones the board names
+   * (`waiting`, its `blocked:` line), and since steady-console phase 14 (N-30)
+   * the direct dependencies whose verdict this run still owes — so a grant
+   * that waited re-reads them. A person's re-board waits on no verdict.
+   */
   protected awaitingOf(phase: number): number[] | null {
     const board = this.lastBoard;
-    if (!board || board.states[phase] !== 'waiting') return null;
-    const deps = board.blockedBy?.[phase] ?? [];
-    return deps.length ? [...deps] : null;
+    if (!board) return null;
+    const deps = board.states[phase] === 'waiting' ? board.blockedBy?.[phase] ?? [] : [];
+    const person = this.state?.phases[String(phase)]?.boardingHint?.by === PERSON_SLOT_BY;
+    const owed = person ? [] : this.verdictOwedOf(phase, board);
+    const all = [...new Set([...deps, ...owed])].sort((a, b) => a - b);
+    return all.length ? all : null;
+  }
+
+  /**
+   * The direct dependencies of `phase` whose §Verification verdict this run
+   * still owes (steady-console phase 14, N-30): the board reads the parent
+   * done — its handoff says complete — while its record in THIS run is
+   * `running` (its session closing), `verifying` or `awaiting-verification`,
+   * or owes a re-verification. A parent done in an earlier run, or by hand,
+   * has no such record here and owes nothing. #68's fix holds the dependents
+   * of a re-opened parent; this closes the minutes between the handoff and
+   * the verdict.
+   */
+  protected verdictOwedOf(phase: number, board: Board | null = this.lastBoard): number[] {
+    const state = this.state;
+    const dependencies = this.deps.phaseDependencies;
+    if (!state || !board || !dependencies) return [];
+    let deps: number[] = [];
+    try { deps = dependencies(state.slug, phase) ?? []; } catch { deps = []; }
+    return [...new Set(deps)].filter((dep) => {
+      if (dep === phase || board.states[dep] !== 'done') return false;
+      const record = state.phases[String(dep)];
+      return Boolean(record) && (VERDICT_OWED_STATUSES.includes(record!.status) || owesVerification(record!));
+    }).sort((a, b) => a - b);
   }
   protected wake = wakeSignal();
   /**
@@ -1327,6 +1553,14 @@ export abstract class RunnerBase {
   protected pendingResolutions: { phase: number; outcome: 'done' | 'no-defect'; by: string }[] = [];
   /** Per-phase pokes armed at `parkedUntil`, so a live loop resumes a wait on time. */
   protected parkPokes = new Map<number, NodeJS.Timeout>();
+  /**
+   * Per-phase subscriptions to the connectivity probe's recovery, one per
+   * retry-storm park that is no usage wall (steady-console phase 10, #530) —
+   * each answers its unsubscribe. They outlive a loop that settles `waiting`,
+   * as the wall re-probes do: the service resumes that run from its clock, and
+   * a release moves the clock to now.
+   */
+  protected stormProbes = new Map<number, () => void>();
   /**
    * Per-phase re-probes of a usage wall's account, on the `WALL_REPROBE_BACKOFF_MS`
    * back-off (control-tower phase 54, #78). Cleared with the park pokes: they
@@ -1540,9 +1774,8 @@ export abstract class RunnerBase {
     const delay = Math.max(0, atMs - this.now().getTime());
     const timer = setTimeout(() => {
       this.ladderRecheck = null;
-      let frozen: { by?: string; plans?: readonly string[] } | null | undefined;
-      try { frozen = this.deps.fleetHold?.(); } catch { frozen = null; }
-      if (frozen && holdBinds(frozen, this.state?.slug)) return;
+      // A wake is no start: a release gate's hold (#434) never drops it, the admission it leads to decides.
+      if (this.fleetFrozen('paperwork')) return;
       this.wake.resolve();
     }, delay);
     timer.unref?.();
@@ -1915,6 +2148,13 @@ export abstract class RunnerBase {
     // anything can commit into it (control-tower phase 62, #47). The FIRST statement of the
     // door — `verification-gates.test.ts` (VG-4) holds it there.
     await this.restoreIdleMirror('spawn');
+    // No new session of this phase beside the one it left lingering (#503) — a
+    // fix session, a reviewer, a closeout; `attempt` already ended it for a boarding.
+    await this.endLingering(phase, 'boarding');
+    // A lane holding its place (#677) takes a seat back before a session spawns on it.
+    if (!await this.reseatLane(phase, mode)) {
+      return refusedOutcome(`phase ${phase} held its place and its seat wait was cut`, ctx.caps);
+    }
     // The account the session spends: the run's, unless the caller names another — the
     // evaluator's round runs on its own account (measured-console phase 22), and its model is
     // mapped and its rows are metered under that one.
@@ -2142,22 +2382,32 @@ export abstract class RunnerBase {
     // every mode this door spawns: a QA round, a closeout or a repair works in
     // the same trees as the phase's own session.
     const scope = this.lanes.get(phase)?.grant?.scope ?? await this.scopeFor(phase).catch(() => [] as string[]);
-    // An `index.lock` nothing is writing (one-pool phase 20, #328) — named and
-    // the lane halted HERE, before a session boards a tree whose every index
-    // write would fail.
-    const locked = this.treeLocks(sent.cwd, scope);
+    // An `index.lock` nothing is writing (one-pool phase 20, #328) — the
+    // console's own, empty, unheld ones removed (N-29), the rest named and the
+    // lane halted HERE, before a session boards a tree whose every index write
+    // would fail.
+    const locked = await this.clearTreeLocks(phase, sent.cwd);
     if (locked.length) {
       this.haltTreeLocked(phase, mode, locked, 'boarding');
       return { ...refusedOutcome(`an orphaned index.lock blocks ${locked.map((l) => l.tree).join(', ')}`, ctx.caps), treeLocked: locked };
     }
-    const configBaseline = treeConfigBaseline(configTreesOf(sent.cwd, scope));
+    // Every working tree under the session's root is audited, whatever the
+    // phase's scope (#534): a run's checkout holds every repository of the
+    // run, and a session can reach — and commit in — one its phase does not
+    // name. Scope still decides admission and the lease.
+    const auditTrees = auditTreesOf(sent.cwd);
+    const configBaseline = treeConfigBaseline(auditTrees);
     // Where each tree pushes BEFORE the session runs — the only `origin` the
-    // wrap-up's own push will use (#397; the 2026-10-25 review).
+    // wrap-up's own push will use (#397; the 2026-10-25 review) — and where its
+    // HEAD stands, so an out-of-scope tree is reported only when the session
+    // moved it (#534).
     const originBaseline = new Map<string, OriginPin>();
+    const headsBefore = new Map<string, string | null>();
     if (LANE_SESSION_MODES.has(mode)) {
-      for (const tree of configTreesOf(sent.cwd, scope)) {
+      for (const tree of auditTrees) {
         const pin = await originPin(tree).catch(() => null);
         if (pin) originBaseline.set(tree, pin);
+        headsBefore.set(tree, await headOf(tree).catch(() => null));
       }
     }
     const ceilings = childEnvDecisions(sent.env ?? process.env);
@@ -2186,6 +2436,8 @@ export abstract class RunnerBase {
     // session's is dropped the moment a new declaring session starts, as the
     // armed file is (`armOutcomeFile`).
     if (declares) this.structuredOutcomes.delete(phase);
+    // A session is about to spend the lane's account (#499): counted by the brake again.
+    this.markLaneSpending(phase, true);
     try {
       // At most twice (measured-console phase 21, B1): the door this phase asks
       // for, then — when the Agent SDK's lost the session before its first
@@ -2271,8 +2523,9 @@ export abstract class RunnerBase {
     // working session; a checkpointed one's fast-forward pushed first, where
     // the plan allows that push.
     if (LANE_SESSION_MODES.has(mode)) {
-      await this.noteUnpushed(phase, configTreesOf(sent.cwd, scope), sent.cwd, {
+      await this.noteUnpushed(phase, auditTrees, sent.cwd, {
         push: outcome.signal.endedBy === 'checkpoint', origins: originBaseline,
+        inScope: configTreesOf(sent.cwd, scope), headsBefore,
       })
         .catch((error) => log.warn('runner.unpushed-failed', { phase, error: String(error) }));
     }
@@ -2297,11 +2550,34 @@ export abstract class RunnerBase {
    */
   protected async noteUnpushed(
     phase: number, trees: readonly string[], root: string,
-    opts: { push?: boolean; origins?: ReadonlyMap<string, OriginPin> } = {},
+    opts: {
+      push?: boolean; origins?: ReadonlyMap<string, OriginPin>;
+      /** The trees the phase's scope names; absent, every tree is in scope. */
+      inScope?: readonly string[];
+      /** Each tree's HEAD at the spawn: an out-of-scope tree counts only when the session moved it (#534). */
+      headsBefore?: ReadonlyMap<string, string | null>;
+    } = {},
   ): Promise<void> {
     const state = this.state;
     if (!state) return;
-    let ahead = await unpushedIn(trees, root);
+    const record = state.phases[String(phase)];
+    const inScope = opts.inScope ? new Set(opts.inScope) : null;
+    const listed = new Set((record?.unpushed?.trees ?? []).map((tree) => tree.repo));
+    // A tree outside the phase's scope is the session's only when it moved
+    // that tree's HEAD — or an earlier session did and it is still unpushed;
+    // another plan's tree in a shared checkout stays silent.
+    const read = async (): Promise<UnpushedTree[]> => {
+      const out: UnpushedTree[] = [];
+      for (const tree of await unpushedIn(trees, root)) {
+        const dir = join(root, tree.repo);
+        if (!inScope || inScope.has(dir)) { out.push(tree); continue; }
+        const before = opts.headsBefore?.get(dir);
+        const moved = before === undefined ? false : (await headOf(dir).catch(() => null)) !== before;
+        if (moved || listed.has(tree.repo)) out.push({ ...tree, outOfScope: true });
+      }
+      return out;
+    };
+    let ahead = await read();
     if (opts.push && ahead.length) {
       for (const tree of ahead) {
         if (!this.mayPushBranch(phase, tree.branch)) continue;
@@ -2309,22 +2585,78 @@ export abstract class RunnerBase {
         const pushed = await pushFastForward(dir, tree.branch, opts.origins?.get(dir));
         this.record('phase.wrapup-pushed', { repo: tree.repo, branch: tree.branch, ahead: tree.ahead, ok: pushed.ok, detail: pushed.detail }, phase);
       }
-      ahead = await unpushedIn(trees, root);
+      ahead = await read();
     }
-    const record = state.phases[String(phase)];
+    // Every OTHER phase's record too (steady-console phase 25, #562): a push
+    // this session's tree made — the wrap-up's, or its own — may have carried
+    // an earlier phase's commits to `origin`, and this is a phase's end.
+    await this.rereadUnpushed({ except: phase });
     if (!record) return;
     const had = record.unpushed;
     if (!ahead.length) {
       if (!had) return;
       delete record.unpushed;
-      this.record('phase.unpushed', { trees: [], landed: true }, phase);
+      this.record('phase.unpushed', { trees: [], landed: true, by: 'read' }, phase);
     } else {
-      record.unpushed = { at: this.now().toISOString(), trees: ahead };
+      record.unpushed = { at: this.now().toISOString(), root, trees: ahead };
       this.record('phase.unpushed', {
-        trees: ahead.map((tree) => ({ repo: tree.repo, branch: tree.branch, ahead: tree.ahead, tracked: tree.tracked, allowed: this.mayPushBranch(phase, tree.branch) })),
+        trees: ahead.map((tree) => ({
+          repo: tree.repo, branch: tree.branch, ahead: tree.ahead, tracked: tree.tracked, allowed: this.mayPushBranch(phase, tree.branch),
+          ...(tree.head ? { head: tree.head } : {}),
+          ...(tree.outOfScope ? { outOfScope: true } : {}),
+        })),
       }, phase);
     }
     this.persist();
+  }
+
+  /**
+   * Every phase record's unpushed trees, read again (steady-console phase 25,
+   * #562) — after each wrap-up push and at each phase's end (`noteUnpushed`),
+   * and at the run's settle once its trees are pruned — so a heads-up never
+   * outlives its fact. A tree is landed by one of the two facts `landedBy`
+   * reads: its recorded `head` is an ancestor of `origin/<branch>` (a LATER
+   * phase's push carried it), or the run is over and its worktree is gone; a
+   * record from before `head` was kept is read again as its own phase would.
+   * Each record that changed says so in one `phase.unpushed` line — `landed:
+   * true` with its `by` when nothing is left — and a tree git cannot answer
+   * for stays as it is.
+   */
+  protected async rereadUnpushed(opts: { except?: number; persistNow?: boolean } = {}): Promise<void> {
+    const state = this.state;
+    if (!state) return;
+    const over = !runResumable(state);
+    let changed = false;
+    for (const [key, record] of Object.entries(state.phases ?? {})) {
+      const unpushed = record?.unpushed;
+      if (!unpushed?.trees?.length || Number(key) === opts.except) continue;
+      const root = unpushed.root ?? state.workRoot ?? state.root;
+      const kept: typeof unpushed.trees = [];
+      const cleared: { repo: string; branch: string; by: LandedBy }[] = [];
+      for (const tree of unpushed.trees) {
+        const by = await landedBy(join(root, tree.repo), tree, over).catch(() => null);
+        if (by) cleared.push({ repo: tree.repo, branch: tree.branch, by });
+        else kept.push(tree);
+      }
+      if (!cleared.length || this.state !== state) continue;
+      changed = true;
+      if (kept.length) {
+        record.unpushed = { ...unpushed, trees: kept };
+        this.record('phase.unpushed', {
+          trees: kept.map((tree) => ({ repo: tree.repo, branch: tree.branch, ahead: tree.ahead, tracked: tree.tracked })), cleared,
+        }, Number(key));
+      } else {
+        delete record.unpushed;
+        this.record('phase.unpushed', { trees: [], landed: true, by: cleared[0]!.by, cleared }, Number(key));
+      }
+    }
+    if (changed && this.state === state) {
+      // The settle's read is written at once: it runs after the loop's last
+      // checkpoint, so a debounced write could land after the line that says
+      // the prune is done (`runner-loop.ts`).
+      if (opts.persistNow) this.persistNow();
+      else this.persist();
+    }
   }
 
   /**
@@ -2351,9 +2683,46 @@ export abstract class RunnerBase {
     return { ...refusedOutcome(refusal, caps), modelRefused: refusal };
   }
 
-  /** The orphaned `index.lock`s in the trees a session or a verification under `cwd` reaches (#328). */
-  protected treeLocks(cwd: string, scope: readonly string[]): OrphanIndexLock[] {
-    try { return orphanIndexLocks(configTreesOf(cwd, scope), { now: this.now().getTime() }); } catch { return []; }
+  /**
+   * The orphaned `index.lock`s in every tree a session or a verification under
+   * `cwd` reaches (#328; every tree under it since #534), less the ones the
+   * console removes itself (N-29): in one of the run's own trees, 0 bytes, past
+   * `INDEX_LOCK_ORPHAN_MS` and held by nothing — each unlinked, never moved
+   * aside, and journalled `phase.index-lock-removed`. What is left is the
+   * caller's to halt on, as before.
+   */
+  protected async clearTreeLocks(phase: number, cwd: string): Promise<OrphanIndexLock[]> {
+    let locks: OrphanIndexLock[];
+    try { locks = orphanIndexLocks(auditTreesOf(cwd), { now: this.now().getTime() }); } catch { return []; }
+    const own = this.ownTreeRoots();
+    const left: OrphanIndexLock[] = [];
+    for (const lock of locks) {
+      let removed = false;
+      try {
+        if (await removableIndexLock(lock, own)) {
+          unlinkSync(lock.path);
+          removed = true;
+        }
+      } catch { removed = false; }
+      if (removed) {
+        this.record('phase.index-lock-removed', { path: lock.path, tree: lock.tree, ageMinutes: Math.round(lock.ageMs / 60_000) }, phase);
+      } else {
+        // What a person is offered for it (#682): "move aside" only over a
+        // lock nothing holds that is older than this console's boot.
+        let movable = false;
+        try { movable = await movableIndexLock(lock); } catch { movable = false; }
+        left.push({ ...lock, movable });
+      }
+    }
+    return left;
+  }
+
+  /** The run's own trees (N-29): its mirror, and every lane worktree the console made — never the person's shared checkout. */
+  protected ownTreeRoots(): string[] {
+    const roots = new Set<string>();
+    if (this.state?.workRoot) roots.add(this.state.workRoot);
+    for (const lane of this.lanes.values()) if (lane.worktree) roots.add(lane.worktree);
+    return [...roots];
   }
 
   /**
@@ -2365,13 +2734,34 @@ export abstract class RunnerBase {
   protected haltTreeLocked(phase: number, mode: SessionMode | 'verify', locks: readonly OrphanIndexLock[], stage: 'boarding' | 'verification'): void {
     this.record('phase.run-tree-locked', {
       stage, mode,
-      locks: locks.map((lock) => ({ path: lock.path, tree: lock.tree, mtime: lock.mtime, ageMinutes: Math.round(lock.ageMs / 60_000) })),
+      locks: locks.map((lock) => ({
+        path: lock.path, tree: lock.tree, mtime: lock.mtime, ageMinutes: Math.round(lock.ageMs / 60_000),
+        ...(lock.movable ? { movable: true } : {}),
+      })),
     }, phase);
+    const record = this.state ? phaseRecord(this.state, phase) : null;
+    if (record) {
+      // A halt before a session leaves the phase where it stood before
+      // boarding (steady-console phase 45, #682): no session started, so the
+      // `running` the boarding stamped is a claim nothing backs — it read
+      // `running` with no pid until a person's Retry, and the ladder's re-board
+      // rungs were scored on it. `pending` for a fresh or a queued boarding.
+      if (stage === 'boarding' && mode === 'phase' && record.status === 'running') {
+        record.status = this.lanes.get(phase)?.boardedFrom ?? 'pending';
+      }
+      // The locks, on the record the halt card reads: "move aside" is offered
+      // for the ones `movableIndexLock` cleared, and nothing else (#682).
+      record.treeLocks = locks.map((lock) => ({ path: lock.path, tree: lock.tree, mtime: lock.mtime, movable: Boolean(lock.movable) }));
+    }
     const named = locks.map((lock) => `${lock.path} (${Math.max(1, Math.round(lock.ageMs / 60_000))} min old)`).join(', ');
+    const movable = locks.filter((lock) => lock.movable).length;
     this.halt(
       `phase ${phase}'s ${stage === 'boarding' ? `${mode} session was not started` : 'verification did not run'}: `
         + `an index.lock no git command is writing blocks every index write in its tree — ${named}. `
-        + 'Check that no git of yours is running there, remove the lock, then Retry.',
+        + 'Check that no git of yours is running there, remove the lock, then Retry.'
+        + (movable === locks.length
+          ? ' Nothing holds it and it is older than this console\'s boot: Move it aside does both.'
+          : ''),
       phase, 'run-tree-locked',
     );
   }
@@ -2380,7 +2770,24 @@ export abstract class RunnerBase {
   private haltPlantedConfig(phase: number, mode: SessionMode, planted: readonly PlantedConfig[]): void {
     const keys = [...new Set(planted.map((p) => p.key))];
     const trees = [...new Set(planted.map((p) => p.tree))];
-    this.record('phase.run-tree-config', { mode, keys, trees, entries: planted.map((p) => p.entry.slice(0, 200)) }, phase);
+    this.record('phase.run-tree-config', {
+      mode, keys, trees, entries: planted.map((p) => p.entry.slice(0, 200)), files: [...new Set(planted.map((p) => p.file))],
+    }, phase);
+    // The record PARKS (steady-console phase 22, #460): `settlePhase` leaves the
+    // status as it finds it, so a halt written over a `running` record read
+    // `running` in /api/state for as long as nobody looked at the journal. The
+    // entries ride the record, where the Your-turn item and its two presses
+    // (`tree-config`) read them.
+    const record = this.state ? phaseRecord(this.state, phase) : null;
+    if (record) {
+      record.status = 'parked';
+      record.endedAt = new Date().toISOString();
+      record.plantedConfig = planted.map((p) => ({ tree: p.tree, key: p.key, value: p.value.slice(0, 500), file: p.file }));
+      record.note = `Its ${mode} session planted git configuration the console will not run: `
+        + `${planted.map((p) => `${p.key}=${p.value}`.slice(0, 200)).join('; ')} (in ${trees.join(', ')}). `
+        + 'Remove it and retry, or confirm it is yours and retry.';
+      this.emit('phase', { phase, status: 'parked', note: record.note });
+    }
     this.halt(
       `phase ${phase}'s ${mode} session planted git configuration the console will not run: ${keys.join(', ')} `
         + `(in ${trees.join(', ')}). Remove it — or confirm it is yours — then Retry.`,
@@ -2726,8 +3133,10 @@ export abstract class RunnerBase {
         ...(loads?.missing.length ? { missing: loads.missing } : {}),
         ...(loads?.carriedDeny.length ? { carriedDeny: loads.carriedDeny.length } : {}),
         ...(loads?.userHooksLeftOut.length ? { userHooksLeftOut: loads.userHooksLeftOut } : {}),
-        // The phase's own plugin set, when its kinds named one (measured-console phase 27).
-        ...(pluginSet?.kinds.length ? { set: phasePluginsJournal(pluginSet) } : {}),
+        // The phase's own plugin set, when its kinds named one (measured-console
+        // phase 27) or its Skills line named a plugin's skill (steady-console
+        // phase 31, N-17).
+        ...(pluginSet && (pluginSet.kinds.length || pluginSet.named.length) ? { set: phasePluginsJournal(pluginSet) } : {}),
       }, phase);
       return;
     }
@@ -2798,12 +3207,21 @@ export abstract class RunnerBase {
    * scheduler and the convergence loop take: a console that wrongly believes
    * itself frozen stops silently and looks like a console with nothing to do.
    */
-  protected fleetFrozen(): { at: string; by?: string; scope?: 'machine' | 'restart' } | null {
-    let hold: { at: string; by?: string; scope?: 'machine' | 'restart'; plans?: readonly string[] } | null;
+  protected fleetFrozen(
+    start: 'lane' | 'paperwork' | 'check' | 'heavy' = 'lane', phase?: number | null,
+  ): { at: string; by?: string; scope?: 'machine' | 'restart' } | null {
+    let hold: ReturnType<NonNullable<RunnerDeps['fleetHold']>> | null;
     try { hold = this.deps.fleetHold?.() ?? null; } catch { return null; }
     // A restart waiting for its lanes holds only the plans that meet their
     // scope (control-tower phase 48, #70); to every other run it is no hold.
-    return holdBinds(hold, this.state?.slug) ? hold : null;
+    // A release gate's hold (#434) never binds the short read-only sessions — the seven paperwork
+    // sites ask with `'paperwork'` — nor its owner's own phase; a start that names no phase of the
+    // owner's plan is left to the scheduler, which asks per entry with the phase.
+    if (hold?.kind === 'gates' && phase == null && this.state?.slug === hold.owner?.slug) return null;
+    const slug = this.state?.slug;
+    let repos: readonly string[] | undefined;
+    try { repos = slug && hold?.kind === 'gates' ? this.deps.planRepos?.(slug) : undefined; } catch { repos = undefined; }
+    return holdBinds(hold, slug, { start, phase, ...(repos ? { repos } : {}), now: Date.now() }) ? hold : null;
   }
 
   /** How many phases of THIS run may be in flight. The scheduler caps the fleet. */
@@ -2909,10 +3327,17 @@ export abstract class RunnerBase {
         const at = line.indexOf(phase);
         const serial = this.state?.phases[String(phase)]?.serialBehind;
         const slug = this.state?.slug ?? '';
-        const behind = serial != null
-          ? { kind: 'serial', slug, phase: serial, owner: `phase ${serial} of this run, on the same scope` }
+        // A holder that KEEPS its lane is named as one (steady-console phase
+        // 14, #533 #475): what it keeps the tree over, in words.
+        const keeper = serial != null ? this.state?.phases[String(serial)] : undefined;
+        const keeps = keeper?.keepsLane && KEEPER_STATUSES.includes(keeper.status) && !this.lanes.get(serial!)?.grant ? keeper.keepsLane : null;
+        const behind = serial != null && keeps
+          ? { kind: 'kept', slug, phase: serial, owner: keepOwnerWords(serial, keeps) }
+          : serial != null
+          // The words are the one composer's (steady-console phase 47, #689).
+          ? { kind: 'serial', slug, phase: serial, owner: hintedHolderWords({ kind: 'sibling', phase: serial, tree: this.lanes.get(serial)?.grant?.tree ?? null }) }
           : fill.inFlight.length >= fill.max
-            ? { kind: 'lanes', slug, phase: null, owner: `all ${fill.max} of this run's lanes are busy` }
+            ? { kind: 'lanes', slug, phase: null, owner: hintedHolderWords({ kind: 'lanes', busy: fill.inFlight.length, max: fill.max }) }
             : null;
         return { queued: { position: at >= 0 ? at + 1 : null, ...(behind ? { behind } : {}) } };
       }
@@ -2921,6 +3346,20 @@ export abstract class RunnerBase {
     }
   }
 
+}
+
+/**
+ * Why a kept lane holds its tree, in words a press answer and an item carry
+ * (steady-console phase 14, #533 #475): the uncommitted paths first, then its
+ * own live job, then a wrap-up or a probed file.
+ */
+export function keepOwnerWords(phase: number, keep: NonNullable<PhaseRecord['keepsLane']>): string {
+  const job = keep.jobs?.[0];
+  if (keep.paths > 0) return `phase ${phase} keeps its lane over ${keep.paths} uncommitted path${keep.paths === 1 ? '' : 's'}`;
+  if (job) return `phase ${phase} keeps its lane while its own job \`${job.command}\` (pid ${job.pid}) runs`;
+  if (keep.wrapup) return `phase ${phase} keeps its lane: it wrapped up (${keep.reason}), and its resume boards first`;
+  if (keep.probed?.length) return `phase ${phase} keeps its lane while its detached job writes ${keep.probed[0]}`;
+  return `phase ${phase} keeps its lane (${keep.reason})`;
 }
 
 /** What each of a phase's sessions spent, from its cost high-water marks — the `spentOn` of a phase budget. */

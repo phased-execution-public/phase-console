@@ -2,7 +2,7 @@
  * Logs ▸ Health over time (measured-console phase 31, §Architecture 9 F2) — a bounded time series
  * per measure, where Health used to draw only the present.
  *
- * Four measures, each a point `{ at, v }` in `<instance state>/health-series.ndjson` (0600):
+ * Four measures (and three more, below), each a point `{ at, v }` in `<instance state>/health-series.ndjson` (0600):
  *
  *   **gate** — the full gate's seconds per run of `scripts/gates.sh`, read from its marker JSON
  *     (`<git common dir>/phase-console-gates-ok.json`: `total_s`, `ended_at`, `head`); one point
@@ -14,6 +14,13 @@
  *   **reconcile** — the reconciliation's delta against the provider's bill, % (Pro: read from
  *     `reconciliation.ndjson` when the series is read, never copied into this file).
  *
+ * Three more (steady-console phase 6, N-65), served as OPTIONAL keys — a console that has not sampled
+ * yet answers the four above, as it always did:
+ *
+ *   **rss**, **heap** — the process's resident set and used V8 heap, MB to one decimal, every sample.
+ *   **gc** — milliseconds of GC pause in the SAMPLE window (not the loop's), the count and the
+ *     longest pause in its note; a quiet window is a zero, because the probe was watching.
+ *
  * Bounded twice: at most `HEALTH_SERIES_MAX_POINTS` per measure, and nothing older than the
  * retention policy's `healthSeriesDays` (`HEALTH_SERIES_DAYS` by default) — the file is
  * rewritten without the excess when the sampler prunes it (once a day, and when the file grows
@@ -23,7 +30,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-export const HEALTH_MEASURES = Object.freeze(['gate', 'load', 'persist', 'reconcile'] as const);
+export const HEALTH_MEASURES = Object.freeze(['gate', 'load', 'persist', 'reconcile', 'rss', 'heap', 'gc'] as const);
 export type HealthMeasure = (typeof HEALTH_MEASURES)[number];
 
 /** The sampler's cadence for `load` and `persist`. */
@@ -40,8 +47,12 @@ export type HealthSeriesView = {
   from: string;
   to: string;
   bounds: { maxPoints: number; days: number; sampleMs: number };
-  measures: Record<HealthMeasure, { at: string; v: number; note?: string }[]>;
+  measures: Record<CoreMeasure, HealthSeriesPoint[]> & Partial<Record<OptionalMeasure, HealthSeriesPoint[]>>;
 };
+type HealthSeriesPoint = { at: string; v: number; note?: string };
+/** The four measures every answer carries; the others (`rss`, `heap`, `gc`) are keys only once sampled. */
+type CoreMeasure = 'gate' | 'load' | 'persist' | 'reconcile';
+type OptionalMeasure = Exclude<HealthMeasure, CoreMeasure>;
 
 const isMeasure = (value: unknown): value is HealthMeasure => HEALTH_MEASURES.includes(value as HealthMeasure);
 
@@ -81,13 +92,13 @@ export function seriesView(
 ): HealthSeriesView {
   const maxPoints = opts.maxPoints ?? HEALTH_SERIES_MAX_POINTS;
   const kept = boundPoints([...points, ...(opts.extra ?? [])], opts.now, opts.days, maxPoints);
-  const measures = Object.fromEntries(HEALTH_MEASURES.map((m) => [m, [] as { at: string; v: number; note?: string }[]])) as HealthSeriesView['measures'];
-  for (const p of kept) measures[p.m].push({ at: p.at, v: p.v, ...(p.note ? { note: p.note } : {}) });
+  const measures: Record<string, HealthSeriesPoint[]> = { gate: [], load: [], persist: [], reconcile: [] };
+  for (const p of kept) (measures[p.m] ??= []).push({ at: p.at, v: p.v, ...(p.note ? { note: p.note } : {}) });
   return {
     from: new Date(opts.now - opts.days * 86_400_000).toISOString(),
     to: new Date(opts.now).toISOString(),
     bounds: { maxPoints, days: opts.days, sampleMs: HEALTH_SAMPLE_MS },
-    measures,
+    measures: measures as HealthSeriesView['measures'],
   };
 }
 

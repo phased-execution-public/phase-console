@@ -27,6 +27,17 @@ export type GateVocab = {
    * default only answers for the board and the Gate card.
    */
   default: string;
+  /**
+   * `GATE_NOTE_MAX` — the ONE limit on a gate approval's note, in characters
+   * (Unicode code points), read by gate-approve.sh, the console's write route
+   * and the Gate card alike (steady-console phase 26, #568): a longer note is
+   * refused by all three, never cut.
+   */
+  noteMax: number;
+  /** `GATE_DELEGATION_MAX_DAYS` — how far ahead a delegation's expiry may be (#564). */
+  delegationMaxDays: number;
+  /** `GATE_DELEGATION_COVERS` — what a grant may cover: `gates` and the three card kinds (N-23). */
+  delegationCovers: string[];
 };
 
 /**
@@ -45,6 +56,9 @@ export const GATES_ENV_FALLBACK: GateVocab = {
   human: ['manual'],
   ai: ['ai'],
   default: 'ai',
+  noteMax: 8000,
+  delegationMaxDays: 30,
+  delegationCovers: ['gates', 'card-tool', 'card-verify', 'card-question'],
 };
 
 const FALLBACK = GATES_ENV_FALLBACK;
@@ -68,10 +82,27 @@ export function loadGateVocab(scriptsDir: string): GateVocab {
       human: tokens(values.GATE_TYPES_HUMAN) ?? FALLBACK.human,
       ai: tokens(values.GATE_TYPES_AI) ?? FALLBACK.ai,
       default: tokens(values.GATE_DEFAULT)?.[0] ?? FALLBACK.default,
+      noteMax: positive(values.GATE_NOTE_MAX) ?? FALLBACK.noteMax,
+      delegationMaxDays: positive(values.GATE_DELEGATION_MAX_DAYS) ?? FALLBACK.delegationMaxDays,
+      delegationCovers: tokens(values.GATE_DELEGATION_COVERS) ?? FALLBACK.delegationCovers,
     };
   } catch {
-    return { ...FALLBACK };
+    return { ...FALLBACK, delegationCovers: [...FALLBACK.delegationCovers] };
   }
+}
+
+function positive(value: string | undefined): number | undefined {
+  const n = Number((value ?? '').trim());
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * A note's length the way gate-approve.sh counts it: Unicode code points, so a
+ * Persian or an accented note is measured in the characters a person typed —
+ * the script strips UTF-8 continuation bytes and counts what is left.
+ */
+export function noteChars(note: string): number {
+  return Array.from(note).length;
 }
 
 /**

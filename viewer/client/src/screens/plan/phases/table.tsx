@@ -42,7 +42,7 @@ import { queueEntryFor, queueMarks, waitingLabel } from '@/data/queue-words';
 import { useLockRelease } from '@/data/plans';
 import { cn } from '@/lib/cn';
 import { useNow } from '@/ui/clock';
-import { countdown, duration, elapsed, plural } from '@/lib/format';
+import { clockTime, countdown, duration, elapsed, plural } from '@/lib/format';
 import { canQa, isVerdict, liveQa, phaseQaMode, qaReportHref } from '@/lib/qa';
 import { classifyBoardPhase, classifyPhase, liveRecovery } from '@/lib/recovery';
 import { boardStateTitle, phaseStatusTitle, qaResultTitle } from '@/lib/status-vocab';
@@ -811,6 +811,21 @@ function SilenceWords({ liveness, now }: { liveness: LaneLiveness | undefined; n
   if (!silence) return null;
   const quietMs = Math.max(0, now - silence.sinceMs);
   const over = quietMs >= silence.thresholdMs;
+  // Held on a person's card (steady-console phase 15, N-37): its clock is the
+  // card's, and what it is measured against is when the card expires — no
+  // watchdog flags this lane while the card stands.
+  if (silence.kind === 'awaiting-person') {
+    const expires = silence.sinceMs + silence.thresholdMs;
+    return (
+      <span
+        className="text-ink-muted"
+        data-testid="lane-silence"
+        title={`${SILENCE_LABEL[silence.kind]} for ${duration(quietMs)}. The card expires at ${clockTime(expires)}; the stall detector stands down until it comes down.`}
+      >
+        {SILENCE_LABEL[silence.kind]} {elapsed(quietMs)}, the card expires at {clockTime(expires)}
+      </span>
+    );
+  }
   return (
     <span
       className={over ? 'text-ink' : 'text-ink-muted'}

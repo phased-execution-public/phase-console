@@ -15,7 +15,7 @@
 
 /**
  * What kind of thing is asking.
- * @typedef {'errand' | 'approval' | 'gate' | 'sign-in' | 'mcp-auth' | 'qa' | 'lock' | 'health' | 'stall' | 'ruling' | 'session-ask' | 'conflict' | 'question' | 'policy' | 'issue-draft' | 'message' | 'supervisor' | 'human-step'} InboxKind
+ * @typedef {'errand' | 'approval' | 'gate' | 'sign-in' | 'mcp-auth' | 'qa' | 'lock' | 'health' | 'stall' | 'ruling' | 'session-ask' | 'conflict' | 'question' | 'policy' | 'issue-draft' | 'message' | 'supervisor' | 'human-step' | 'account'} InboxKind
  */
 
 /**
@@ -32,7 +32,7 @@
  * @property {'GET' | 'POST' | 'DELETE'} method
  * @property {unknown} [body]
  * @property {string} [flag] - which console capability gates it (run | agent | writes | …), when one does
- * @property {{ field: string; label: string; placeholder?: string }} [says] - this action can carry words, and this is the body key they go in. The server says which key because the client must not know that a gate wants `note` and a permission card wants `reason` — that would be the start of the routing table `inboxAct` exists to avoid. Absent means the action takes no words.
+ * @property {{ field: string; label: string; placeholder?: string; multiline?: boolean; max?: number }} [says] - this action can carry words, and this is the body key they go in. `multiline` and `max` (steady-console phase 26, #568): a gate's note is a textarea with a visible count, and over `max` the press is off and says why — refused, never cut. The server says which key because the client must not know that a gate wants `note` and a permission card wants `reason` — that would be the start of the routing table `inboxAct` exists to avoid. Absent means the action takes no words.
  */
 
 /**
@@ -55,6 +55,8 @@
  * @property {InboxAction[]} actions
  * @property {string} href - where in the console it lives
  * @property {{ at: string; by?: string } | null} [ack] - acknowledged — seen, not cleared
+ * @property {string} [fingerprint] - what a radar conflict card is about, 12 hex of the pair and its sorted conflicting paths: an ack stamped with another is no ack (steady-console phase 10, #532)
+ * @property {{ pairClass: string; runs: string[] }} [conflict] - a radar conflict card's selectors (steady-console phase 46, #659): its pair of branches with no repository and no remote spelling (`pairClass`), and the runs whose branches they are — what *Leave all for this run* and *for this pair* select
  * @property {{ id: string; name: string } | null} [console] - the console that asked, on a list that merges several — absent on a console's own inbox, where every row is that console's; `null` names a row about the machine rather than any one console
  * @property {{ word: import('../halt-categories.js').HaltCategory; label: string }} [category] - the halt family of what stopped the work, word and label (control-tower phase 17)
  * @property {import('../human-step-model.js').HumanStepView} [humanStep] - a person's turn (control-tower phase 44): every row that asks a person for an act carries the same view, so ONE card draws them all (`cards/item-card.tsx`); the row's `actions` still answer it
@@ -120,6 +122,7 @@
  * @property {{ id: string; ok: boolean; error?: string }[]} results
  * @property {number} [acked]
  * @property {number} [unacked]
+ * @property {number} [settled] - the cards an answer moved to Done, one settled record each (steady-console phase 46, #659)
  */
 
 /**
@@ -129,8 +132,11 @@
 
 /**
  * What `POST /api/inbox/ack` takes: one id (with the option an ack-bound
- * answer names, turn-by-turn phase 5), or a selection.
- * @typedef {{ id: string; answer?: string } | { ids: string[] }} InboxAckBody
+ * answer names, turn-by-turn phase 5), or a selection — the ids themselves,
+ * or (steady-console phase 46, #659) every open conflict card of a run, of a
+ * pair class, or of both — answered at once with one build when `answer` names
+ * the option every card carries.
+ * @typedef {{ id: string; answer?: string } | { ids: string[]; answer?: string } | { run?: string; pairClass?: string; answer?: string }} InboxAckBody
  */
 
 /* ------------------------------------------------------------------ *
@@ -205,8 +211,10 @@
  */
 
 /**
- * Who was told of a person's word on an item — the run's pinned note, the supervisor's chat.
- * @typedef {{ note: string | null; chat: string | null }} TurnTold
+ * Who was told of a person's word on an item — the run's pinned note, the supervisor's chat. A hand-off
+ * (steady-console phase 46, #692) also names whom, in words (`to` — never empty on a hand-off that
+ * answered `ok`), every note it pinned (`notes`) and the answer file it wrote (`wrote`).
+ * @typedef {{ note: string | null; chat: string | null; notes?: string[]; to?: string[]; wrote?: string }} TurnTold
  */
 
 /**
@@ -384,6 +392,7 @@
  * @property {'here' | 'host' | 'terminal'} [where] - where an open happened: this browser, the machine, or the embedded terminal
  * @property {boolean} [pushed]
  * @property {string} [snoozeUntil]
+ * @property {string | null} [heldUntil] - a hold's ref, or `null` where the move lifted it (steady-console phase 25, N-27)
  */
 
 /**
@@ -407,6 +416,8 @@
  * @property {'host'} [autoOpen]
  * @property {string} [until]
  * @property {string} [dueWhen] - the watch ref an `upcoming` step waits on before it is due (control-tower phase 121)
+ * @property {number[]} [dueAfter] - a plan step's start instead: the phases the board must read done first — the
+ *   earliest phase it unblocks is then next (steady-console phase 23, #486)
  * @property {string} [dueAt] - when that ref landed and the step became due — its window starts here, not at the birth
  * @property {import('../human-step-model.js').HumanStepState} state
  * @property {string} declaredAt
@@ -423,6 +434,7 @@
  * @property {string} [checkedAt]
  * @property {string} [read] - what the proof read at the last check, in its own words
  * @property {string} [snoozeUntil]
+ * @property {string} [heldUntil] - the watch ref a person held it until (steady-console phase 25, N-27): NOT YET, unreminded, until it lands
  * @property {string} [actedAt]
  * @property {string} [provenBy]
  * @property {string} [windowEnd] - when the window closes — seven days when the step named none
@@ -553,7 +565,10 @@
  * @property {{ at: string }} [rewrite]
  * @property {{ to: 'opened' | 'returned'; attempt: number }} [undo] - `undo` (turn-by-turn phase 5): the running check taken back — where the item now stands, and the attempt dropped
  * @property {{ launched: boolean; why?: string }} [resumed]
- * @property {{ until: string }} [snoozed]
+ * @property {{ until: string; askedMinutes: number | null; minutes: number; capped: boolean }} [snoozed] - a snooze (steady-console phase 25, #561): when it ends, what was asked, what it was cut to
+ * @property {{ ref: string; when: string }} [held] - a hold (N-27): the ref it waits on, and that ref in words
+ * @property {{ ref: string | null }} [released] - `{until: null}`: the hold (or snooze) taken back
+ * @property {string} [sentence] - the snooze's or the hold's answer, in a person's words
  * @property {StepAnswerRecord} [answered] - `answer` / `decline` (phase 133): what was recorded
  * @property {{ reason: string; at: string }} [declined]
  * @property {StepResume[]} [resumes] - the ONE resume each waiter got

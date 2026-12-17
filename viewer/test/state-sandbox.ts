@@ -37,28 +37,10 @@ import '../e2e/fixture/steady-load.mjs';
 // …and signed in (measured-console phase 14): a run's preflight asks the
 // `claude` on PATH, and the gate's `env -i` PATH has none — `signed-in.ts`.
 import './signed-in.ts';
+// A test file's report reaches the runner whole under `--test-force-exit` —
+// the suite's `test` script loads it too; this is for a file run on its own.
+import './flush-stdout.mjs';
 import { sweepBrokers } from './broker-sweep.ts';
-
-/**
- * A test file's report reaches the runner whole, under `--test-force-exit`.
- *
- * Under `node --test` each file is a child that reports over its stdout, a pipe
- * the runner reads, and on macOS a pipe write is asynchronous: what the pipe
- * cannot take at once waits in the child's memory. `--test-force-exit` ends the
- * child with `process.exit()` the moment its last test is done, and whatever is
- * still waiting is gone — the runner reads a clean exit and simply never hears
- * of the file's later tests. A file of synchronous tests says nothing until its
- * end (its event loop never turns), so all of it waits: on a loaded machine
- * `rehearsal-assert.test.ts` reported 219, 223, 225, 262 and 278 of its 281
- * (2026-10-19, one-pool phase 33; the gate's ledger, #339, is what saw it).
- * Blocking writes are Linux's behaviour already: a write returns once the pipe
- * has taken it, so the exit has nothing left to drop.
- */
-if (process.env.NODE_TEST_CONTEXT?.startsWith('child')) {
-  for (const stream of [process.stdout, process.stderr]) {
-    (stream as unknown as { _handle?: { setBlocking?: (on: boolean) => void } })._handle?.setBlocking?.(true);
-  }
-}
 
 const dir = mkdtempSync(join(tmpdir(), 'phase-console-state-'));
 
@@ -75,6 +57,18 @@ process.env.PE_CLAUDE_CONFIG_DIRS = join(dir, 'claude');
 // session's own tree. A test that means them sets them.
 delete process.env.PE_VERIFY_DIR;
 delete process.env.PE_RUN_ROOT;
+// …nor the tier it judged the suite on (steady-console phase 44): a line it
+// selected for a phase runs under `PE_VERIFY_TIER=phase`, and a test's own
+// verification of a line as written would hand that tier on to the line it
+// runs (VS-1 read `ALL|phase`). A selected line's child gets the tier from
+// `PHASE_TIER_ENV` itself, so no test needs it inherited.
+delete process.env.PE_VERIFY_TIER;
+// …nor the guard words a console exports to the session that ran the suite
+// (steady-console phase 24, #537): a test of the local guard hook that read a
+// session's `PE_PHASE_STARTED_AT` or `PE_MAY_DELETE_TESTS` would judge its
+// fixture by the session's phase. A test that means them passes them.
+delete process.env.PE_PHASE_STARTED_AT;
+delete process.env.PE_MAY_DELETE_TESTS;
 // …nor what a console exports to the session that ran the suite: its plugin
 // seed and its telemetry receiver, which a spawned stub would carry as its own
 // (measured-console phase 35's gate run 3).

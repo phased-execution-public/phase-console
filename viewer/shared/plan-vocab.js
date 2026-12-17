@@ -193,6 +193,23 @@ export function isQaResult(v) {
   return typeof v === 'string' && QA_RESULTS.includes(/** @type {QaResult} */ (v));
 }
 
+/**
+ * Has a QA VERDICT been given — `pass`, `fail` or `waived`, and nothing else
+ * (steady-console phase 5, #570)? Every other word a row or a read can answer
+ * — `pending`, `-` (the row nobody filled), `none` (no row), `unknown` (a row
+ * that will not parse), empty — is a review still owed. The classifier's done
+ * arm, the healer's QA settles, the inbox and the runner's post-finish chase
+ * all ask this one question, so a phase whose review died with its session
+ * reads `qa-pending` and gets one; `-` used to fall through to "superseded —
+ * nothing to climb", and the run parked for ever on a verdict nobody started.
+ *
+ * @param {unknown} word
+ * @returns {boolean}
+ */
+export function qaVerdictGiven(word) {
+  return word === 'pass' || word === 'fail' || word === 'waived';
+}
+
 /** Is this a plan QA regime word? @param {unknown} v @returns {v is QaMode} */
 export function isQaMode(v) {
   return typeof v === 'string' && QA_MODES.includes(/** @type {QaMode} */ (v));
@@ -331,4 +348,35 @@ function ageWords(ms) {
   if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
   return hours < 48 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+// ---------------------------------------------------------------------------
+// Hidden plans (steady-console phase 7, N-33, #611)
+// ---------------------------------------------------------------------------
+
+/**
+ * The most plans one console remembers as hidden. A bound, so a hand-edited
+ * `config.json` cannot make every plan lookup walk an unbounded list.
+ */
+export const HIDDEN_PLANS_MAX = 500;
+
+/**
+ * The slug list `prefs.hiddenPlans` stores: strings in a plan slug's alphabet
+ * (the filename of `docs/plans/<slug>.md`), once each, at most
+ * `HIDDEN_PLANS_MAX`. Anything else is dropped, so a stored value is only ever
+ * a name a plan could have and never a path or an object.
+ *
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function hiddenPlansOf(value) {
+  if (!Array.isArray(value)) return [];
+  /** @type {string[]} */
+  const out = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(entry)) continue;
+    if (!out.includes(entry)) out.push(entry);
+    if (out.length >= HIDDEN_PLANS_MAX) break;
+  }
+  return out;
 }

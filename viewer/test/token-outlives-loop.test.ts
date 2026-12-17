@@ -126,7 +126,7 @@ test('TL-2: every loop ending releases through the one helper — no bare disarm
     assert.doesNotMatch(read(name), /approvals\??\.disarm\(/, `${name} must release, never disarm, a run's token`);
   }
   const control = read('runner-control.ts');
-  assert.match(control, /protected disarmRecovery\(state: RunState\): void \{[\s\S]{0,200}this\.releaseRunToken\(state\)/, 'a recovery\'s ending');
+  assert.match(control, /protected disarmRecovery\(state: RunState, own: Promise<void> \| null = null\): void \{[\s\S]{0,400}this\.releaseRunToken\(state\)/, 'a recovery\'s ending');
   assert.match(control, /this\.driving = this\.drive\(\)\.finally\([\s\S]{0,700}this\.releaseRunToken\(this\.state\)/, 'drive().finally');
   assert.match(read('runner-loop.ts'), /this\.releaseRunToken\(state\);/, 'the loop\'s own ending');
 });

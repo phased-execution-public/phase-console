@@ -55,3 +55,44 @@ test('a line still being written is not an event, and the same bytes read the sa
   const lines = activityOf(events, 9);
   assert.deepEqual(lines.map((l) => [l.data.kind, l.data.phase, l.data.source]), [['tool', 9, 'session-log'], ['tool-result', 9, 'session-log']]);
 });
+
+/* --------------------------------------------- SI-507 (steady-console phase 8, #507) */
+
+const bash = (id: string, command: string): string => JSON.stringify({
+  type: 'assistant', uuid: `u-${id}`, timestamp: at(0),
+  message: { id: `m-${id}`, role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] },
+});
+
+/**
+ * #507's table, and the boundary rule it asks for: a git verb ends at
+ * whitespace, `;`, `&`, `|`, `)` or the end of the command — never at a `-`,
+ * which made `merge-base` a `merge` — and `stash list` / `stash show` are reads.
+ */
+const GIT_VERBS: readonly (readonly [command: string, changes: boolean])[] = [
+  ['git -C /w/hub/api merge-base --is-ancestor 6a5378c2 origin/main', false],
+  ['git -C /w/hub/api merge-tree --write-tree origin/main pe/x', false],
+  ['git -C /w/hub/api commit-tree -p HEAD -m m 4b825dc6', false],
+  ['git -C /w/hub/api checkout-index -a', false],
+  ['git -C /w/hub/api stash list', false],
+  ['git -C /w/hub/api stash show -p stash@{0}', false],
+  ['git -C /w/hub/api stash list; echo done', false],
+  ['git -C /w/hub/api stash show|head -3', false],
+  ['git -C /w/hub/api log --oneline -3', false],
+  ['git -C /w/hub/api merge --ff-only origin/main', true],
+  ['git -C /w/hub/api commit -qm wip', true],
+  ['git -C /w/hub/api stash push -m mine', true],
+  ['git -C /w/hub/api stash', true],
+  ['git -C /w/hub/api stash pop', true],
+  ['git -C /w/hub/api commit;', true],
+  ['git -C /w/hub/api reset --hard&& echo ok', true],
+  ['git -C /w/hub/api add -A|| true', true],
+  ['(git -C /w/hub/api checkout main)', true],
+  ['git -C "/w/hub/api" pull', true],
+];
+
+test('SI-507 — a git verb ends at a word boundary the shell draws, never at a hyphen, and a stash read changes nothing', () => {
+  for (const [command, changes] of GIT_VERBS) {
+    const paths = touchesOf(bash('t1', command)).paths.map((touch) => touch.path);
+    assert.deepEqual(paths, changes ? ['/w/hub/api'] : [], `${command} — ${changes ? 'a change' : 'a read'}`);
+  }
+});

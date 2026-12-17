@@ -34,12 +34,38 @@
 # and asks `gh` for the open issues; it never moves a ref, fetches or pushes.
 set -euo pipefail
 
-slug="${1:?usage: close-plan.sh <slug> [--status abandoned|superseded|complete] [--reason TEXT] [--reopen] [--force]}"
+usage() {
+  cat <<'USAGE'
+usage: close-plan.sh <slug> [--status abandoned|superseded|complete] [--reason "TEXT"] [--force]
+       close-plan.sh <slug> --reopen
+  Close a plan (its status: frontmatter; default abandoned, a reason required unless
+  --force), or reopen it. `complete` is refused while the work is unlanded or a
+  plan:<slug> issue is open; --force closes anyway and records the exception.
+  <slug>      kebab-case, ^[a-z0-9][a-z0-9-]*$ (lowercase letters, digits, dashes)
+  -h, --help  print this and exit
+USAGE
+}
+
+# A flag is never a slug (#431): with a stray docs/plans/--help.md beside it,
+# `close-plan.sh --help --reason …` CLOSED that file. Checked before anything is
+# read or written; the stray file is a person's to delete (`rm -- <file>`).
+case "${1-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+slug="${1-}"
+case "$slug" in
+  '')  usage >&2; exit 2 ;;
+  -*)  printf 'close-plan.sh: %s is a flag, not a plan slug\n' "$slug" >&2; usage >&2; exit 2 ;;
+  # The set is spelled out, not a range: [a-z] follows the locale's collation.
+  *[!abcdefghijklmnopqrstuvwxyz0123456789-]*)
+       printf 'close-plan.sh: %s is not a kebab-case slug\n' "$slug" >&2; usage >&2; exit 2 ;;
+esac
 shift
 
 status="abandoned"; reason=""; reopen=0; force=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    -h|--help) usage; exit 0 ;;
     --status) status="$(printf '%s' "${2:?--status needs a value}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
     --reason) reason="${2:?--reason needs text}"; shift 2 ;;
     --reopen) reopen=1; shift ;;
@@ -83,13 +109,13 @@ fi
 blockers_of_complete() {
   local repo dir trunk ref held tree want nwo line
   # The repositories of the docs root: the root itself and every submodule
-  # checkout. A repository that never carried the plan's branch says nothing.
+  # checkout, NESTED ones included (`pe_submodule_paths`, #521). A repository
+  # that never carried the plan's branch says nothing.
   {
     printf '%s\t%s\n' "-" "$DOCS_ROOT"
-    if [ -f "$DOCS_ROOT/.gitmodules" ]; then
-      { git config -f "$DOCS_ROOT/.gitmodules" --get-regexp '\.path$' 2>/dev/null || true; } \
-        | while read -r _ path; do printf '%s\t%s\n' "$path" "$DOCS_ROOT/$path"; done
-    fi
+    pe_submodule_paths "$DOCS_ROOT" 2>/dev/null | while read -r path; do
+      [ -n "$path" ] && printf '%s\t%s\n' "$path" "$DOCS_ROOT/$path"
+    done
   } | while IFS="$(printf '\t')" read -r repo dir; do
     git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || continue
     [ "$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$dir" && pwd -P)" ] || continue

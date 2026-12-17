@@ -24,7 +24,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 
 import { testProcess } from '../../shared/instances.mjs';
@@ -191,23 +191,41 @@ function tokenFile(accountId: string, dir: string = ACCOUNTS_DIR): string {
   return join(dir, accountId, 'token');
 }
 
+/**
+ * The OS user the CLI files its login under — the keychain ACCOUNT of its
+ * items (#462). The passwd entry first, because a daemon's environment may
+ * carry no `USER`; the environment's word when there is no entry (a bare uid);
+ * empty when neither says, which a caller reads as "ask by service alone".
+ */
+function osUserName(): string {
+  try {
+    const name = userInfo().username;
+    if (name) return name;
+  } catch { /* no passwd entry for this uid — the environment's word, then */ }
+  return process.env.USER ?? '';
+}
+
 export class Credentials {
   private readonly exec: Exec;
   private readonly platform: NodeJS.Platform;
   private readonly home: string;
   /** Where this instance's token files and profile logins live — another console's, for a process reading its registrations. */
   private readonly accountsDir: string;
+  /** The keychain account the CLI files a login under (#462); empty asks by service alone. */
+  private readonly user: string;
 
   constructor(
     exec: Exec = realExec,
     platform: NodeJS.Platform = process.platform,
     home: string = homedir(),
     accountsDir: string = ACCOUNTS_DIR,
+    user: string = osUserName(),
   ) {
     this.exec = exec;
     this.platform = platform;
     this.home = home;
     this.accountsDir = accountsDir;
+    this.user = user;
   }
 
   /* ---------------- token accounts: secrets we own ---------------- */
@@ -341,24 +359,53 @@ export class Credentials {
    * than falling back to the plain service name: the plain item is a
    * DIFFERENT account's credential, and a wrong answer here would render one
    * account's meters under another's name.
+   *
+   * The item is asked for by the OS user's name first (#462). macOS keys a
+   * generic password by service AND account, and the CLI can file a second
+   * item of the same service under another account name — its MCP sign-ins,
+   * with no login in it. A lookup by service alone answers whichever the
+   * keychain lists first, so a signed-in machine read "signed out". The
+   * service-only lookup stays as the second ask, for a login filed under any
+   * other name; an item that holds no login is never an answer.
    */
   async readClaudeOauth(configDir: string | null): Promise<ClaudeOauth | null> {
+    return (await this.readClaudeLogin(configDir)).oauth;
+  }
+
+  /**
+   * The same read, and — where there is no login — when the one that was there
+   * ENDED. The CLI empties the tokens of a login it can no longer renew and
+   * leaves its end stamp behind (measured 2026-12-03: six profiles, each with
+   * empty tokens and an end 6 to 36 days past), so a row that reads "signed
+   * out" can say since when. A stamp still ahead is no end: that login was
+   * signed out by hand.
+   */
+  async readClaudeLogin(configDir: string | null, now = Date.now()): Promise<LoginRead> {
+    let endedAt: number | undefined;
+    for await (const raw of this.loginBlobs(configDir)) {
+      const oauth = parseOauth(raw);
+      if (oauth) return { oauth };
+      endedAt ??= endedLogin(raw, now);
+    }
+    return { oauth: null, ...(endedAt !== undefined ? { endedAt } : {}) };
+  }
+
+  /** Each place the CLI may keep this login, in the order asked — lazily, so an answer ends the asking. */
+  private async *loginBlobs(configDir: string | null): AsyncGenerator<string> {
     if (this.platform === 'darwin') {
-      try {
-        const { stdout } = await this.exec('security', [
-          'find-generic-password', '-s', claudeKeychainService(configDir), '-w',
-        ]);
-        return parseOauth(stdout);
-      } catch {
-        return null;
+      const service = claudeKeychainService(configDir);
+      const asks: string[][] = [...(this.user ? [['-a', this.user]] : []), []];
+      for (const by of asks) {
+        try {
+          const { stdout } = await this.exec('security', ['find-generic-password', '-s', service, ...by, '-w']);
+          yield stdout;
+        } catch { /* no item under this name — the next ask */ }
       }
+      return;
     }
     try {
-      const file = join(configDir ?? join(this.home, '.claude'), '.credentials.json');
-      return parseOauth(readFileSync(file, 'utf8'));
-    } catch {
-      return null;
-    }
+      yield readFileSync(join(configDir ?? join(this.home, '.claude'), '.credentials.json'), 'utf8');
+    } catch { /* no file — nothing is signed in here */ }
   }
 
   /**
@@ -400,17 +447,46 @@ export type ClaudeOauth = {
    * does, never the token itself: nothing here refreshes — the CLI owns that write.
    */
   canRefresh?: boolean;
+  /**
+   * Epoch milliseconds: when the LOGIN ends — the refresh token's own expiry,
+   * about a month after the sign-in. Nothing renews past it; a person signs in
+   * again. Only on a blob that holds a refresh token: without one the login
+   * ends with its access token, and `expiresAt` already says when.
+   */
+  loginEndsAt?: number;
 };
+
+/** What the CLI's store says of a login: the login, or — once it is gone — when it ended. */
+export type LoginRead = {
+  oauth: ClaudeOauth | null;
+  /** Epoch milliseconds: when a login the CLI has since emptied ended. Only beside `oauth: null`, and only once past. */
+  endedAt?: number;
+};
+
+/** The end stamp of a login whose tokens the CLI emptied, when that end has passed. */
+function endedLogin(raw: string, now: number): number | undefined {
+  try {
+    const oauth = (JSON.parse(raw.trim()) as { claudeAiOauth?: Record<string, unknown> })?.claudeAiOauth;
+    if (!oauth || (typeof oauth.accessToken === 'string' && oauth.accessToken)) return undefined;
+    const ends = oauth.refreshTokenExpiresAt;
+    return typeof ends === 'number' && Number.isFinite(ends) && ends > 0 && ends <= now ? ends : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function parseOauth(raw: string): ClaudeOauth | null {
   try {
     const parsed = JSON.parse(raw.trim()) as { claudeAiOauth?: Record<string, unknown> };
     const oauth = parsed?.claudeAiOauth;
     if (!oauth || typeof oauth.accessToken !== 'string' || !oauth.accessToken) return null;
+    const canRefresh = typeof oauth.refreshToken === 'string' && Boolean(oauth.refreshToken);
+    const ends = oauth.refreshTokenExpiresAt;
     return {
       accessToken: oauth.accessToken,
       ...(typeof oauth.expiresAt === 'number' ? { expiresAt: oauth.expiresAt } : {}),
-      ...(typeof oauth.refreshToken === 'string' && oauth.refreshToken ? { canRefresh: true } : {}),
+      ...(canRefresh ? { canRefresh: true } : {}),
+      ...(canRefresh && typeof ends === 'number' && Number.isFinite(ends) && ends > 0 ? { loginEndsAt: ends } : {}),
       ...(typeof oauth.subscriptionType === 'string' && oauth.subscriptionType
         ? { subscriptionType: oauth.subscriptionType }
         : {}),

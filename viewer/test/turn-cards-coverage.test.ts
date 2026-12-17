@@ -37,6 +37,8 @@ const { MACHINE_WORDS } = await import('../server/turn/compose.ts');
 const { closingAskOf, pendingApprovalsOf } = await import('../server/turn/packs.ts');
 const { raiseTurn } = await import('../server/turn/index.ts');
 const { HumanStepLedger } = await import('../server/human-steps.ts');
+// The run's unverified-line heads-up (steady-console phase 17, N-32), as the service raises it.
+const { unverifiedHeadsUp } = await import('../server/service.ts');
 const { HUMAN_STEP_KINDS, HUMAN_STEP_STATES, HUMAN_STEP_SETTLED_STATES, KIND_META } = await import('../shared/human-step-model.js');
 const {
   TURN_GROUPS, TURN_SOURCES, ITEM_TYPES, PERSON_STATUSES, PERSON_STATUS_LABEL, READINESS, ROUTE_TO, TYPE_META,
@@ -80,6 +82,14 @@ const BIRTHS = [
   // What a session's closing words asked (measured-console phase 29): its prose questions, a pack's gate.
   { birth: 'console', source: { kind: 'prose-question', ref: 'sess-closing' }, phase: 14 },
   { birth: 'console', source: { kind: 'pack', ref: 'gstack:run-1-r2-p1' }, phase: 15 },
+  // A recovery terminal's closing question (steady-console phase 25, N-22): its
+  // answer is typed into the terminal; phase 0 when the recovery names none.
+  { birth: 'console', source: { kind: 'terminal-question', ref: 'a1b2c3d4e5f6' }, phase: 16 },
+  { birth: 'console', source: { kind: 'terminal-question', ref: 'f6e5d4c3b2a1' }, phase: 0 },
+  // A session stopped at a prompt past its clock (steady-console phase 29, N-6),
+  // working a phase or none.
+  { birth: 'console', source: { kind: 'session-prompt', ref: 'sess-1@2026-10-13T10:50:00.000Z' }, phase: 17 },
+  { birth: 'console', source: { kind: 'session-prompt', ref: 'sess-2@2026-10-13T10:50:00.000Z' }, phase: 0 },
 ] as const;
 type Birth = (typeof BIRTHS)[number];
 
@@ -124,11 +134,40 @@ function stepOf(kind: string, state: string, at: Birth, n: number): Record<strin
   };
 }
 
+/** The proof of a plan bullet's permission errand (steady-console phase 25, #444) — a command, and no wall. */
+const ERRAND_PROOF = 'cmd:"test -s docs/errands/E-8.md"';
+
+/**
+ * A plan bullet's permission errand in one state (steady-console phase 25,
+ * #444): proven by a command, recording NO `permission` block — the item a
+ * check settles, where every walled one is answered.
+ */
+function planPermissionStep(state: string, n: number): Record<string, unknown> {
+  const step = stepOf('permission', state, { birth: 'plan', source: { kind: 'plan-bullet' }, phase: 2 }, n);
+  delete step.permission;
+  return { ...step, id: `s-plan-permission-${state}`, proofType: 'grant', proof: ERRAND_PROOF, title: 'Approve the issue drafts phase 1 files (E-8)' };
+}
+
+/**
+ * A task a person snoozed and a decision a person held until a pull request
+ * merges (steady-console phase 25, #561 and N-27): both NOT YET, each saying
+ * its *when* in words.
+ */
+function putOffSteps(n: number): Record<string, unknown>[] {
+  const at = { birth: 'session', source: { kind: 'declaration' }, phase: 3 } as const;
+  return [
+    { ...stepOf('operator-act', 'notified', at, n), id: 's-snoozed', snoozeUntil: new Date(NOW + 2 * 3_600_000).toISOString() },
+    { ...stepOf('decision', 'notified', at, n + 1), id: 's-held', heldUntil: 'gh:acme/app#pr/12' },
+  ];
+}
+
 /** Every kind in every state, of every birth — the ledger half of the walk. */
 function ledgerSteps(): Record<string, unknown>[] {
   const steps: Record<string, unknown>[] = [];
   let n = 0;
   for (const kind of HUMAN_STEP_KINDS) for (const state of HUMAN_STEP_STATES) for (const at of BIRTHS) steps.push(stepOf(kind, state, at, n++));
+  for (const state of HUMAN_STEP_STATES) steps.push(planPermissionStep(state, n++));
+  steps.push(...putOffSteps(n));
   return steps;
 }
 
@@ -149,6 +188,8 @@ function inboxFacts(steps: readonly Record<string, unknown>[]): Record<string, u
           6: errand(6, 'blocked-declared:protected-path', 'A protected edit.', 'Apply it by hand.', { step: { kind: 'protected-path', act: 'bump the version', path: 'package.json' } }),
           7: errand(7, 'blocked-declared:plan-approval', 'A decision on the plan.', 'Approve or reject.'),
           8: errand(8, 'resource-wall:auth', 'Headroom: an account with usage left.', 'Sign an account in under Settings ▸ Accounts.'),
+          // A run parked on phase 11's manual gate (steady-console phase 25, N-27): ONE item with the gate's row.
+          11: errand(11, 'gated-manual', 'A person to open the gate on phase 11.', 'Approve the gate on the phase page.'),
         },
       },
       // An identity park: its two options name both logins.
@@ -167,6 +208,36 @@ function inboxFacts(steps: readonly Record<string, unknown>[]): Record<string, u
           need: 'Land landing on main: 2 repositories differ from origin/main. The run branch pe/landing differs in 2 files in aws · 1 in web.',
           title: 'Land landing on main: 2 repositories differ from origin/main',
           files: [{ repo: 'aws', paths: ['contracts/api/a.ts', 'contracts/api/b.ts'] }, { repo: 'web', paths: ['src/app.tsx'] }],
+        },
+      },
+      // A verdict's command past its limit (steady-console phase 18, #476) and a
+      // waiting phase's ref nobody asks (#481): two cards a person meets.
+      {
+        id: 'r5', slug: 'verifying', status: 'running', updatedAt: AT,
+        phases: {
+          3: { phase: 3, status: 'verifying' },
+          4: {
+            phase: 4, status: 'waiting',
+            declared: { status: 'waiting-external', at: AT, watch: ['cmd:test -f /tmp/build/done.exit'] },
+            watchState: { refs: [{ ref: 'cmd:test -f /tmp/build/done.exit', state: 'pending', checkedAt: AT, nextDueAt: NOW - 11 * 60_000 }] },
+          },
+        },
+        verifying: {
+          3: {
+            purpose: 'verify', command: 'pnpm test:e2e', commandStartedAt: new Date(NOW - 95 * 60_000).toISOString(),
+            pid: 4242, consolePid: 1, limitMs: 90 * 60_000, limitSource: 'phase',
+          },
+        },
+      },
+      // A phase parked on git configuration its session planted (steady-console phase 22, #460):
+      // ONE item naming the key, the value and the tree, with its two presses.
+      {
+        id: 'r6', slug: 'planted', status: 'parked', updatedAt: AT, halt: { at: AT, reason: 'planted', phase: 2, kind: 'run-tree-config' },
+        phases: {
+          2: {
+            phase: 2, status: 'parked',
+            plantedConfig: [{ tree: '/work/app', key: 'core.sshcommand', value: 'ssh -o ServerAliveInterval=20', file: '/work/app/.git/config' }],
+          },
         },
       },
       {
@@ -190,9 +261,22 @@ function inboxFacts(steps: readonly Record<string, unknown>[]): Record<string, u
         { phase: 11, state: 'ready', gated: true, gateKind: 'human', gateCheck: 'a human look', gate: { clear: false, kind: 'human', detail: 'nobody has signed this off' } },
       ],
     }],
-    accounts: [{ id: 'work', name: 'Work', authState: 'expired' }],
+    accounts: [
+      { id: 'work', name: 'Work', authState: 'expired' },
+      // steady-console phase 27 (#546): every sign-in cause and the account kind's two, in Now and Coming up.
+      ...(['live', 'none'] as const).flatMap((need) => [
+        { id: `out-${need}`, name: `Out ${need}`, loginState: 'signed-out', need },
+        { id: `ended-${need}`, name: `Ended ${need}`, loginState: 'ok', loginEndsAt: new Date(NOW - 86_400_000).toISOString(), need },
+        { id: `ending-${need}`, name: `Ending ${need}`, loginState: 'ok', loginEndsAt: new Date(NOW + 2 * 86_400_000).toISOString(), need },
+        { id: `ret-${need}`, name: `Ret ${need}`, loginState: 'ok', entitlement: { state: 'retired', reason: 'the API refused its organisation' }, need },
+        { id: `quar-${need}`, name: `Quar ${need}`, loginState: 'ok', entitlement: { state: 'retired', quarantine: { at: AT, strikes: 2, reason: 'refused twice in a day' } }, need },
+      ]),
+    ],
     auth: { loggedIn: false, checkedAt: AT },
-    mcp: [{ id: 'ctx7', label: 'Context7', enabled: true, status: 'needs-auth' }],
+    mcp: [
+      { id: 'ctx7', label: 'Context7', enabled: true, status: 'needs-auth' },
+      { id: 'idle-mcp', label: 'Idle server', enabled: true, status: 'needs-auth', need: 'none' },
+    ],
     sessions: [{
       sessionId: 'sess-live', kind: 'foreign', presence: 'live', cwd: '/work/app',
       waiting: { since: AT, kind: 'permission', note: 'Claude needs your permission to use Bash' },
@@ -236,6 +320,16 @@ const HEADS_UP = [
     guide: { lang: 'en', dir: 'ltr', summary: 'The domain lapses at the month end.', steps: [{ text: 'Open the registrar.' }, { text: 'Renew it for a year.' }], trouble: [], version: 1 },
   },
   { slug: 'demo', id: 'E-8', what: 'tell the owner the store listing is live' },
+  // A line three verdicts in a row left unverified (steady-console phase 17, N-32).
+  ...unverifiedHeadsUp({
+    slug: 'demo',
+    unverifiedLines: {
+      'pytest -q tests/integration': {
+        command: 'pytest -q tests/integration', phases: [4, 5, 6], raised: AT,
+        first: { phase: 4, at: '2026-12-12T08:00:00.000Z', source: 'baseline' },
+      },
+    },
+  } as never),
 ];
 
 /* ------------------------------------------------------------------ *
@@ -245,10 +339,12 @@ const HEADS_UP = [
 type Card = ReturnType<typeof turnView>['groups']['now'][number];
 
 /** One edition's answer over the whole walk: every group's items and the heads-ups. */
-function walk(edition: Edition, mutate?: (steps: Record<string, unknown>[]) => void) {
+function walk(edition: Edition, mutate?: (steps: Record<string, unknown>[]) => void, more?: (facts: Record<string, unknown>) => void) {
   const steps = ledgerSteps();
   mutate?.(steps);
-  const inbox = buildInbox(inboxFacts(steps) as never, NOW, { all: true });
+  const facts = inboxFacts(steps);
+  more?.(facts);
+  const inbox = buildInbox(facts as never, NOW, { all: true });
   const answer = turnView(inbox, {
     steps: steps as never, now: NOW, edition, requests: ownerRequests() as never, settled: settledRecords() as never, headsUp: HEADS_UP as never,
   });
@@ -324,6 +420,58 @@ test('TCC-1: every source × kind × state × edition yields a complete card, an
     }
   }
 });
+
+/* ------------------------------------------------------------------ *
+ * TCC-25 — the rows steady-console phase 25 added
+ * ------------------------------------------------------------------ */
+
+test('TCC-25 (steady-console phase 25): a plan bullet\'s permission errand proven by a command offers its check and Deny in every open state, and is a whole card in every state', () => {
+  for (const edition of EDITIONS) {
+    const { inbox, items } = walk(edition);
+    for (const state of HUMAN_STEP_STATES) {
+      const id = `s-plan-permission-${state}`;
+      const card = items.find((item) => item.item === id);
+      assert.ok(card, `${edition}: the ${state} errand reaches the page`);
+      assert.deepEqual(cardMisses(card!, edition), [], `${edition} ${id}: a whole card`);
+      if ((HUMAN_STEP_SETTLED_STATES as readonly string[]).includes(state)) continue;
+      const row = inbox.items.find((one) => one.kind === 'human-step' && one.id.endsWith(`:${id}`));
+      assert.ok(row, `${edition}: the ${state} errand has its row`);
+      // Check and Deny lead; I'll do it myself follows where the bullet names a command; never a Grant.
+      const verbs = row!.actions.map((a) => a.verb);
+      assert.deepEqual(verbs.filter((verb) => verb !== 'convert'), ['check', 'deny'], `${edition} ${id}: check and Deny (${verbs.join(', ')})`);
+      assert.ok(row!.humanStep?.offers.includes('check'), `${edition} ${id}: the card offers the check its row offers`);
+    }
+    // Every walled permission item beside it offers no check, on its row or its card.
+    const walled = inbox.items.filter((one) => one.kind === 'human-step' && one.humanStep?.kind === 'permission' && !one.id.includes(':s-plan-permission-'));
+    assert.ok(walled.length > 0, `${edition}: the walk holds walled permission items`);
+    for (const row of walled) {
+      assert.ok(!row.actions.some((a) => a.verb === 'check'), `${edition} ${row.id}: a walled item is never checked`);
+      assert.ok(!row.humanStep?.offers.includes('check'), `${edition} ${row.id}: nor offered a check on its card`);
+    }
+  }
+});
+
+test('TCC-25 (steady-console phase 25, #561, N-27): a snoozed task and a held decision are NOT YET, each with its when in words; a gated-manual errand and its phase\'s gate row are ONE item', () => {
+  for (const edition of EDITIONS) {
+    const { items } = walk(edition);
+    for (const id of ['s-snoozed', 's-held']) {
+      const card = items.find((item) => item.item === id);
+      assert.ok(card, `${edition}: ${id} reaches the page`);
+      assert.equal(card!.readiness, 'not-yet', `${edition} ${id}: NOT YET`);
+      assert.ok(card!.timing?.startWhen && /\S/.test(card!.timing.startWhen), `${edition} ${id}: its when in words (${card!.timing?.startWhen})`);
+      assert.deepEqual(cardMisses(card!, edition), [], `${edition} ${id}: a whole card`);
+    }
+    assert.match(items.find((item) => item.item === 's-snoozed')!.timing!.startWhen!, /snoozed/);
+    assert.ok(items.find((item) => item.item === 's-snoozed')!.timing?.startAt, 'the snooze\'s end is its startAt');
+    // (Done's settled record of an earlier approval of this gate is history, not an ask.)
+    const gate = items.filter((item) => item.slug === 'demo' && item.phase === 11 && item.group !== 'done');
+    assert.equal(gate.length, 1, `${edition}: one item for phase 11's gate (${gate.map((item) => item.item).join(', ')})`);
+    assert.equal(gate[0]!.type, 'approve', `${edition}: the gate's Approval`);
+    assert.ok(gate[0]!.rows[0]!.startsWith('gate:'), `${edition}: the gate's row leads`);
+    assert.ok(gate[0]!.rows.some((row) => row.includes('gated-manual')), `${edition}: the errand's row is one of its rows`);
+  }
+});
+
 
 /* ------------------------------------------------------------------ *
  * TCC-4 — the title rule (#377)
@@ -454,3 +602,28 @@ test('TCC-5: a gstack approval row and a GSTACK_RESULT gate line each become ONE
   }
 });
 
+
+test('TCC-27 (steady-console phase 27, #546): each sign-in cause and the account kind\'s two causes is a whole card, in Now when a run needs the account and under Coming up when none does, in both editions', () => {
+  for (const edition of EDITIONS) {
+    const { answer } = walk(edition);
+    const titles = (group: string) => (answer.groups[group as keyof typeof answer.groups] as Card[]).map((card) => card.title);
+    const now = titles('now');
+    const upcoming = titles('upcoming');
+    // A card leads with the act (the row's title says the cause).
+    for (const title of ['Sign Out live in again', 'Sign Ended live in again', 'Sign Ending live in again',
+      'Decide what Ret live is for', 'Check Quar live’s credential']) {
+      assert.ok(now.includes(title), `${edition}: “${title}” is in Now (${now.length} there)`);
+    }
+    for (const title of ['Sign Out none in again', 'Sign Ended none in again', 'Decide what Ret none is for',
+      'Check Quar none’s credential', 'Sign Idle server in']) {
+      assert.ok(upcoming.includes(title), `${edition}: “${title}” is under Coming up`);
+    }
+    assert.ok(![...now, ...upcoming].some((title) => title.includes('Ending none')), `${edition}: an ending login nobody needs raises nothing`);
+    const cards = [...answer.groups.now, ...answer.groups.upcoming] as Card[];
+    const ours = cards.filter((c) => /(Out|Ended|Ending|Ret|Quar) (live|none)|Idle server/.test(c.title));
+    assert.equal(ours.length, 10, `${edition}: ten cards`);
+    for (const card of ours) {
+      assert.deepEqual(cardMisses(card, edition), [], `${edition} ${card.title}: a whole card`);
+    }
+  }
+});

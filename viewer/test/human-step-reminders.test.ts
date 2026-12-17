@@ -229,3 +229,56 @@ test('HS-6 — a withdrawn step (its phase closed) is dismissed and never remind
     assert.equal(w.step().note, 'the phase closed');
   } finally { w.cleanup(); }
 });
+
+/**
+ * steady-console phase 23, #486 — an act held until the phase it unblocks is
+ * next is told to nobody: a day of ticks draws no reminder and no expiry.
+ */
+test('#486: an upcoming unblocks: act draws no reminder and no expiry while it is held', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pc-human-reminders-486-'));
+  try {
+    let now = T0;
+    const ledger = new HumanStepLedger(join(dir, 'human-steps.ndjson'), () => new Date(now));
+    const clean = sanitiseStep({
+      kind: 'operator-act', title: 'Press Start on the console run (E-2)', open_command: 'phase-console run start demo',
+      windowMinutes: 2 * 24 * 60, why: 'permission', unblocks: ['7'], due_after: [5, 6],
+    }, 'plan')!;
+    const step = ledger.declare({ slug: 'demo', phase: 6, birth: 'plan', clean: clean.step });
+    assert.equal(step.state, 'upcoming');
+    const reminded: number[] = [];
+    const expired: HumanStep[] = [];
+    for (now = T0 + 30 * MIN; now <= T0 + 3 * DAY; now += 30 * MIN) {
+      tickHumanSteps({ ledger, now, minuteOf: utcMinute, remind: (_s, n) => { reminded.push(n); return true; }, expired: (s) => { expired.push(s); } });
+    }
+    assert.deepEqual(reminded, [], 'nobody has been told of it — there is nothing to remind');
+    assert.deepEqual(expired, [], 'and its two days have not started');
+    assert.equal(ledger.get(step.id)!.state, 'upcoming');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('HS-25 (steady-console phase 25, N-27) — a hold stops the reminders while it stands; lifting it restarts the gap, so its release is ONE push', () => {
+  const w = world(10 * 24 * 60);
+  try {
+    w.clock.set(T0 + 5 * MIN);
+    w.ledger.move(w.id, 'notified', { by: 'operator', verb: 'snooze', heldUntil: 'gh:acme/app#pr/12' });
+    assert.equal(w.step().heldUntil, 'gh:acme/app#pr/12');
+    assert.equal(nextReminderAt(w.step()), null, 'no reminder while held');
+    assert.deepEqual(walk(w, T0 + 3 * 24 * HOUR), [], 'three days held: nothing sent');
+    // A snooze replaces the hold, and a hold the snooze.
+    w.ledger.move(w.id, 'notified', { by: 'operator', verb: 'snooze', snoozeUntil: new Date(T0 + 3 * 24 * HOUR + HOUR).toISOString() });
+    assert.equal(w.step().heldUntil, undefined);
+    w.ledger.move(w.id, 'notified', { by: 'operator', verb: 'snooze', heldUntil: 'phase:alpha/7' });
+    assert.equal(w.step().snoozeUntil, undefined);
+    assert.equal(nextReminderAt(w.step()), null);
+    // Released (by the due pass, or a person's *Take it back now*): the gap counts from the release.
+    const at = T0 + 3 * 24 * HOUR + 10 * MIN;
+    w.clock.set(at);
+    w.ledger.move(w.id, 'notified', { by: 'console', verb: 'snooze', heldUntil: null });
+    assert.equal(w.step().heldUntil, undefined);
+    assert.equal(w.step().snoozeUntil, undefined);
+    assert.ok(nextReminderAt(w.step())! > at, 'no reminder on the heels of the release');
+  } finally { w.cleanup(); }
+});

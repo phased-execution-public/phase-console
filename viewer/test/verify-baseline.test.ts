@@ -39,7 +39,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { Runner } from '../server/runner/runner.ts';
-import { chainMembers, failureIds, foldCommand, verifyEnvDigest, type VerifyOptions } from '../server/runner/verify.ts';
+import {
+  chainMembers, DOCKER_DOWN, extractCommands, failureIds, foldCommand, verifyEnvDigest, verifyPhase, type VerifyOptions,
+} from '../server/runner/verify.ts';
 import {
   newRun, phaseRecord, saveRun, streakPhases, type PhaseRecord, type RunState, type VerifyRun, type VerifySummary,
 } from '../server/runner/state.ts';
@@ -168,8 +170,15 @@ function withSibling(h: Harness, phase1?: (record: PhaseRecord) => void): RunSta
  * what keeps a sibling's red off the verifying phase.
  */
 function refuseExport(h: Harness): void {
-  writeFileSync(join(h.root, '.gitmodules'), '');
-  gitIn(h.root, ['add', '.gitmodules']);
+  // A superproject is exported since steady-console phase 19 (#524), with each
+  // submodule its lines enter checked out — so the checkout git refuses is one
+  // whose entered submodule it cannot check out (`npm test` at the root names
+  // none, so it enters every one). Ignored, so it is nobody's WIP.
+  writeFileSync(join(h.root, '.gitmodules'), '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n');
+  writeFileSync(join(h.root, '.gitignore'), `${readFileSync(join(h.root, '.gitignore'), 'utf8')}sub/\n`);
+  mkdirSync(join(h.root, 'sub'));
+  writeFileSync(join(h.root, 'sub', '.git'), `gitdir: ${join(h.root, 'no-such-git-dir')}\n`);
+  gitIn(h.root, ['add', '.gitmodules', '.gitignore']);
   gitIn(h.root, ['commit', '-q', '-m', 'a superproject']);
 }
 
@@ -547,6 +556,19 @@ test('VB-7: a red && chain is attributed member by member — each run alone —
  * The pieces: failure identities, the split, the owner by commit
  * ------------------------------------------------------------------ */
 
+test('a line carrying # port-bound extracts, folds and runs unchanged — the marker is a comment bash never reads (steady-console phase 20, #428)', async () => {
+  const marked = 'node -e "process.stdout.write(String(1 + 1))" # port-bound 3100-3106';
+  const text = `- \`${marked}\`\n- \`npm test # port-bound\``;
+  const { commands, notRun } = extractCommands(text, 'verify');
+  assert.deepEqual(commands, [marked, 'npm test # port-bound'], 'extracted whole, the marker kept');
+  assert.deepEqual(notRun, []);
+  assert.equal(foldCommand(marked), marked, 'folded unchanged: the ledger and the reuse key read the line as written');
+  const dir = mkdtempSync(join(tmpdir(), 'pc-vb-port-'));
+  TRASH.push(dir);
+  const summary = await verifyPhase(`- \`${marked}\``, { cwd: dir });
+  assert.deepEqual(summary.ran.map((row) => [row.command, row.ok, row.output]), [[marked, true, '2']], 'and it runs as the line without it would');
+});
+
 test('chain members: top-level && only, quotes respected, a cd or export carried into every member after it', () => {
   assert.deepEqual(chainMembers(CHAIN), [FIRST, SECOND]);
   assert.deepEqual(chainMembers('cd viewer && npm test && npm run lint'), ['cd viewer && npm test', 'cd viewer && npm run lint']);
@@ -593,20 +615,75 @@ test('failure identities: node\'s spec reporter, TAP from node and from bats —
   assert.deepEqual(failureIds('Error: cannot find module\n'), [], 'a crash names no test');
 });
 
-test('the split: set difference per command, command-level when either side names no test', () => {
+test('the split (#566): failures named now are compared test by test; named now against none then are own; nothing named is compared whole', () => {
   const baseline = [
     { command: TEST, ok: false, code: 1, failures: [A] },
     { command: 'bash tests/run-tests.sh', ok: false, code: 2 },
     { command: 'npm run lint', ok: true, code: 0 },
+    { command: 'grep -q done docs/x.md', ok: false, code: 1, tail: '' },
+    { command: 'make check', ok: false, code: 2, tail: 'make: *** [check] Error 2' },
+    { command: 'pytest -q', ok: false, code: 1, tail: '3 failed, 9 passed in 12.31s' },
   ];
-  const run = (command: string, failures?: string[]): VerifyRun => ({ command, ok: false, code: 1, ms: 1, output: '', ...(failures ? { failures } : {}) });
-  const split = splitReds([run(TEST, [A, B]), run('bash tests/run-tests.sh', ['x']), run('npm run lint', ['y']), run('npm run build')], baseline);
+  const run = (command: string, failures?: string[], code = 1, output = ''): VerifyRun => ({
+    command, ok: false, code, ms: 1, output, ...(failures ? { failures } : {}),
+  });
+  const split = splitReds([
+    run(TEST, [A, B]), run('bash tests/run-tests.sh', ['x']), run('npm run lint', ['y']), run('npm run build'),
+    run('grep -q done docs/x.md'), run('make check', undefined, 139, 'Segmentation fault: 11'),
+    run('pytest -q', undefined, 1, '3 failed, 9 passed in 48.07s'),
+  ], baseline);
   assert.deepEqual(split.own.map((entry) => [entry.command, entry.failures]), [
-    [TEST, [B]], ['npm run lint', ['y']], ['npm run build', []],
+    [TEST, [B]],
+    // A base red that named NO test is no answer for a test named now (#566):
+    // the pytest FAILED lines 9.0 read nothing of made every new failure inherited.
+    ['bash tests/run-tests.sh', ['x']],
+    ['npm run lint', ['y']], ['npm run build', []],
   ]);
   assert.deepEqual(split.inherited.map((entry) => [entry.command, entry.failures]), [
-    [TEST, [A]], ['bash tests/run-tests.sh', ['x']],
+    [TEST, [A]],
+    // The same red whole — a `grep -q` red at every baseline; digits masked, so a duration is no difference.
+    ['grep -q done docs/x.md', []], ['pytest -q', []],
   ]);
+  assert.deepEqual(split.undetermined.map((entry) => [entry.command, entry.code, entry.tail, entry.before]), [
+    ['make check', 139, 'Segmentation fault: 11', { code: 2, tail: 'make: *** [check] Error 2' }],
+  ], 'another exit code, another tail: nothing can tell the two reds apart, so a person is asked');
+});
+
+test('the split: a baseline line that could not RUN inherits nothing (#479) — whatever is red on it now is own', () => {
+  const split = splitReds(
+    [{ command: 'task verify:local', failures: [], code: 201, output: 'could not start the ephemeral services' }],
+    [{ command: 'task verify:local', ok: false, code: 201, tail: 'could not start the ephemeral services', environment: DOCKER_DOWN }],
+  );
+  assert.deepEqual([split.own.length, split.inherited.length, split.undetermined.length], [1, 0, 0]);
+});
+
+test('#693: a red that ran no test is never inherited from a base red that named real failures — it is put to a person', () => {
+  const named = ['tests/test_orders.py::test_totals_add_up', 'tests/test_orders.py::test_reads_the_ledger'];
+  const base = [{ command: 'task verify:local', ok: false, code: 1, failures: named, tail: 'FAILED tests/test_orders.py::test_totals_add_up' }];
+  // A 3-second red that ran nothing, against a two-hour red that named two failures.
+  const quick = splitReds([{ command: 'task verify:local', failures: [], code: 1, output: 'task: Failed to run task "verify:local": exit status 1' }], base);
+  assert.equal(quick.inherited.length, 0, 'the rule that read "no failure named, base red" as inherited gives way');
+  assert.equal(quick.undetermined.length, 1);
+  // Even the very same tail is not enough when the base named its failures and this names none.
+  const same = splitReds([{ command: 'task verify:local', failures: [], code: 1, output: base[0]!.tail }], base);
+  assert.deepEqual([same.inherited.length, same.undetermined.length], [0, 1]);
+});
+
+test('the failure identities (#566): pytest, vitest, jest and Playwright as their real runs print them — each test once, free of durations and colour', () => {
+  const fixture = (name: string): string => readFileSync(new URL(`./fixtures/verify-outputs/${name}`, import.meta.url), 'utf8');
+  const pytest = ['tests/test_orders.py::test_totals_add_up', 'tests/test_orders.py::test_region_is_known[eu-west - 1]', 'tests/test_orders.py::test_reads_the_ledger'];
+  assert.deepEqual(failureIds(fixture('pytest-short-summary.txt')), pytest, 'FAILED and ERROR lines, the id before ` - `');
+  assert.deepEqual(failureIds(fixture('pytest-short-summary.color.txt')), pytest, 'the colour codes inside the node ids are dropped');
+  assert.deepEqual(failureIds(fixture('vitest-run.txt')), ['broken.test.ts', 'cart.test.ts > cart > adds two items', 'cart.test.ts > cart > discounts > applies a coupon']);
+  assert.deepEqual(failureIds(fixture('jest-run.txt')), ['broken.test.js › Test suite failed to run', 'invoice › rounds the tax', 'totals the lines']);
+  assert.deepEqual(failureIds(fixture('playwright-run.txt')), [
+    '[chromium] › tests/checkout.spec.ts › shows the basket total', '[chromium] › tests/checkout.spec.ts › payment › rejects an expired card',
+  ], 'the summary entries, line and column dropped — a retry prints them again and they are one id');
+  // Two runs of one suite in one output — a retry, a watch re-run — name each test once.
+  for (const name of ['pytest-short-summary.txt', 'vitest-run.txt', 'jest-run.txt', 'playwright-run.txt']) {
+    const once = failureIds(fixture(name));
+    assert.deepEqual(failureIds(`${fixture(name)}\n${fixture(name)}`), once, `${name}: one id per test across two runs`);
+  }
 });
 
 test('the owner by commit: the one phase whose session windows hold the commits between the last green and the base', () => {
@@ -621,4 +698,103 @@ test('the owner by commit: the one phase whose session windows hold the commits 
     { candidates: [46, 53] }, 'two phases committed in the range: both are named, neither is guessed');
   assert.deepEqual(ownerByCommits([at('2026-09-24T09:00:00.000Z')], windows, 45), {}, 'a commit no session made has no owner here');
   assert.deepEqual(ownerByCommits([at('2026-09-24T14:30:00.000Z')], windows, 45), {}, 'the phase itself is never its own inheritance');
+});
+
+/* ------------------------------------------------------------------ *
+ * #566 — two reds nothing can tell apart go to ONE card
+ * ------------------------------------------------------------------ */
+
+type Card = { kind: string; title: string; detail: string; evidence: { label: string; body: string }[] };
+
+/** An approval broker answering each card in turn, keeping what it was shown. */
+function broker(answers: { decision: 'allow' | 'deny'; by: string }[]) {
+  const cards: Card[] = [];
+  return {
+    cards,
+    approvals: {
+      // What a run's token bookkeeping asks of a broker — nothing here holds one.
+      heldTokens: () => [], liveToken: () => null, arm: () => {}, offer: () => {}, release: () => {}, retireSession: () => {},
+      request: (card: Card) => {
+        cards.push(card);
+        const outcome = answers.shift() ?? { decision: 'deny' as const, by: 'timeout' };
+        return {
+          approval: { id: `card-${cards.length}`, expiresAt: new Date(Date.now() + 60_000).toISOString() },
+          decided: Promise.resolve(outcome),
+        };
+      },
+    },
+  };
+}
+
+/** The base tree's red and the verdict's: one line, no failing test named on either side, another code and tail. */
+const BASE_RED: VerifySummary = {
+  ok: false, reason: '`npm test` exited 1', notRun: [],
+  ran: [{ command: TEST, ok: false, code: 1, ms: 5, output: 'the suite crashed in its setup hook' }],
+};
+const NOW_RED: VerifySummary = {
+  ok: false, reason: '`npm test` exited 2', notRun: [],
+  ran: [{ command: TEST, ok: false, code: 2, ms: 5, output: 'Error: listen EADDRINUSE: address already in use :::5173' }],
+};
+
+function cardRunner(h: Harness, answers: { decision: 'allow' | 'deny'; by: string }[]) {
+  const desk = broker(answers);
+  const runner = new Runner({
+    scriptsDir: h.scriptsDir,
+    verifyBaseline: () => true,
+    approvals: desk.approvals,
+    spawn: async (req: SpawnReq) => {
+      writeFileSync(join(h.root, 'src.txt'), `the work, changed by the session at ${Date.now()}\n`);
+      h.done(phaseOf(req));
+      return success('sid-1');
+    },
+    verify: async (_text: string, opts: VerifyOptions) => (opts.purpose === 'baseline' ? BASE_RED : NOW_RED),
+    verificationText: () => `\`${TEST}\``,
+  } as never);
+  return { runner, cards: desk.cards };
+}
+
+test('#566: an undetermined red asks ONE card with both tails; Allow — inherited by that person, and the phase goes on', async () => {
+  const h = harness([1]);
+  const { runner, cards } = cardRunner(h, [{ decision: 'allow', by: 'pat' }]);
+  const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+  await runner.wait();
+  assert.equal(cards.length, 1, 'one card');
+  assert.equal(cards[0]!.kind, 'verify');
+  const bodies = cards[0]!.evidence.map((entry) => entry.body).join('\n');
+  assert.match(bodies, /EADDRINUSE/, 'the red now');
+  assert.match(bodies, /crashed in its setup hook/, 'the base tree\'s red');
+  const events = journal(h.root, state).map((entry) => entry.event);
+  const asked = events.indexOf('phase.verify-undetermined');
+  assert.ok(asked >= 0, 'phase.verify-undetermined is journalled');
+  assert.ok(asked < events.indexOf('phase.done'), 'no phase.done before the answer');
+  const record = state.phases['1'];
+  assert.equal(record.status, 'done');
+  assert.deepEqual(record.verification?.inherited?.map((red) => [red.command, red.by]), [[TEST, 'pat']], 'inherited, and by whom');
+});
+
+test('#566: an undetermined red\'s card unanswered parks the phase awaiting a person — never done, never charged', async () => {
+  const h = harness([1]);
+  const { runner, cards } = cardRunner(h, [{ decision: 'deny', by: 'timeout' }]);
+  const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+  await runner.wait();
+  assert.equal(cards.length, 1);
+  const events = journal(h.root, state).map((entry) => entry.event);
+  assert.ok(!events.includes('phase.done'), 'no phase.done without an answer');
+  assert.ok(events.includes('phase.verify-unanswered'));
+  assert.equal(state.phases['1'].status, 'parked');
+  assert.deepEqual(streakPhases(state), [], 'an unanswered card charges nothing');
+});
+
+test('#566: Deny — the red is the phase\'s own: the verdict fails it as its own red (re-opened where the board reads done)', async () => {
+  const h = harness([1]);
+  const { runner, cards } = cardRunner(h, [{ decision: 'deny', by: 'pat' }]);
+  const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+  await runner.wait();
+  assert.equal(cards.length, 1);
+  const events = journal(h.root, state).map((entry) => entry.event);
+  const denied = events.indexOf('phase.human-verified');
+  const failed = Math.max(events.indexOf('phase.verification-failed'), events.indexOf('phase.reopened'));
+  assert.ok(denied >= 0 && failed > denied, `failed as its own after the Deny: ${events.join(', ')}`);
+  assert.ok(!events.includes('phase.done'), 'never done over a denied red');
+  assert.ok(!state.phases['1'].verification?.inherited?.length, 'nothing inherited');
 });

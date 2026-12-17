@@ -13,6 +13,9 @@
 // the tree): the bash bin dispatches lifecycle verbs instead of booting a
 // console named after them; SKILL.md carries no install-specific path; the
 // CHANGELOG keeps the sections the release workflow extracts by tag.
+// It reaches `../server/` for the vetted bash (#509), so it sandboxes first.
+import './state-sandbox.ts';
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';

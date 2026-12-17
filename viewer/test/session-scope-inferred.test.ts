@@ -105,19 +105,88 @@ test('SS-1 — what it touched here is what it holds, for a bounded window after
   assert.deepEqual(lapsed.scope, [], 'an idle session stops holding');
 });
 
-test('SS-1 — a lock or graph call naming a plan of THIS root holds that phase\'s scope; a plan of another root does not', () => {
-  const inferred = inferSessionScope({
+/*
+ * Rewritten by steady-console phase 8 (N-5, #583). This case read "a lock or
+ * graph call naming a plan of THIS root holds that phase's scope", and that
+ * was the defect: a supervisor that NAMED a phase — a read-only `conflicts`,
+ * a `status`, a board read — held it for ten minutes after the call, and a
+ * run's admission of that very phase queued behind the reader. Among plan
+ * touches only a `claim` holds now; a read is no evidence of where the
+ * session works, so with nothing else it falls to the unknown lease from the
+ * session's START, as a session that touched nothing does.
+ */
+test('SS-1 (N-5) — a lock read or a graph call naming a plan of THIS root holds nothing: the unknown lease from its start, then nothing', () => {
+  const touches = touchesOf([
+    toolLine('2026-09-26T08:01:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-lock.sh alpha conflicts 3 --scope web' } }),
+    toolLine('2026-09-26T08:02:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-lock.sh alpha status 3' } }),
+    toolLine('2026-09-26T08:03:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-graph.sh alpha --section 3' } }),
+    toolLine('2026-09-26T08:04:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-lock.sh alpha mirror 3' } }),
+  ].join('\n'));
+  const read = (iso: string) => inferSessionScope({
     root: '/w/hub',
     record: { cwd: '/w/hub', startedAt: '2026-09-26T08:00:00Z' },
-    touches: touchesOf([
-      toolLine('2026-09-26T08:01:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-lock.sh alpha conflicts 3' } }),
-      toolLine('2026-09-26T08:02:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-graph.sh beta' } }),
-    ].join('\n')),
-    planScope: (slug, phase) => (slug === 'alpha' ? (phase === 3 ? ['api'] : []) : undefined),
+    touches,
+    planScope: (slug, phase) => (slug === 'alpha' ? (phase === 3 ? ['web'] : []) : undefined),
+    lockHeld: () => true,
+    now: Date.parse(iso),
+  });
+  const inside = read('2026-09-26T08:05:00Z');
+  assert.equal(inside.basis, 'unknown', JSON.stringify(inside));
+  assert.deepEqual(inside.scope, ['all'], 'the cwd\'s lease — never the phase it named');
+  assert.equal(inside.leaseUntil, Date.parse('2026-09-26T08:00:00Z') + UNKNOWN_LEASE_MS, 'from its START: a read renews nothing');
+  const after = read('2026-09-26T08:11:00Z');
+  assert.equal(after.basis, 'nothing', 'past the lease a reader holds nothing, though its last read was seven minutes ago');
+  assert.deepEqual(after.scope, []);
+
+  // A call naming ANOTHER docs root is still evidence the session works there.
+  const away = inferSessionScope({
+    root: '/w/hub',
+    record: { cwd: '/w/hub', startedAt: '2026-09-26T08:00:00Z' },
+    touches: touchesOf(toolLine('2026-09-26T08:01:00Z', {
+      name: 'Bash', input: { command: 'DOCS_ROOT=/w/pe-hub bash /w/pe-hub/console/scripts/phase-lock.sh beta conflicts 2' },
+    })),
+    planScope: () => undefined,
     now: Date.parse('2026-09-26T08:05:00Z'),
   });
-  assert.equal(inferred.basis, 'touched');
-  assert.deepEqual(inferred.scope, ['api']);
+  assert.equal(away.basis, 'elsewhere');
+  assert.deepEqual(away.scope, []);
+});
+
+test('SS-1 (N-5) — a claim holds its phase\'s scope while its lock is on disk, and nothing once the lock has gone', () => {
+  const touches = touchesOf([
+    toolLine('2026-09-26T08:01:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-lock.sh alpha conflicts 3' } }),
+    toolLine('2026-09-26T08:02:00Z', { name: 'Bash', input: { command: 'bash scripts/phase-lock.sh alpha claim 3' } }),
+  ].join('\n'));
+  const read = (held: boolean) => inferSessionScope({
+    root: '/w/hub',
+    record: { cwd: '/w/hub', startedAt: '2026-09-26T08:00:00Z' },
+    touches,
+    planScope: (slug, phase) => (slug === 'alpha' && phase === 3 ? ['web'] : undefined),
+    lockHeld: () => held,
+    now: Date.parse('2026-09-26T08:05:00Z'),
+  });
+  const holding = read(true);
+  assert.equal(holding.basis, 'touched', JSON.stringify(holding));
+  assert.deepEqual(holding.scope, ['web']);
+  assert.match(holding.evidence[0] ?? '', /^claimed alpha P3 at 08:02Z$/, holding.evidence.join(' | '));
+  const gone = read(false);
+  assert.equal(gone.basis, 'nothing', 'its lock has gone, and the conflicts read before it never held anything');
+  assert.deepEqual(gone.scope, []);
+});
+
+test('SS-1 (#459) — a read-only session holds nothing, and says why: the basis is `read-only`, the shape unchanged', () => {
+  const inferred = inferSessionScope({
+    root: '/w/hub',
+    record: { cwd: '/w/hub', startedAt: '2026-09-26T08:00:00Z', readOnly: true },
+    touches: null,
+    planScope: () => undefined,
+    now: Date.parse('2026-09-26T08:01:00Z'),
+  });
+  assert.equal(inferred.basis, 'read-only', JSON.stringify(inferred));
+  assert.deepEqual(inferred.scope, []);
+  assert.equal(inferred.leaseUntil, undefined, 'nothing to lapse');
+  assert.deepEqual(Object.keys(inferred).sort(), ['basis', 'evidence', 'scope']);
+  assert.ok(inferred.evidence.length === 1 && /cannot write/.test(inferred.evidence[0]!), inferred.evidence.join(' | '));
 });
 
 test('SS-1 — nothing touched: a bounded unknown lease from the newest start, then nothing — never `all` from the cwd alone', () => {
@@ -276,6 +345,63 @@ test('SS-1..4 — the console reads the transcript: elsewhere holds nothing, a t
     const unknown = await call(svc, 'POST', '/api/sessions/nope/release', {});
     assert.equal(unknown.status, 404);
     svc.close?.();
+  } finally {
+    for (const proc of sleepers) proc.kill('SIGKILL');
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ SS-5 */
+
+test('SS-5 (steady-console phase 29) — what a session holds rides `GET /api/sessions/registry` for a person\'s session and an agent session, and no `sessions` frame', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'p29-holds-'));
+  const sleepers: ReturnType<typeof spawnProcess>[] = [];
+  try {
+    const root = join(base, 'hub');
+    mkdirSync(join(root, 'docs', 'plans'), { recursive: true });
+    mkdirSync(join(root, 'app', 'src'), { recursive: true });
+    writeFileSync(join(root, 'docs', 'plans', 'alpha.md'), PLAN);
+    const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+    execFileSync('git', ['init', '-q'], { cwd: root, env });
+    execFileSync('git', ['add', '-A'], { cwd: root, env });
+    execFileSync('git', ['commit', '-qm', 'seed'], { cwd: root, env });
+    const svc = new Service({
+      port: 0, host: '127.0.0.1', open: false, allowWrites: true, allowRun: true, allowAgent: false,
+      scriptsDir: SCRIPTS, logFile: null, converge: false, remoteHosts: [], remoteUsers: [],
+    } as never);
+    svc.push.announce = (() => {}) as unknown as typeof svc.push.announce;
+    assert.equal(svc.open(root).ok, true);
+    await svc.bootSettled;
+    const frames: unknown[] = [];
+    svc.onEvent((event, data) => { if (event === 'sessions') frames.push(data); });
+
+    const now = new Date().toISOString();
+    for (const [id, owner] of [['h-hand', ''], ['h-agent', 'console/agent-1'], ['h-lane', 'autopilot/h-run']]) {
+      const transcript = join(base, `${id}.jsonl`);
+      writeFileSync(transcript, `${toolLine(now, { name: 'Edit', input: { file_path: join(root, 'app', 'src', 'x.ts') } })}\n`);
+      const proc = spawnProcess('sleep', ['120'], { stdio: 'ignore' });
+      sleepers.push(proc);
+      const started = await call(svc, 'POST', '/hooks/session', {
+        version: 1, session_id: id, event: 'SessionStart', cwd: root, root, pid: proc.pid, tty: 'ttys004',
+        transcript_path: transcript, user: 'sam', host: 'laptop', source: 'startup', at: now, ...(owner ? { owner } : {}),
+      });
+      assert.equal(started.status, 200, JSON.stringify(started.payload));
+    }
+    await call(svc, 'POST', '/hooks/session', { version: 1, session_id: 'h-hand', event: 'Stop', cwd: root, root, at: new Date().toISOString() });
+
+    const read = await call(svc, 'GET', '/api/sessions/registry');
+    const rows = read.payload.sessions as { sessionId: string; tty?: string; holds?: { scope: string[]; basis: string; leaseUntil?: number; evidence: string[] } }[];
+    for (const id of ['h-hand', 'h-agent']) {
+      const row = rows.find((each) => each.sessionId === id)!;
+      assert.deepEqual(row.holds?.scope, ['app/src'], id);
+      assert.equal(row.holds?.basis, 'touched', id);
+      assert.ok(row.holds?.leaseUntil, `${id}: the lease it lapses on`);
+      assert.equal(row.tty, 'ttys004', `${id}: which terminal`);
+    }
+    assert.equal(rows.find((each) => each.sessionId === 'h-lane')!.holds, undefined, 'a lane\'s lock says what it holds');
+    assert.ok(frames.length > 0, 'the frames went out');
+    assert.ok(!JSON.stringify(frames).includes('"holds"'), 'and none of them carried holds');
+    svc.close();
   } finally {
     for (const proc of sleepers) proc.kill('SIGKILL');
     rmSync(base, { recursive: true, force: true });

@@ -844,6 +844,37 @@ describe('the one phase table — both pages, one column array', () => {
     expect(lane.textContent).toContain('this attempt');
   });
 
+  it('N-37: a lane waiting on a person card says so, with the card\'s expiry — never a silence "flagged at"', async () => {
+    const now = Date.now();
+    const liveness: LaneLiveness[] = [
+      {
+        phase: 4,
+        lastOutputAt: ago(2 * 60_000),
+        turnsSinceLastTool: 0,
+        commitsSinceStart: 0,
+        treeDirty: false,
+        silence: { kind: 'awaiting-person', sinceMs: now - 2 * 60_000, thresholdMs: 30 * 60_000 },
+      },
+    ];
+    mount(
+      <PhaseTable
+        slug="demo"
+        run={run({
+          status: 'running',
+          phases: { 4: { phase: 4, status: 'running', attempts: 1, startedAt: ago(5 * 60_000) } },
+        } as never)}
+        planPhases={[phase({ phase: 4, title: 'Working' })]}
+        live
+        liveness={liveness}
+        allowRun
+      />,
+    );
+    const silence = await screen.findByTestId('lane-silence');
+    expect(silence.textContent).toMatch(/^awaiting a person \S+, the card expires at \S+/);
+    expect(silence.textContent).not.toContain('flagged at');
+    expect(silence.getAttribute('title')).toContain('the stall detector stands down');
+  });
+
   it('exit 9 (#25): tasks, spend and the attempt clock move on run:progress and a local tick — zero fetches', async () => {
     const fetchSpy = vi.fn(() => Promise.reject(new Error('a live table must not fetch')));
     vi.stubGlobal('fetch', fetchSpy);

@@ -35,11 +35,18 @@ export function evidenceLine(entitlement: EntitlementView): string | null {
 export function hasRetirementStory(entitlement: EntitlementView | undefined): boolean {
   return Boolean(
     entitlement &&
-    (evidenceLine(entitlement) || (entitlement.state === 'suspect' && entitlement.contradicted)),
+    (evidenceLine(entitlement) ||
+      (entitlement.state === 'suspect' && (entitlement.contradicted || entitlement.retired?.at))),
   );
 }
 
-/** The evidence line and the contradiction, each on its own line; nothing when there is neither. */
+/**
+ * The evidence line, when a suspect was FIRST set aside, and the contradiction,
+ * each on its own line; nothing when there is none of them. A suspect's own
+ * `at` is the read that demoted it — minutes old — while the retirement inside
+ * it may be weeks old, and that age is what tells a person whether the refusal
+ * is still about anything (#541).
+ */
 export function RetirementEvidence({ entitlement }: { entitlement: EntitlementView | undefined }) {
   if (!entitlement || !hasRetirementStory(entitlement)) return null;
   const line = evidenceLine(entitlement);
@@ -49,6 +56,17 @@ export function RetirementEvidence({ entitlement }: { entitlement: EntitlementVi
         <span className="text-meta break-words text-ink-muted" data-testid="retirement-evidence">
           {entitlement.state === 'retired' ? 'Retired on ' : 'Was retired on '}
           {line}
+        </span>
+      ) : null}
+      {line && entitlement.evidence?.said ? (
+        <span className="text-meta break-words text-ink-muted" data-testid="retirement-said">
+          The API said: “{entitlement.evidence.said}”
+        </span>
+      ) : null}
+      {entitlement.state === 'suspect' && entitlement.retired?.at ? (
+        <span className="text-meta break-words text-ink-muted" data-testid="retirement-origin">
+          first set aside <RelativeTime at={entitlement.retired.at} live={false} />
+          {entitlement.retired.by ? ` by ${entitlement.retired.by}` : ''}
         </span>
       ) : null}
       {entitlement.state === 'suspect' && entitlement.contradicted ? (

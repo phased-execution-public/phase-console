@@ -443,6 +443,11 @@ test('resolveLead walks env prefixes and refuses paths', async () => {
   assert.equal(resolveLead('pnpm test'), 'pnpm');
   assert.equal(resolveLead('./scripts/check.sh'), null);
   assert.equal(resolveLead(''), null);
+  // A quoted env value with spaces walks to the real lead, never a word from
+  // inside the quotes (#735).
+  assert.equal(resolveLead('VERIFY_ONLY="checks schema-contract" task verify:local'), 'task');
+  assert.equal(resolveLead("VERIFY_ONLY='a b' task verify:local"), 'task');
+  assert.equal(resolveLead('FOO=1 BAR="two words" rg -c pattern .'), 'rg');
 });
 
 test('unresolvableLeads names exactly the leads no PATH dir can execute', async () => {

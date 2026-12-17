@@ -232,7 +232,11 @@ hold_lapsed() {
 # root repository alone (control-tower phase 90, #150 — `holdReach` in
 # `runner/tree-state.ts`): a hub-root phase commits by explicit pathspec and
 # never stages a held submodule's gitlink, so a run-long hold on one does not
-# reach it.
+# reach it. So does a token whose PATH's repository is the root itself —
+# `docs`, `docs/plans/x.md`, `scripts` (steady-console phase 8, #573): a
+# docs-only phase queued behind another run's hold on ten submodules. A token
+# inside a submodule keeps reaching it and every repository under it;
+# viewer/test/hold-reach-parity.test.ts holds this and `holdReach` to one table.
 hold_in_scope() {
   local root="${1:-}" csv="${2:-}" repo="${3:-}" t dir top rootp own
   [ -n "$root" ] && [ -n "$repo" ] || return 1
@@ -254,6 +258,8 @@ hold_in_scope() {
     [ -n "$top" ] || continue
     top="$(cd "$top" 2>/dev/null && pwd -P || printf '%s' "$top")"
     [ "$repo" = "$top" ] && return 0
+    # The root rule: a path inside the root reaches the root alone.
+    [ "$t" != all ] && [ "$top" = "$rootp" ] && continue
     _same_ground "$top" "$repo" && return 0
   done
   return 1

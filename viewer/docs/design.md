@@ -494,7 +494,8 @@ text. The answer grows out of the console's own vocabulary — phases *board*, l
 6.x *departures board*, the control tower: the unit of a list is an air-traffic **flight-progress
 strip**. Spend the boldness there; everything around it stays Quiet.
 
-- **The strip.** A row (a phase in the Phases table, a Your turn card) carries a 4 px leading edge
+- **The strip.** A row (a phase in the Phases table, a Your turn card, an account on Settings ▸
+  Accounts — its own frame, `screens/settings/accounts-frame.tsx`) carries a 4 px leading edge
   in its state's vivid shade, a neutral **plate** for its number (`P17`, tabular semibold on
   `--ground-deep`), its name, and ONE lead badge (`chrome="tint"`) for the thing it is about; its
   other badges are outlined. Nothing else on it is coloured. An OPEN strip — the row expanded in
@@ -522,6 +523,27 @@ strip**. Spend the boldness there; everything around it stays Quiet.
   container (`@container/drawer`), and a card lays itself out by its own width (`@container/card`),
   never the viewport's. A bottom sheet's handle is a button: press it to grow the sheet to the
   whole screen or shrink it back, drag it up to grow, drag it down past 96 px to let it go.
+- **A run strip's wait lines.** Under a Runs row, one muted line per thing that holds it up — a
+  hold, a fence, a folded errand, the queue's holder — and, since steady-console phase 22 (#483), a
+  phase withdrawn from the queue with its AGE and author: "P2 withdrawn from the queue 3 days ago by
+  script — Re-queue it on the Queue page", on a slim row and a whole one alike (`SlimRun.withdrawn`),
+  said once (the queue-mark lines leave the withdrawal to it). A withdrawal three days old once
+  swallowed fourteen presses with nothing on the page saying so.
+- **A park's holders.** A `nothing-ready` halt card lists one row per holder, each with ONE action:
+  the gate card, Retry, the run settings, the QA verdict, Continue without the server, Done —
+  continue, and since steady-console phase 22 (#483) a `withdrawn` holder whose action is
+  **Re-queue it** — the queue's own `requeue`, because Retry refuses a withdrawn phase by name.
+- **A gate's note is kept whole** (steady-console phase 26, #568). The Gate card's note is a
+  textarea counted against the console's one limit (`noteMax`, `GATE_NOTE_MAX` in `scripts/gates.env`,
+  8,000 characters); over it Approve is off and the count says why — a note is never cut. Your turn's
+  gate item carries the same field (`says.multiline`, `says.max`), and the card names a live delegation
+  that reaches the gate.
+- **Delegations** (#564). Settings ▸ Permissions lists every grant between Grants and Owner keys —
+  the delegate, the plan, its phases or class, what it covers, who granted it through which door, its
+  expiry and its state — with Revoke on a live one. The grant form's question says which door a grant
+  needs on this console: the owner's key when one is enrolled, else this machine or a paired phone.
+- **The owner's presses on the Verification fold.** *Take the waiver back* sits beside each waiver
+  (the same route, `revoke: true`).
 - **Libraries.** Base UI (`@base-ui/react`, pinned exactly) for the tabs and the accordion: the
   maintained successor by Radix's own authors, imported by subpath only. Every OVERLAY stays on
   Radix — a drawer, a dialog, a popover, a select, a menu, a tooltip share one root, and a drawer
@@ -634,6 +656,40 @@ of the screen.
    stop at 360, 768, 1024 and 1280 is held to the EMPTY register: the fix is the page, never the
    baseline. Open the pictures in `e2e/.shots/` and READ them.
 
+## 11.1 What an open page may ask, and when (steady-console phase 43, #652, #684, #650)
+
+An open page costs the console nothing it did not ask for. Measured on the hub on 2026-12-11, one
+visible Your-turn page beside seven live lanes asked 13–17 times a minute and was answered at p50
+4.5 s, p90 40 s; the sessions' hooks and every other client queued behind it. The rules:
+
+- **A page reads on mount, then only when the stream says something it shows moved.** Nothing polls.
+- **Revision-first.** The `inbox` and `turn` frames carry `rev: {inbox, turn}`, the revision a read
+  would answer at, and every answer of Your turn and the inbox names its own (`x-phase-console-rev`).
+  A frame at the revisions the page already holds costs no request at all — not the inbox, not the
+  approvals beside it. What moves a revision is a change a person could see; a lane's stream, its
+  sessions' hook lines and the runner's telemetry lines (`run.git-radar`, `phase.otel-hook`,
+  `phase.resources`, `phase.lock-refreshed`, `phase.hook`) move none.
+- **One trailing read per window** under the inbox prefix (2 → 5 → 10 → 30 s as answers slow), never
+  aborted, none while the tab is hidden (`client/src/data/refetch-gate.ts`).
+- **A read names its tab and sends what it holds.** `x-phase-console-client` (the stream
+  connection's name) and `If-None-Match` ride every page read; `GET /api/turn`, `/api/inbox`,
+  `/api/plans` and `/api/runs` decide their `304` from the revision before building anything. The
+  browser's own revalidation is kept, never bypassed.
+- **A tab past its share waits.** A burst of 6, then one read every 2 s, per tab per route; past it
+  the console answers `429` with `Retry-After` and the gate holds the lane until then. A hook, a POST
+  and the runner's own calls are never limited, and a hook never waits behind a page build: two pages
+  reading one kind share one build.
+- **The plans list never waits on a board.** Past 400 ms `GET /api/plans` answers the last good list,
+  each board marked stale — or, on a cold start, the roster (names and titles, `boardPending`) — and a
+  `boards` frame follows when the boards land. Your turn draws from `/api/turn` alone.
+- **A page that lost the console comes back by itself**: the disconnected screen tries again at
+  15 s, 30 s, then every 60 s, one try in flight, and says when it last tried; *Try again* stays.
+
+The budget: beside ten live lanes, once the estate is steady, a visible page makes at most four
+requests a minute, its reads answer at p90 under 500 ms, the hooks at p99 under a second, and a second
+client under a second. Held by PS-1…3 (`plans-soon.test.ts`), RF-1…3 (`refetch-gate.test.ts`) and DC-1…5
+(`shell/disconnected.test.tsx`).
+
 ## Plans — every status says why
 
 The Plans list (`screens/plans/`) is §11's recipe with two rules of its own.
@@ -660,6 +716,17 @@ The Plans list (`screens/plans/`) is §11's recipe with two rules of its own.
   spend), *Account* and *Model* (who pays for the newest run, on what), *Moved*. Each is
   `priority: 1`, so a desk that cannot fit them scrolls the table inside its own box with the
   status and the name pinned (§6.1); Everything adds the rest.
+
+- **A stale plan can be hidden, and a hidden plan is only this console's choice.** The plan's panel
+  offers *Hide from this console* (`screens/plans/why-panel.tsx`) on a plan with no live run; the
+  Plans toolbar then shows *N hidden*, which lists them with *Unhide* (`screens/plans/toolbar.tsx`).
+  The choice is `prefs.hiddenPlans` (`POST /api/plans/:slug/visibility {hidden}`, behind the
+  cross-site check) — never a change to the plan's files — and a plan with a live run cannot be
+  hidden: the server refuses it 409 and the panel says why instead of offering the button.
+  `GET /api/plans` leaves a hidden plan out unless `?hidden=1`, which marks each `hidden: true` (the
+  Plans page's own read); the inbox, Your turn's heads-ups, the convergence sweep and the
+  session-inbox sweep skip it. Journalled `plan.hidden` and `plan.shown`. Guards:
+  `test/plan-hide.test.ts` and `screens/plans/list.test.tsx`.
 
 Guards: `screens/plans/why.test.ts` (a reason for every status), `screens/plans/list.test.tsx` (the
 button on every row, the panel on its reasons, the columns, the scroll with its pinned rail),
@@ -715,6 +782,16 @@ In the panel it is the ONLY head — the inspector draws no title and no status 
    console's own, short, OPEN at first) and *History* (who raised it, every move and attempt, the
    answer, then the raw record — the datum ledger). *Everything* opens every fold.
 
+**One cause, one item.** Rows that ask for the same act fold into one item (`turnView`): a ledger
+step's own row leads every row it stands behind, and a gate's row leads the errand a run parked on
+that gate raised — a `gated-manual` or `blocked-declared:gate` errand takes the gate row's view, so
+the gate is ONE Approval with both rows in its `rows`, the gate's first (steady-console phase 25,
+N-27). A QA verdict is owed — "Record phase N's QA verdict" — only once the phase's session has
+ended: while its record runs or verifies, or the registry holds a live session on it, no row asks.
+A recovery terminal's closing question is one Decision per terminal (`source: terminal-question`,
+N-22): its answer is typed into that terminal, so the card is an ordinary Decision and the terminal
+a second way to answer it.
+
 **The move table** (`client/src/cards/turn/moves.ts`, `cardMoveOf`) is the contract. Every type ×
 status × readiness × record has exactly one primary:
 
@@ -724,8 +801,8 @@ status × readiness × record has exactly one primary:
 | a Heads-up | *Got it* |
 | Checking | a ledger item's *Undo: I'm not finished*, and nothing else; a projected item, none |
 | Waiting for the owner | the request's first pressable action |
-| NOT YET | none until it is due, said in words |
-| an Approval | *Approve*, with *Deny* beside it; a permission's through its grant |
+| NOT YET | none until it is due, said in words — but a ledger item a person snoozed or held offers *Take it back now* |
+| an Approval | *Approve*, with *Deny* beside it; a permission's through its grant — or, for a permission errand a plan bullet raised (no wall recorded, proven by a ref the console reads), *I've done this — check*, which runs that proof (steady-console phase 25, #444) |
 | a Decision | its options, then *Send my decision* |
 | a Task | *I've done this — check*, or *I've redone it* on Redo, never the opener or a terminal; a projected Task, its row's first pressable action |
 
@@ -734,16 +811,27 @@ status × readiness × record has exactly one primary:
 - **Task.** The check, with a note for it. Never a note on an item whose answer is a secret or a
   code: a field there invites the value. The opener (*Open sign-in*, *Open in terminal*) sits beside
   the check. *Attach evidence*. Then three folded choices. *Not doing this* appears where the
-  raiser allows it. *Snooze* offers an hour, four hours or until tomorrow. *Hand it back* offers the
-  phase that raised it, a question for its session, or "I can't do this".
+  raiser allows it. *Snooze* offers an hour, four hours or until tomorrow, and *Hold until…*. A
+  snooze moves the item out of Now: NOT YET under Coming up, its *when* the snooze's end, and back
+  under Now by itself when it ends — `readinessOf` reads `snoozeUntil` itself, so the card, the row,
+  the bell and the fleet agree; a day at most, and the answer says what a longer ask was cut to.
+  *Hold until…* takes a date and time, a pull request or CI run link, or a phase of the item's plan:
+  NOT YET with that *when* in words (never the ref), no reminder while it stands, and ONE push when
+  it lands (steady-console phase 25, #561 and N-27). *Hand it back* offers the phase that raised it,
+  a question for its session, or "I can't do this".
 - **Decision.** Option strips — a radio, the option's label, what choosing it means under it, and a
   neutral ★ *Recommended* badge named in words and never pre-selected; the chosen strip wears an ink
   edge on the raised surface, and *Hand it to the AI* stands apart under an "or", dashed, with its
   glyph. Then a note and *Send my decision*. A projected decision's option
-  that takes words opens its own box. A flagged option is disabled and names its flag.
+  that takes words opens its own box. A flagged option is disabled and names its flag. A ledger
+  decision folds *Hold until…* under its options — a decision a person holds until something lands.
 - **Approval.** *Approve* and *Deny*, with a note. A run request's raise of money says beside the note
   that the note is the amount. A permission is its own card's approval: *Approve* at a scope, the
   risk, the typed rule for a high grant, and *Deny* (`client/src/screens/turn/permission-card.tsx`).
+  A permission errand with no wall — a plan bullet's, proven by a command or another ref the console
+  reads — has no rule to grant: its yes is *I've done this — check*, which runs the proof and settles
+  it proven or sends it back quoting what the proof read. An item that records a wall is answered,
+  never checked, and every refusal names only the presses that item offers.
 - **Heads-up.** *Got it*, a mark kept in this browser. Nothing checks a heads-up or waits on it.
 
 Terminal presses (Approve, Deny, Not doing this, Send my decision) wait out the undo window on the
@@ -854,7 +942,89 @@ names `client/src/cards/turn/` in the family that may draw a person's ask. In th
 `e2e/register.spec.ts`, `e2e/rtl.spec.ts` and `e2e/doors.spec.ts` measure the card at 360, 768, 1024
 and 1280.
 
+## Accounts — one strip per account (steady-console phase 28)
 
+Settings ▸ Accounts is where a person controls every account the console may spend: the machine's
+own login and the profiles and setup tokens. It is §11's recipe applied to one section, drawn as the
+owner signed it: accounts as tower strips (§8.1), their headroom as meters on the row, one badge for
+each account's standing, and what needs a person on top with its one door.
+
+```
+2 accounts. The fullest 5-hour window is work’s, at 82 %.                 [Refresh every account]
+1 can take work   1 needs you
+[ Accounts 2 ] [ Removed ] [ Machine credentials ]
+[ search ]  Show [ Every account ▾ ]  Sort [ Needs you first ▾ ]   ⋯  [Add an account]  Everything
+Needs you 1
+▌ □  spare@example.com   ✋ Signed out                          [Sign in again] ▾
+Can take work 1
+▌ □  work                ✓ Ready · Max     idle, read 1 min ago       [Refresh] ▾
+      5-hour ▮▮▮▮▯ 82 % resets in 2 h          Weekly ▮▮▯▯▯ 40 % resets Fri
+```
+
+- **One strip per account.** The leading edge and the ONE lead badge are the standing's, and the
+  standing, its group, its door and its reason are `shared/account-standing.js`'s (`standingOf`) —
+  the page derives no rule of its own. The plate is the kind's (a person, the machine's terminal, a
+  second copy of one login). Beside the badge: the plan and the facts (*Machine login*, *Login ends
+  in N days*). Then what the account pays for (the runs and phases, the sessions running, or *idle*),
+  when it was read, the one door and the disclosure.
+- **Meters on the row.** Every window as a `LoadMeter` with its share and when it resets: the done
+  hue under 80 %, needs-you from 80, failed from 95. A standing that takes no work — signed out,
+  signing in, retired, paused, not used — says its reason in one line instead.
+- **Groups, in order:** *Needs you* · *Can take work* · *Waits on its clock* · *Set aside*. An empty
+  group is not drawn, and amber lives only in *Needs you*. *Needs you first* sorts by the standing's
+  order, then by registration.
+- **Opened: fold strips**, each with an icon and a line of what it holds — Windows and forecast ·
+  Login · Entitlement · Its place in the rank · Credits and caps · Identity. Windows is open; a
+  folded body is unmounted. *Sign out* is in Login, refused in words while a session pays on the
+  profile. What a person opened is kept by the page, so a strip that moves group stays open.
+- **The bays are addresses** (`#/settings/accounts?bay=`, `ACCOUNT_BAYS` in `shared/route-meta.js`):
+  the accounts, the removed ones, and the machine's credentials. *Add an account* opens one sheet
+  with the ways in — sign another login in, or paste a setup token.
+- **It folds by the list's width** (`@container/accounts`): two lines from 52 rem, stacked below it,
+  and under 38 rem the meters stack and the door takes the last line.
+- **Files.** `client/src/screens/settings/accounts.tsx` (the head, the bays, the toolbar, the
+  groups), `accounts-strip.tsx`, `accounts-folds.tsx`, `accounts-entitlement.tsx`,
+  `accounts-frame.tsx` (the strip's frame), `accounts-groups.ts`, `accounts-words.ts`. **Guards:**
+  `client/src/screens/settings/accounts-strip.test.tsx` (one case per standing: the badge's word,
+  its state, its group, its door), `accounts-groups.test.ts`, `accounts-standing.test.tsx`,
+  `accounts.test.tsx`, `settings.datums.test.tsx` (every datum and verb within two presses).
+
+
+
+
+## Sessions — the repositories each works in (steady-console phase 29)
+
+The Sessions table answers, for every process, what it is working in and what it holds. Its columns,
+in order: **Status**, **Session** (a person's own terminal named by its tty and pid, mono, under its
+name), **Working on**, **Repos**, **Account**, **Model and effort**, **Progress**, **Spend**,
+**Context**, **Elapsed** and **Last heard**; **Kind** joins the glance when the list is one list.
+
+```
+Status       Session              Working on                 Repos                          Last heard
+(● Running)  alpha P7             (Lane) The wire            [🔒 app]                        12 s ago
+(● Running)  beta P25             (Lane) Stage transitions   [🔒 server] [🔒 web] 1 more      1 min ago
+(✋ Waiting)  Terminal session     (Foreign) ~/work/shop      [✎ docs] [🔒 infra]             4 min ago
+             ttys003, pid 22334
+```
+
+- **A token is a repository and how the session is on it**, and the mark is never a hue alone: a lock
+  and a solid edge — it holds a phase lock there; a pencil — it has edited there and holds none; a
+  dashed edge and a lock in the failed hue — its lease lapsed; a dotted, muted token — another console
+  claims it (Pro). Each token says its mark in words to a reader that draws no icon. The key to the
+  four stands under the list.
+- **The column draws the first two** — held, then lapsed, then elsewhere, then edited — and "N more".
+  A console's read-only session reads *holds nothing*; a shell, or a session in no repository, "—".
+  A claim that names no repository reads *everything*.
+- **The join is the browser's** (`screens/sessions/repos.ts`), from what the page already loads: the
+  lock rows (the row's conversation, or a lane's phase and run), then a lane's grant (its plan's Repos
+  cell), then `holds`, which `GET /api/sessions/registry` serves for a person's or an agent's session
+  and no frame carries. Nothing is added to poll: the other consoles' queue is read once, when the page
+  opens.
+- **A row opened says what it holds**: per repository how it is held, the phase lock, its branch and
+  the time left (or how long ago it lapsed), and who is queued behind each claim — another console's
+  phase named with its console. The Inspector says the same. A claim on **Locks** links to its session.
+- **Filter** offers the repositories beside the kinds, **Sort ▸ Repo** orders by the first one a row
+  names, and the search finds a repository by name.
 
 ## 9.0's pages — Hooks, and what the tokens bought (measured-console phases 28, 30, 31)
 

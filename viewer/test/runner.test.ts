@@ -29,6 +29,8 @@ process.env.XDG_STATE_HOME = STATE_HOME;
 process.env.XDG_CONFIG_HOME = join(STATE_HOME, 'config');
 process.env.PHASE_CONSOLE_LOG = '';
 
+// The vetted bash (#509) — after the redirect above, as every server module here is.
+const { vettedBash } = await import('../server/vetted-bash.ts');
 const { Runner } = await import('../server/runner/runner.ts');
 const { extractCommands, verifyPhase } = await import('../server/runner/verify.ts');
 const { buildArgv, sanitize, lineReader, userMessage } = await import('../server/runner/spawn.ts');
@@ -335,7 +337,11 @@ function recordingSession(r: Repo, seen: { phase: number; model?: string; effort
     r.markDone(phase);
     return ok();
   };
-}
+}const { handleApi } = await import('../server/api/routes.ts');
+const { preflight } = await import('../server/runner/runner.ts');
+const { CAP_SOURCES } = await import('../shared/run-lifecycle.js');
+
+
 
 /* ------------------------------------------------------------------ *
  * Extracting commands from real plan prose
@@ -4308,7 +4314,7 @@ test('nothing was written inside the repo — run state lives outside it', async
  * The API guard
  * ------------------------------------------------------------------ */
 
-const { handleApi } = await import('../server/api/routes.ts');
+
 
 function call(
   path: string,
@@ -4343,7 +4349,11 @@ function call(
     },
     startRun: async (slug: string, options: unknown) => { started.push({ slug, options }); return { id: 'r1' }; },
     verificationPreflight: async () => ['phase 3 has no §Verification — it will park at boarding'],
-    pauseRun: record('pauseRun'),
+    // Pause answers how it was recorded, or refuses by name (steady-console phase 45, #646).
+    pauseRun: (...args: unknown[]) => {
+      calls.push({ method: 'pauseRun', args });
+      return { ok: true, run: { id: 'r1', status: 'pausing' }, paused: { runId: 'r1', from: 'running', recorded: 'live' } };
+    },
     // Resume answers which of its two acts it did (control-tower phase 77, #102).
     resumeRun: async (...args: unknown[]) => {
       calls.push({ method: 'resumeRun', args });
@@ -4382,6 +4392,14 @@ function call(
     runGit: () => null,
     runRulings: () => [],
     allRuns: async () => [{ id: 'r1' }],
+    // `GET /api/runs`' memo (steady-console phase 43): a stub names no
+    // revision, so the route builds — the same projection, one run.
+    runsEtag: () => null,
+    runsEntity: async () => {
+      const { slimRun } = await import('../server/runs-projection.ts');
+      const value = [slimRun({ id: 'r1' } as never, [])];
+      return { etag: '"r1"', body: Buffer.from(JSON.stringify(value)), packed: {}, rev: '', value };
+    },
     runJournal: () => [{ seq: 1, event: 'run.start' }],
     markNotificationsRead: (...args: unknown[]) => {
       calls.push({ method: 'markNotificationsRead', args });
@@ -4838,7 +4856,7 @@ test.after(() => rmSync(STATE_HOME, { recursive: true, force: true }));
  * Preflight
  * ------------------------------------------------------------------ */
 
-const { preflight } = await import('../server/runner/runner.ts');
+
 
 test('an untrusted workspace no longer blocks a run', async () => {
   // This used to refuse, on the grounds that Claude Code ignores a repository's
@@ -5488,17 +5506,25 @@ test('ACC-5.1 (RCV-3): a run whose streak is spent is refused an automatic relau
   assert.ok(!journal.some((l) => l.event === 'run.start'), 'no run.start was written');
   assert.equal(journalled(events, 'run.start').length, 0);
 
-  // …and the healer's own reboard door is NOT refused: the ladder is bounded
-  // by its own caps, and the streak rides along to stop the next failure.
+  // …and since steady-console phase 5 (N-1, N-36) the healer's own door is
+  // refused too: its rungs relaunch the run as surely as the loop's relaunch
+  // does, and a spent streak is a person's to lift.
   const healed = await instance.start({
     slug: 'demo', root: r.root, resumeRunId: stored.id, autonomy: 'keep-going',
     actor: doorActor('converge-heal', { by: 'heal', via: 'timer', origin: 'converge:timer', trigger: 'verify-red', guard: 'ladder:reboard-fresh', counter: 'ladderPerPhaseRungs:1/3' }),
   });
   await instance.wait();
-  assert.ok(spawns.length >= 1, 'the healer\'s door opens and the phase boards');
-  assert.equal(journalled(events, 'run.start').length, 1, 'one run.start, the healer\'s');
-  assert.equal(journalled(events, 'run.failure-streak-reset').length, 0, 'but it resets nothing on the way in');
-  assert.equal(healed.status, 'finished', 'the streak carried in and was broken by a phase that succeeded');
+  assert.equal(healed.status, 'halted', 'the healer\'s door is refused as well');
+  assert.equal(spawns.length, 0, 'nothing boarded');
+  const refusals = readFileSync(journalFile(r.root, 'demo', stored.id), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    .filter((l) => l.event === 'run.relaunch-refused');
+  assert.deepEqual(refusals.map((l) => [l.data.reason, l.data.door]), [['failure-streak', 'converge-relaunch'], ['failure-streak', 'converge-heal']]);
+  // A person's press is what opens it — and what clears the streak.
+  const pressed = await instance.start({ slug: 'demo', root: r.root, resumeRunId: stored.id, autonomy: 'keep-going' } as never);
+  await instance.wait();
+  assert.ok(spawns.length >= 1, 'the press boards the phase');
+  assert.equal(journalled(events, 'run.start').length, 1, 'one run.start, the press\'s');
+  assert.equal(pressed.status, 'finished');
   assert.equal(instance.current()?.consecutiveFailures, 0);
   r.cleanup();
 });
@@ -5806,7 +5832,7 @@ test('a stale outcome file from a previous attempt is ignored and the legacy pat
   } finally { r.cleanup(); }
 });
 
-test('outcome blocked on a lock re-queues the phase without a halt; needs-human parks the run for a person', async () => {
+test('outcome blocked on a lock parks the phase on its watch without a halt; needs-human parks the run for a person', async () => {
   const r = stubbedPlan();
   try {
     let calls = 0;
@@ -5829,10 +5855,20 @@ test('outcome blocked on a lock re-queues the phase without a halt; needs-human 
     await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] });
     await instance.wait();
 
+    // Parked on the lock it named (steady-console phase 8, #552) — the watch
+    // clock's landing resumes THIS session (`lock-watch-waits.test.ts`). It
+    // used to go back to the queue, where admission carved past a holder on
+    // another branch and tree and boarded a fresh session onto the same block.
     const state = instance.current()!;
-    assert.equal(state.phases['1'].status, 'done', 'the re-queued phase boarded again and finished');
-    assert.equal(state.status, 'finished');
-    assert.ok(journalled(events, 'phase.outcome-lock-blocked').length);
+    const record = state.phases['1'];
+    assert.equal(calls, 1, 'no fresh session onto the same block');
+    assert.equal(record.status, 'waiting', 'parked on its watch');
+    assert.equal(record.declared?.status, 'blocked');
+    assert.equal(record.declared?.parked, 'poll-park');
+    assert.deepEqual(record.declared?.watch, ['lock:other-plan/3']);
+    assert.ok(record.resumeSessionId, 'the session a landing resumes');
+    assert.equal(state.status, 'waiting');
+    assert.equal(journalled(events, 'phase.outcome-lock-blocked').length, 1);
     assert.equal(journalled(events, 'run.halt').length, 0, 'a refused lock is not a defect');
   } finally { r.cleanup(); }
 
@@ -7111,7 +7147,13 @@ test('REG-3: boarding finds a live session in the repository holding no lock —
       },
     });
     await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going' });
-    await sleepMs(300);
+    // Until the queue is journalled, not a fixed 300 ms: on a loaded machine the
+    // boarding reads alone outlast that window. The peer stays live throughout, so
+    // nothing may board while this waits.
+    for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
+      if (journalled(events, 'phase.peer-race').length > 0) break;
+      await sleepMs(25);
+    }
     assert.deepEqual(spawned, [], 'nothing boards beside a live peer');
     const [race] = journalled(events, 'phase.peer-race');
     assert.ok(race, 'the queue is journalled');
@@ -7451,7 +7493,10 @@ test('two DAG leaves finishing together on a work-branch run: the last leaf\'s s
     if (boot) { r.markDone(Number(boot[1])); return ok({ sessionId: `sess-p${boot[1]}` }); }
     return ok({ resultText: 'pushed pe/demo and opened https://example.invalid/pr/7' });
   };
-  const { instance, events } = runner(r, working, '`true`', undefined, { maxParallel: 3 });
+  // N-19: a run-branch PR is asked for only where the plan lands by something
+  // other than `hold` and allows `git push origin pe/demo`.
+  const askable = { planLand: () => 'integrate', pushAllowed: () => true };
+  const { instance, events } = runner(r, working, '`true`', undefined, { maxParallel: 3, ...askable });
   await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going', gitMode: 'new-branch', openPr: true });
   await instance.wait();
 
@@ -7479,7 +7524,7 @@ test('two DAG leaves finishing together on a work-branch run: the last leaf\'s s
     if (boot) { r2.markDone(Number(boot[1])); return ok({ sessionId: `sess-p${boot[1]}` }); }
     throw new Error('no transcript to resume');
   };
-  const second = runner(r2, failing, '`true`', undefined, { maxParallel: 3 });
+  const second = runner(r2, failing, '`true`', undefined, { maxParallel: 3, ...askable });
   await second.instance.start({ slug: 'demo', root: r2.root, autonomy: 'keep-going', gitMode: 'new-branch', openPr: true });
   await second.instance.wait();
   const pending = second.instance.current()!;
@@ -7751,6 +7796,8 @@ test('a frozen console does not open the pull request, and says the branch still
   const { instance, events } = runner(r, working, '`true`', undefined, {
     maxParallel: 3,
     fleetHold: () => ({ at: '2026-08-26T10:00:00Z', by: 'mo' }),
+    // N-19: the PR session is owed at all only off `hold` and with the push allowed.
+    planLand: () => 'integrate', pushAllowed: () => true,
   });
   await instance.start({
     slug: 'demo', root: r.root, autonomy: 'keep-going', gitMode: 'new-branch', openPr: true,
@@ -8052,7 +8099,7 @@ test('the task channel: a session publishing with phase-tasks.sh is folded into 
         assert.equal(existsSync(armed!), false, 'the path is deleted before every spawn');
         // The REAL script, under the real target runtime — this is the contract.
         const publish = (...args: string[]) =>
-          execFileSync('/bin/bash', [taskScript, 'demo', '1', ...args], {
+          execFileSync(vettedBash(), [taskScript, 'demo', '1', ...args], {
             env: { ...process.env, PE_TASKS_FILE: armed! }, encoding: 'utf8',
           });
         publish('reset');
@@ -8582,19 +8629,17 @@ test('a lane that does nothing but retry is recycled once, then parked on the wa
     Date.parse(parked.parkedUntil!) - clock.now().getTime(), RETRY_STORM_PARK_MS,
     'ten minutes for a capacity wall',
   );
-  // What makes the classifier answer `resource-wall:usage` rather than "the
-  // session went quiet" — the difference between an errand that says "wait for
-  // the window" and one that says "go and look at it". It is the PHASE's note,
-  // read by `situation.ts`'s `USAGE_RE`, and deliberately NOT a fabricated
-  // run-level `limits.status`: nothing clears that field but a live event from
-  // a running session, so it is sticky, it outranks `blocked-declared`, and it
-  // relabelled every OTHER phase of the run a usage wall (QA F7).
-  // This asserts the note's SHAPE. The property itself — that the real
-  // classifier answers `resource-wall:usage` for this record — is proved in
-  // `situation.test.ts` ("a waiting park the CONSOLE made is classified by its
-  // own note"), because a regex here is a proxy and a proxy stayed green while
-  // the property failed for the whole of round 1 (QA round 2, G3).
-  assert.match(parked.note ?? '', /window resets/);
+  // The PHASE's note is what the classifier reads (`situation.ts`'s
+  // `USAGE_RE`), deliberately never a fabricated run-level `limits.status`:
+  // nothing clears that field but a live event from a running session, so it
+  // is sticky, it outranks `blocked-declared`, and it relabelled every OTHER
+  // phase of the run a usage wall (QA F7). And capacity is no usage wall: the
+  // note says "the window resets" only of one (steady-console phase 10, #530 —
+  // the next test, and `retry-storm-outage.test.ts`); a usage wall's note is
+  // classified `resource-wall:usage` in `situation.test.ts` ("a waiting park
+  // the CONSOLE made is classified by its own note").
+  assert.doesNotMatch(parked.note ?? '', /window resets/);
+  assert.match(parked.note ?? '', /Parked 10 minutes/);
   assert.equal(instance.current()!.limits?.status, undefined,
     'and one phase’s wall is not the account’s — no run-level marker is invented');
 
@@ -8964,7 +9009,7 @@ test('an operator stop under a standing run-level halt keeps the run halted, pin
  * The session ledger (zero-touch-console phase 4, chapter 03)
  * ------------------------------------------------------------------ */
 
-const { CAP_SOURCES } = await import('../shared/run-lifecycle.js');
+
 type LedgerCap = { value: number; source: string; basis?: string };
 
 test('a run started with no budget still caps every session it spawns, each cap with the policy that set it (SES-8)', async () => {
@@ -10061,7 +10106,12 @@ test('autopilot-token-drain P4: an owed QA verdict on a session not worth resumi
   } finally { r.cleanup(); }
 });
 
-test('autopilot-token-drain P4: an instructed resume of a session not worth resuming spawns nothing, marks nothing gone, and says why', async () => {
+// Since steady-console phase 14 (#502) the recovery that finds its session not
+// worth resuming boards the fresh session with the resume brief at once, on
+// the grant it holds, instead of parking the run for a later boarding: what
+// this test holds is that the 681k session is never `--resume`d, never marked
+// gone, and the words and the reason travel. Phase 15 brought it to that contract.
+test('autopilot-token-drain P4: an instructed resume of a session not worth resuming boards fresh on its admission — never a --resume — marks nothing gone, and says why', async () => {
   const r = stubbedPlan();
   try {
     const stored = newRun({ slug: 'demo', root: r.root });
@@ -10073,18 +10123,19 @@ test('autopilot-token-drain P4: an instructed resume of a session not worth resu
       tokens: [tokenRow('sess-big', 681_000, 4 * 60 * 60_000)],
     } as PhaseRecord;
     saveRun(stored);
-    let spawned = 0;
-    const spawn: SpawnFn = async () => { spawned += 1; return ok(); };
+    const requests: SpawnRequest[] = [];
+    const spawn: SpawnFn = async (request) => { requests.push(request); return ok(); };
     const { instance, events } = runner(r, spawn);
     await instance.recover({
       slug: 'demo', root: r.root, runId: stored.id, phase: 1, mode: 'resume', instruction: 'fix the red suite', by: 'operator',
     });
     await instance.wait();
-    assert.equal(spawned, 0, 'no --resume of a 681k session four hours cold');
+    assert.ok(requests.length >= 1, 'the fresh session boards on the recovery\'s grant');
+    assert.ok(requests.every((request) => request.resume !== 'sess-big'), 'no --resume of a 681k session four hours cold');
+    assert.match(requests[0].prompt, /fix the red suite/, 'the operator\'s words travel into the fresh boarding');
     const state = instance.current() ?? loadRun(r.root, 'demo', stored.id, null)!;
     assert.equal(state.phases['1'].sessionGone, undefined, 'the session is not gone — resuming it is just not worth it');
-    assert.match(state.finishedReason ?? '', /not worth resuming/);
-    assert.match(state.finishedReason ?? '', /fresh session/);
+    assert.match(state.finishedReason ?? '', /boarded fresh on its recovery's admission — session sess-big was not worth resuming/);
     assert.deepEqual(journalled(events, 'phase.resume-policy').map((line) => [line.choice, line.reason]), [['fresh', 'cache-cold']]);
   } finally { r.cleanup(); }
 });
@@ -11155,10 +11206,10 @@ test('RF-2: a SECOND lane meeting the same wall neither charges nor re-halts', a
 test('RF-3: the streak can never exceed its maximum, and clear-streak zeroes it', async () => {
   const r = stubbedPlan();
   // Seeded AT the bound, which is the state #37 measured a run arriving at and
-  // then passing: `consecutiveFailures: 3, maxConsecutiveFailures: 2`. It
-  // resumes through `watch-landed` — an automatic door, so the streak carries
-  // forward (RCV-3) rather than being cleared by the press rule, and not
-  // `converge-relaunch`, which is refused outright on a spent streak.
+  // then passing: `consecutiveFailures: 3, maxConsecutiveFailures: 2`. It used
+  // to resume through `watch-landed` — an automatic door the belt let by.
+  // Since steady-console phase 5 (N-36) every door but a person's press is
+  // refused on a spent streak, so the run cannot even board past its bound.
   const stored = newRun({ slug: 'demo', root: r.root });
   stored.status = 'halted';
   stored.consecutiveFailures = 2;
@@ -11166,29 +11217,34 @@ test('RF-3: the streak can never exceed its maximum, and clear-streak zeroes it'
   stored.halt = { at: new Date().toISOString(), reason: 'two failed in a row', kind: 'failure-streak' };
   saveRun(stored);
 
-  // Every phase genuinely fails — the session errors and writes no handoff, so
-  // the board never vouches for it and the failure is real. (A session that
-  // marks its phase done and then fails VERIFICATION is a different case: the
-  // board's word stands, the phase settles, and the streak resets.)
-  const failing: SpawnFn = async () => ok({
-    signal: { subtype: 'error_during_execution', code: 1, text: 'the phase could not be completed' },
-  });
+  const spawned: string[] = [];
+  const failing: SpawnFn = async (request) => {
+    spawned.push(request.prompt);
+    return ok({ signal: { subtype: 'error_during_execution', code: 1, text: 'the phase could not be completed' } });
+  };
   const { instance, events } = runner(r, failing, '`true`', undefined, { sleep: async () => {} });
-  await instance.start({
+  const handed = await instance.start({
     slug: 'demo', root: r.root, resumeRunId: stored.id, autonomy: 'keep-going',
     actor: doorActor('watch-landed', { by: 'watch', via: 'timer', origin: 'watch:test' }),
-  });
+  } as never);
   await instance.wait();
-  const state = instance.current()!;
+  assert.equal(spawned.length, 0, 'the watch door is refused at the bound — nothing boards');
+  assert.equal(handed.consecutiveFailures, 2);
+  assert.equal(instance.refusedRelaunch?.door, 'watch-landed');
+  const refused = readFileSync(journalFile(r.root, 'demo', stored.id), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    .filter((l) => l.event === 'run.relaunch-refused');
+  assert.deepEqual(refused.map((l) => [l.data.reason, l.data.door]), [['failure-streak', 'watch-landed']]);
 
   // THE property, and the one #37 measured broken: `3 of a maximum 2` is not a
   // stronger verdict than 2 of 2, it is a number nothing can explain and
-  // nothing automatic resets.
-  assert.equal(state.maxConsecutiveFailures, 2);
-  assert.equal(state.consecutiveFailures, 2,
-    `${state.consecutiveFailures} of a maximum ${state.maxConsecutiveFailures}`);
-  // …and the refusal to count is on the record rather than silent: a counter
-  // that quietly stopped moving is how `3 of 2` went a day unexplained.
+  // nothing automatic resets. The clamp still holds it inside a drive — two
+  // lanes failing at the bound — and says so rather than counting silently.
+  const live = loadRun(r.root, 'demo', stored.id, null)!;
+  const inner = instance as never as { state: RunState | null; chargeFailure: (phase: number, cause: string, reason?: string) => number };
+  inner.state = live;
+  assert.equal(inner.chargeFailure(3, 'verify-red', 'red again'), 2);
+  assert.equal(live.consecutiveFailures, 2, `${live.consecutiveFailures} of a maximum ${live.maxConsecutiveFailures}`);
+  assert.equal(live.maxConsecutiveFailures, 2);
   const held = journalled(events, 'run.failure-streak-held');
   assert.ok(held.length >= 1, 'the clamp said so');
   assert.equal(held[0].max, 2);

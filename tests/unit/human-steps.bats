@@ -458,5 +458,22 @@ guided_docs() {
   [[ "$output" != *"F40 "* ]]
   [[ "$output" != *"F41 "* ]]
   assert_contains "$output" "F43 errand-row-unbound — the ## Operator errands row E-2 has no Human step bullet"
-  [[ "$output" != *"row E-1 "* ]]
+  # E-1 is bound — F43 does not name it (F54 may: its row says a phase and its bullet no start).
+  [[ "$output" != *"F43 errand-row-unbound — the ## Operator errands row E-1 "* ]]
 }
+
+# steady-console phase 23, #511 — F54: a table row that says when in the plan
+# it falls, bound by a bullet that names neither due: nor unblocks:, is asked
+# at launch; the lint names the start the row already says.
+@test "errand-due: F54 names the after-row with due: phase:<slug>/N and the before-row with unblocks: N, never a started or phaseless row, and exits 0" {
+  setup_docs errand-due errand-due
+  run pg errand-due --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'F54 errand-due-missing — the ## Operator errands row E-4 says "after 3 · permission", and its Human step bullet names neither due: nor unblocks:, so it is asked at launch, before it can be done; add due: phase:errand-due/3'
+  assert_contains "$output" 'row E-1 says "before 2 · permission"'
+  assert_contains "$output" 'add unblocks: 2'
+  [[ "$output" != *"row E-2 "* ]]
+  [[ "$output" != *"row E-3 "* ]]
+  [[ "$output" != *"row E-5 "* ]]
+}
+

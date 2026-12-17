@@ -264,6 +264,8 @@ export const AUTHORITY_METHODS: Readonly<Record<string, AuthorityVerb>> = Object
   // One §Verification line waived for one phase, mid-run (one-pool phase 21,
   // #267): the owner's word that its red is not the phase's.
   waiveVerifyLine: 'override',
+  // …and its reverse (steady-console phase 26): the line runs again.
+  revokeVerifyWaiver: 'override',
   approveGate: 'gate-approve',
   checkHumanStep: 'attest',
   dismissHumanStep: 'decline',
@@ -290,6 +292,12 @@ export const AUTHORITY_METHODS: Readonly<Record<string, AuthorityVerb>> = Object
   handOffTurnItem: 'trust',
   noteTurnItem: 'answer',
   performInboxAction: 'answer',
+  // A delegation of a plan's manual gates (steady-console phase 26, #564):
+  // made (a grant, a person's alone), ended (a decline, any door's); and a
+  // delegate's answer to an approval card under one (N-23).
+  grantGateDelegation: 'grant',
+  revokeGateDelegation: 'decline',
+  decideDelegatedApproval: 'answer',
   // The owner key (control-tower phase 148): every press of `/api/owner/…`
   // but a read, and the owner's answer to a request.
   ownerPress: 'owner-key',

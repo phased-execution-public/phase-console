@@ -89,14 +89,17 @@ test('VR-1 (#311): several mounts, a mounted root, or a named Verify in keep the
   const rooted = await dirOf({ mounts: ['web'], rootMounted: true, verifyIn: '.' });
   assert.equal(rooted.at.dir, rooted.integration, 'a mirror whose root is mounted IS the plan\'s tree');
   assert.equal(rooted.at.mount, undefined);
-  assert.equal(rooted.at.docsRoot, undefined, 'and its docs/ is the run branch\'s own — judged there');
+  // Its docs/ stops where the run forked, while a session writes its
+  // handoffs and notes in the docs root (steady-console phase 19, #515).
+  assert.equal(rooted.at.docsRoot, rooted.shared, 'a docs-only line still runs where the docs are');
   // One mount, and lines that already speak from the root: left where they work.
   const cds = await dirOf({ mounts: ['website'], verifyIn: '.', lines: '- `cd website && yarn test`\n- `! grep -rn x website/apps`' });
   assert.equal(cds.at.dir, cds.integration, 'a line that cds into the mount is not moved into it');
   assert.equal(cds.at.mount, undefined);
   const named = await dirOf({ mounts: ['website'], verifyIn: 'website' });
   assert.equal(named.at.dir, join(named.integration, 'website'));
-  assert.equal(named.at.docsRoot, undefined, 'a named Verify in is the plan\'s word, docs/ included');
+  assert.equal(named.at.docsRoot, named.shared, 'under a named Verify in too, `../docs/…` reads the docs root (#515, #516)');
+  assert.equal((named.at as { mirrorRoot?: string }).mirrorRoot, named.integration, 'carried from the mirror\'s root');
 });
 
 test('VR-2 (#311): `! grep` over a missing target is red, by name, never run; over a real one it runs', async () => {

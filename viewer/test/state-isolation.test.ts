@@ -37,7 +37,7 @@ import { availableParallelism, loadavg } from 'node:os';
 
 import { VIEWER_DIR } from '../server/config.ts';
 import { DEFAULT_LOAD_FACTOR, loadReading, loadReason } from '../shared/orchestration-model.js';
-import { sandbox, spawnConsole } from './spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole } from './spawn-console.ts';
 
 const TEST_DIR = join(VIEWER_DIR, 'test');
 
@@ -79,7 +79,7 @@ test('no test file touches the console state directory for real', () => {
 test('a sandboxed console keeps its state out of the real state directory', async (t) => {
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port, [], { withRoot: true });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
   if (!await up(port)) assert.fail('the console did not come up');
 
   // A console writes its log the moment it starts; that it landed in the
@@ -149,7 +149,7 @@ test('no test points a live console at the operator\'s real plan library', () =>
 test('a spawned console keeps its state inside the sandbox', async (t) => {
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port, [], { withRoot: true });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await up(port)) assert.fail('the console did not come up');
 

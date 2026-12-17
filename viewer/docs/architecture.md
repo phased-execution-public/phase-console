@@ -114,6 +114,12 @@ velocity). `server/service.ts` is the model, `engine.ts` the script wrapper, `st
 artifact, `api/routes.ts` the surface. `shared/` is dependency-free ESM imported by both the Node
 tests and the client.
 
+**The nine rules** the console is built to hold are `docs/invariants.md` §The nine rules, each with
+the test that holds it: unreadable is never an answer; a person's park is not healable and caps bind;
+nothing on a clock or a request is O(every plan); scope is what is HELD; a lane is kept by a fact;
+a verdict names what ran; a card offers only doors that open; one update moves every replica; every
+fix is red-proofed.
+
 ### The client — eight destinations, and the vocabularies they share
 
 7.0 (the quiet-console plan) rebuilt the client from zero: the 6.x tree under `client/src/` (app/,
@@ -207,6 +213,8 @@ establish — a vocabulary lives in `shared/` and is imported by identity by ser
   `ENTITLEMENT_TRANSITIONS`), delivery outcome (`no-device` included), ETA basis, and the shutdown
   words — `SHUTDOWN_MODES` (`exit`, `unload`), `SHUTDOWN_DURABILITIES`, `SHUTDOWN_INTENTS`,
   `SHUTDOWN_CLOCK_SOURCES` — plus `BOOT_HOLD_KINDS` (`stopped`, `autostart-off`).
+- `shared/account-standing.js` — an account's one word (`ACCOUNT_STANDINGS`, `standingOf`), its group
+  and its door, and the one rule for "one login" (`sameLogin`, `loginGroups`) — steady-console phase 27.
 - `shared/run-settings.js` — the run's own settings, including the permission profiles, their
   labels, the CLI permission modes, `RELAY_MODES`, the two CLI floors (`RELAY_CLI_FLOOR`,
   `PERMISSION_PROMPTS_CLI_FLOOR`) and `versionAtLeast`, the one comparison both are read through.
@@ -388,6 +396,33 @@ boundary is there and not in a route. Its quota door (`headroom`) refuses a star
 retired credential, until the reset on a learned wall, and at `PREFLIGHT_REFUSE_PCT` (97) on a live
 five-hour meter.
 
+A login is three clocks, and the view says which one is speaking. The access token's (`expiresAt`)
+is renewed by the CLI and is nobody's errand. The login's own end (`loginEndsAt`, the blob's
+`refreshTokenExpiresAt`) is moved by nothing: `authStateOf` reads `expiring` only when nothing will
+renew the login before it ends, `keep-alive.ts` holds the lead (`LOGIN_END_WARN_MS`), and the facade
+raises one `accounts.login-ends-soon` per account and end date. The breaker's hold is the third, and
+it is not the login's: the view carries `loginState` under the `unusable` that `authState` paints,
+so a page offers a sign-in only where a sign-in mends something. On macOS `credentials.ts` asks the
+keychain for the item under the OS user before the service alone (#462): two items can share the
+CLI's service name, and the one with no login in it must never be the answer. A sign-in the console
+opened is the service's to finish — one terminal per account (`signingIn` on the view), read back
+on `exited` and on `killed` — and when the breaker still holds a classifier's retirement, the press
+that opened it is the licence for the one-turn check (`Accounts.verifyAfterSignIn`, #541). A read
+never spends: `refreshAccount` and `rereadProfileLogins` (`LOGIN_REREAD_AT_ONCE` at a time) read
+logins back and start no check.
+
+A verdict belongs to the account the session SPENT (#454). `lane.accountId` is stamped as each
+session is asked for, a switch at the lanes' boundary moves `state.accountId` and nothing else, and
+the attempt loop files every after-exit verdict — a refusal, a usage wall, a per-model wall, a
+certificate strike — through `Runner.leaveAccount(phase, leaving, accountId)` with that stamp. The
+account is a required argument there: nothing, or `default`, is the machine login, never "wherever
+the run is now". A run that had already left the account journals `phase.left-account-verdict` and
+goes on under the one it is on, keeping its model when the wall was one model's quota. The one
+exception is a refusal the breaker extends to the account the run moved to (an organisation's kind
+retires every login of it): that is the run's own refusal, and it stops there. A structured refusal
+keeps the sentence the API sent with its kind (`evidence.said`, one line, secrets redacted where it
+is minted), and that sentence — not the kind — is what makes a past-due payment `billing` (#455).
+
 Two rules the code is built around. **Bucket names are data, not schema** (`five_hour`, `seven_day`,
 `seven_day_opus`, whatever tier ships next) — anything with a `utilization` and a `resets_at` is a
 meter, rendered by name; a per-model wall files under its own bucket so `auto` skips an account only
@@ -510,7 +545,8 @@ The full contract — how a change becomes an update, and the release steps — 
 **`docs/releasing.md`**. The parts that bite:
 
 - **Run `bash .github/scripts/scrub.sh` before every commit** (bare, never piped — failures are on
-  stderr). Tokens go in gitignored `.secrets/`, never the tree — there is no CI and no secret store.
+  stderr). Tokens go in gitignored `.secrets/`, never the tree — no CI job holds one, and there is
+  no secret store.
 - A new server-runtime file (an import, a shelled script, a prompt-named reference) must be added to
   the root `package.json` `files` allowlist **and** `.github/scripts/assert-tarball.sh`.
 - `npm pack` emits type-stripped `.js` beside every server `.ts` (Node refuses to strip under

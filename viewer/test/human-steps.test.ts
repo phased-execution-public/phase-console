@@ -13,18 +13,22 @@
  *   HS-4  `auto-open: host` is kept only on a PLAN-declared step.
  *   HS-5  `secret-entry` stores into the credential registry — the keychain on
  *         stdin, else a 0600 file — and nothing reads it back.
+ *   HS-6  a ledger that only grew is read from where the fold stopped — the
+ *         bytes appended and at most the one torn line before them; a rotated
+ *         or truncated one is read whole; and the fold a tail read leaves is
+ *         the fold a whole read makes (steady-console phase 6, N-56).
  */
 
 import './state-sandbox.ts';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const {
-  HumanStepLedger, bodyCarriesSecret, declareHumanStep, parkOnStep, phaseWaitKind, readLedger, sanitiseStep, secretPlace,
+  HumanStepLedger, bodyCarriesSecret, declareHumanStep, dueHumanStep, parkOnStep, phaseWaitKind, readLedger, sanitiseStep, secretPlace,
   stepKeychainService,
 } = await import('../server/human-steps.ts');
 const humanStepsModule = await import('../server/human-steps.ts');
@@ -403,6 +407,10 @@ test('HS-5 — nothing in the module stores or reads a secret: no store, no read
   const reads = [...source.matchAll(/readFileSync\(([^,)]*)/g)].map((m) => m[1].trim());
   assert.deepEqual(reads, ['path'], 'the one file read is the ledger\'s own (`linesOf`) — never a stored secret');
   assert.ok(/function linesOf\(path: string\)[\s\S]{0,200}readFileSync\(path, 'utf8'\)/.test(source), 'and it is inside linesOf');
+  // …and the tail read (steady-console phase 6) opens the same file, from where the fold stopped.
+  const opens = [...source.matchAll(/openSync\(([^,)]*)/g)].map((m) => m[1].trim());
+  assert.deepEqual(opens, ['path'], 'the one file the tail read opens is the ledger\'s own (`tailOf`)');
+  assert.ok(/function tailOf\(path: string, from: number\)[\s\S]{0,200}openSync\(path, 'r'\)/.test(source), 'and it is inside tailOf');
 });
 
 test('control-tower phase 130: the ledger writes version 2 and still reads version 1', async () => {
@@ -596,3 +604,124 @@ test('B2 — a deferral on the runner: noted with its call, answered once, spent
   runner.noteDeferred(8, { toolUseId: 'toolu_2', sessionId: 's1', command: 'c', exit: 0 });
   assert.deepEqual(runner.takeDeferred(8, 'toolu_2'), {});
 });
+
+/* ------------------------------------------------------------------ *
+ * HS-6 — the held fold (steady-console phase 6, N-56)
+ * ------------------------------------------------------------------ */
+
+test('HS-6 — a grown ledger is read from where the fold stopped; a rotated or truncated one whole; the fold equals a whole read', async (t) => {
+  const { forgetLedgerFolds } = await import('../server/human-steps.ts');
+  const { readBytes, resetReadCounts } = await import('../server/read-meter.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'pc-hs-fold-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'human-steps.ndjson');
+  let clock = Date.parse('2026-12-01T00:00:00Z');
+  const ledger = new HumanStepLedger(file, () => new Date((clock += 1_000)));
+  const clean = sanitiseStep(STEP, 'session')!.step;
+  const ids = Array.from({ length: 40 }, (_, i) =>
+    ledger.declare({ slug: 'fold', phase: 1 + (i % 3), birth: 'session', clean: { ...clean, title: `${clean.title} ${i}` } }).id);
+  for (const id of ids.slice(0, 20)) ledger.move(id, 'notified', { by: 'console' });
+  const whole = (): ReturnType<typeof readLedger> => { forgetLedgerFolds(); return readLedger(file); };
+  const same = (a: ReturnType<typeof readLedger>, b: ReturnType<typeof readLedger>, what: string) => {
+    assert.deepEqual([...a.steps.entries()], [...b.steps.entries()], `${what}: the steps differ from a whole read`);
+    assert.equal(a.torn, b.torn, `${what}: torn`);
+    assert.equal(a.skipped, b.skipped, `${what}: skipped`);
+  };
+  const bytesOf = (fn: () => unknown): number => { resetReadCounts(); fn(); return readBytes()['human-steps']; };
+
+  readLedger(file); // the held fold, from a whole read
+  assert.equal(bytesOf(() => readLedger(file)), 0, 'a ledger that did not move is not read');
+
+  // Grown: three moves appended — the read is the bytes they added.
+  const before = statSync(file).size;
+  const line = (id: string, state: string) => `${JSON.stringify({ v: 2, id, state, at: new Date((clock += 1_000)).toISOString(), by: 'console' })}\n`;
+  appendFileSync(file, line(ids[0]!, 'proven') + line(ids[1]!, 'declined') + line(ids[30]!, 'notified'));
+  const growth = statSync(file).size - before;
+  let tail!: ReturnType<typeof readLedger>;
+  const grownBytes = bytesOf(() => { tail = readLedger(file); });
+  console.log(`# HS-6 grown by ${growth} bytes of ${statSync(file).size}: read ${grownBytes}`);
+  assert.equal(grownBytes, growth, 'a grown ledger is read from where the fold stopped');
+  assert.equal(tail.steps.get(ids[0]!)?.state, 'proven');
+  same(tail, whole(), 'after growth');
+
+  // A torn last line, then the rest of it: the second read is the growth plus that one line.
+  readLedger(file);
+  const torn = line(ids[2]!, 'proven');
+  appendFileSync(file, torn.slice(0, 20));
+  assert.equal(readLedger(file).torn, true, 'a half-written line reads torn');
+  const mid = statSync(file).size;
+  appendFileSync(file, torn.slice(20) + line(ids[3]!, 'proven'));
+  const finishing = bytesOf(() => { tail = readLedger(file); });
+  assert.ok(finishing <= statSync(file).size - mid + torn.length, `the finished line and the growth: ${finishing} bytes`);
+  assert.equal(tail.torn, false);
+  assert.equal(tail.steps.get(ids[2]!)?.state, 'proven');
+  same(tail, whole(), 'after a torn line finished');
+
+  // Rotated: the live file becomes `.1`, a new one starts — read whole.
+  readLedger(file);
+  renameSync(file, `${file}.1`);
+  appendFileSync(file, line(ids[4]!, 'proven'));
+  const rotatedBytes = bytesOf(() => { tail = readLedger(file); });
+  assert.equal(rotatedBytes, statSync(file).size + statSync(`${file}.1`).size, 'a rotation reads both files whole');
+  assert.equal(tail.steps.get(ids[4]!)?.state, 'proven', 'the rotated copy is folded in');
+  same(tail, whole(), 'after a rotation');
+
+  // Truncated in place: read whole.
+  readLedger(file);
+  writeFileSync(file, '');
+  const truncatedBytes = bytesOf(() => { tail = readLedger(file); });
+  assert.equal(truncatedBytes, statSync(`${file}.1`).size, 'a truncated ledger is read whole');
+  same(tail, whole(), 'after a truncation');
+
+  // What a reader is handed cannot change what the next one reads.
+  const handed = readLedger(file).steps.get(ids[5]!)!;
+  assert.throws(() => { (handed as { title: string }).title = 'changed'; }, TypeError, 'a held step is frozen');
+  assert.notEqual(readLedger(file).steps.get(ids[5]!)?.title, 'changed');
+});
+
+/**
+ * steady-console phase 23, #486 — the plan's `operator-act · Press Start on
+ * the console run (E-2) · window: 2d · why: permission · unblocks: 7` on
+ * phase 6, declared at launch while phase 3 runs: upcoming with no `until`,
+ * told to nobody; due once the board reads 5 and 6 done — ONE push, its two
+ * days from then.
+ */
+test('HS-486 — an unblocks: act is upcoming with no until, and comes due once, with one push and its window from then', () => {
+  const s = scratch();
+  try {
+    let clock = Date.parse('2026-12-06T09:00:00.000Z');
+    const ledger = new HumanStepLedger(join(s.dir, 'human-steps.ndjson'), () => new Date(clock));
+    const announced: string[] = [];
+    const deps = { ledger, announce: (step: { id: string }) => { announced.push(step.id); return true; } };
+    const step = declareHumanStep(deps as never, {
+      slug: 'demo', phase: 6, birth: 'plan',
+      step: {
+        kind: 'operator-act', title: 'Press Start on the console run (E-2)', open_command: 'phase-console run start demo',
+        windowMinutes: 2 * 24 * 60, why: 'permission', unblocks: ['7'], due_after: [5, 6],
+      },
+    }) as { id: string; state: string; until?: string; windowMinutes?: number; dueAfter?: number[] };
+    assert.equal(step.state, 'upcoming', 'held until phase 7 is next');
+    assert.equal(step.until, undefined, 'no window runs before it is due');
+    assert.equal(step.windowMinutes, 2 * 24 * 60, 'the window is kept for the due moment');
+    assert.deepEqual(step.dueAfter, [5, 6]);
+    assert.deepEqual(announced, [], 'told to nobody yet');
+
+    clock += 26 * 3_600_000;
+    const due = dueHumanStep(deps as never, step.id, { after: [5, 6] }) as { state: string; until?: string; dueAt?: string };
+    assert.equal(due.state, 'notified');
+    assert.deepEqual(announced, [step.id], 'ONE push, at the moment it became due');
+    assert.equal(due.until, new Date(clock + 2 * 24 * 3_600_000).toISOString(), 'its two days run from the due moment');
+    const again = dueHumanStep(deps as never, step.id, { after: [5, 6] });
+    assert.ok('refused' in again, 'an act is due once');
+    assert.equal(announced.length, 1);
+
+    const atOnce = declareHumanStep(deps as never, {
+      slug: 'demo', phase: 1, birth: 'plan',
+      step: { kind: 'operator-act', title: 'Approve the sandbox (E-3)', open_command: 'gh auth status', unblocks: ['1'] },
+    }) as { state: string };
+    assert.equal(atOnce.state, 'notified', 'a bullet the door found due at once is asked at once');
+  } finally {
+    s.cleanup();
+  }
+});
+

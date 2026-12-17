@@ -36,6 +36,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { describePhase, describeWord, type StatusView } from '@shared/status-model.js';
+import { PLACE_WORDS } from '@shared/queue-model.js';
 import type { PhaseEta, PhaseReport, PlanDetail, RunState } from '@/data/api';
 import { isLiveRun, laneSilent, nowLanes, type NowLane } from '@/data/lanes';
 import { usePhaseReport } from '@/data/runs';
@@ -166,6 +167,7 @@ export function RunLanes({
               <VerifyingLaneRow
                 key={`check#${row.check.phase}`}
                 check={row.check}
+                place={row.place}
                 now={now}
                 current={laneAsked === row.check.phase}
               />
@@ -276,6 +278,15 @@ function LaneLine({
               } as PhaseStatusProps['record']
             }
           />
+        )}
+        {lane.place && (
+          <span
+            data-testid="lane-place"
+            className="text-ink-muted"
+            title="Its session ended: the phase keeps its place and its scope, and its seat went back to the machine"
+          >
+            {PLACE_WORDS}
+          </span>
         )}
         <span className="min-w-0 flex-1 break-words text-body text-ink">{lane.title ?? view.label}</span>
         {lane.qa && <span className="text-ink-muted tnum">QA round {lane.qa.round}</span>}

@@ -239,7 +239,7 @@ test('and it stays silent on normal work: the other builders, both review sessio
 
 /* ---- the feed: what the tracker is told, and by which channel ---- */
 
-const { applyEvent, newLaneSignals } = await import('../server/runner/liveness.ts');
+import { applyEvent, newLaneSignals } from '../server/runner/liveness.ts';
 
 type Signals = ReturnType<typeof newLaneSignals>;
 
@@ -274,9 +274,9 @@ test('the stream resets the streak on the session\'s own other calls — never o
 
 /* ---- the hook: what a polling session is told ---- */
 
-const { Service } = await import('../server/service.ts');
-const { SKILL_DIR } = await import('../server/config.ts');
-const { waitProcedure } = await import('../server/runner/runner-core.ts');
+import { Service } from '../server/service.ts';
+import { SKILL_DIR } from '../server/config.ts';
+import { waitProcedure } from '../server/runner/runner-core.ts';
 
 type Noted = { event: string; data: Record<string, unknown>; phase?: number };
 type HookReply = { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string } };

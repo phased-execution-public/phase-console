@@ -14,6 +14,11 @@
  *     <option id>`, a plan's own convention ("one `key: value` line each",
  *     the value a lower-case word that a plan's gate tool reads whole), then
  *     `<key>: answered — <option label>[: <note>]` (#368's line);
+ *   - `cmd:"grep [-flags] '<text> (a|b|c) …' <file>"` — a pattern that leads
+ *     with no key but offers the options as a group (#692, the hub's
+ *     `^- decision: E-12 (agent|owner|none) `): one line appended, the pattern
+ *     with the chosen option put in its group, then the moment and the label
+ *     (`filledLines`);
  *   - `cmd:"test -f|-e|-s <file>"` and `credential:file:<file>` — the file
  *     written with the answer.
  *
@@ -28,18 +33,23 @@
  * (`ServiceRecovery.tellPlanDecision`).
  */
 
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, writeSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, realpathSync, writeSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { cmdOfRef } from '../../shared/proof-words.js';
 import { redactSecrets } from '../../shared/human-step-model.js';
 
-/** Where an answer goes, and how — a line its proof's pattern `accepts`, or a whole file. */
+/**
+ * Where an answer goes, and how — a line its proof's pattern `accepts`, or a
+ * whole file. `key` is the `<key>:` the pattern leads with, or null when it
+ * leads with none (`^- decision: E-12 (agent|owner|none) `, #692); `fill`
+ * puts the answer into the pattern's own words.
+ */
 export type AnswerTarget =
-  | { file: string; mode: 'append-line'; key: string; accepts: (line: string) => boolean }
+  | { file: string; mode: 'append-line'; key: string | null; accepts: (line: string) => boolean; fill?: (answer: AnswerWords) => string[] }
   | { file: string; mode: 'write' };
 
-/** The words an answer is written from. */
-export type AnswerWords = { option?: string; label?: string; note?: string };
+/** The words an answer is written from — `at`, the moment it was given, closes a filled line. */
+export type AnswerWords = { option?: string; label?: string; note?: string; at?: string };
 
 /**
  * A command split into words as the shell reads them — quotes removed,
@@ -220,15 +230,16 @@ export function answerTargetOf(proof: string | undefined | null): AnswerTarget |
   const file = operands[0]!;
   if (!isAbsolute(file)) return null;
   const key = keyOf(pattern);
+  const ere = flags.includes('E') || lead === 'egrep';
+  const fixed = flags.includes('F') || lead === 'fgrep';
+  const matcher = grepMatcher(pattern, { ere, fixed, ignoreCase: /[iy]/.test(flags), word: flags.includes('w'), line: flags.includes('x') });
+  // A pattern with no `<key>:` lead names a place only through a group of
+  // choices (#692): the line is the pattern with the one chosen put into it.
+  const fill = (answer: AnswerWords) => filledLines(pattern, { ere, fixed }, answer);
+  const choices = !fixed && (ere ? pattern.includes('(') : pattern.includes('\\('));
+  if (!key && !choices) return null;
+  if (matcher) return { file, mode: 'append-line', key, accepts: (line) => matcher.test(line), ...(choices ? { fill } : {}) };
   if (!key) return null;
-  const matcher = grepMatcher(pattern, {
-    ere: flags.includes('E') || lead === 'egrep',
-    fixed: flags.includes('F') || lead === 'fgrep',
-    ignoreCase: /[iy]/.test(flags),
-    word: flags.includes('w'),
-    line: flags.includes('x'),
-  });
-  if (matcher) return { file, mode: 'append-line', key, accepts: (line) => matcher.test(line) };
   // #368's own shape, read by its own grammar where the translation knows less.
   const answered = answeredKeyOf(pattern);
   return answered
@@ -256,33 +267,171 @@ const VALUE_WORD = /^[a-z0-9][a-z0-9._-]*$/;
 export function answerLineFor(target: AnswerTarget, answer: AnswerWords): string | null {
   if (target.mode === 'write') return answerLine(null, answer);
   const candidates = [
-    ...(answer.option && VALUE_WORD.test(answer.option) ? [`${target.key}: ${answer.option}`] : []),
-    answerLine(target.key, answer),
+    ...(target.key && answer.option && VALUE_WORD.test(answer.option) ? [`${target.key}: ${answer.option}`] : []),
+    ...(target.key ? [answerLine(target.key, answer)] : []),
+    ...(target.fill?.(answer) ?? []),
   ];
   return candidates.find((line) => target.accepts(line)) ?? null;
+}
+
+/** An alternative a pattern offers as a plain choice — words, never an operator. */
+const CHOICE = /^[A-Za-z0-9][A-Za-z0-9 ._:/-]*$/;
+
+/**
+ * The lines a grep pattern names with an answer put into it (#692) — the
+ * hub's `^- decision: E-12 (agent|owner|none) ` gives `- decision: E-12 agent
+ * <moment> — <label>`, the shape a plan's own sessions write. The pattern is
+ * read as literal text, spaces (`\s`, `[[:space:]]`, `[[:blank:]]`, with any
+ * quantifier), a `.*` (nothing put there) and exactly one group of plain
+ * alternatives — the chosen option's id, or its label, is put in it; any
+ * other construct, or a choice the group does not offer, names no line. The answer's moment and words follow unless
+ * the pattern ends the line (`$`); the bare line is offered after it, for an
+ * `-x` proof. `answerLineFor` keeps the first the proof's own matcher accepts.
+ */
+export function filledLines(pattern: string, how: { ere: boolean; fixed?: boolean }, answer: AnswerWords): string[] {
+  // Only a CHOICE is put into a pattern — its group, filled with what was
+  // chosen. A pattern with none names one line whatever was chosen (`^E-3:
+  // admin`, answered `viewer`), and writing it would pass a decision nobody made.
+  const said = (word: string | undefined) => (word ?? '').trim().toLowerCase();
+  if (how.fixed || (!said(answer.option) && !said(answer.label))) return [];
+  const src = pattern.startsWith('^') ? pattern.slice(1) : pattern;
+  let out = '';
+  let ends = false;
+  let chose = false;
+  const quantifier = (at: number) => (src[at] === '*' ? 1 : how.ere && (src[at] === '+' || src[at] === '?') ? 1 : !how.ere && (src.startsWith('\\+', at) || src.startsWith('\\?', at)) ? 2 : 0);
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    const opens = how.ere ? c === '(' : src.startsWith('\\(', i);
+    if (opens) {
+      const start = i + (how.ere ? 1 : 2);
+      const close = src.indexOf(how.ere ? ')' : '\\)', start);
+      if (close < 0 || chose) return [];
+      const choices = src.slice(start, close).split(how.ere ? '|' : '\\|');
+      if (!choices.every((choice) => CHOICE.test(choice))) return [];
+      const pick = choices.find((choice) => said(choice) === said(answer.option))
+        ?? choices.find((choice) => said(answer.label) !== '' && said(choice) === said(answer.label));
+      if (pick === undefined) return [];
+      chose = true;
+      out += pick;
+      i = close + (how.ere ? 0 : 1);
+      // `(a|b)?` keeps the choice put: one of it is what `?` allows.
+      if (how.ere && src[i + 1] === '?') i++;
+      continue;
+    }
+    if (c === '\\') {
+      const next = src[i + 1];
+      if (next === undefined) return [];
+      if (next === 's') { out += ' '; i += 1 + quantifier(i + 2); continue; }
+      if ('.[]^$*\\/'.includes(next) || (how.ere && '(){}|+?'.includes(next))) { out += next; i++; continue; }
+      return [];
+    }
+    if (c === '[') {
+      const space = /^\[(?:\[:(?:space|blank):\]| )\]/.exec(src.slice(i));
+      if (!space) return [];
+      out += ' ';
+      i += space[0].length - 1 + quantifier(i + space[0].length);
+      continue;
+    }
+    if (c === '.' && src[i + 1] === '*') { i++; continue; }
+    if (c === '$' && i === src.length - 1) { ends = true; break; }
+    // A quantifier on the character just put: one of it is what the pattern allows.
+    if (c === '*' || (how.ere && (c === '+' || c === '?'))) continue;
+    if ('.^$'.includes(c) || (how.ere && '{}|)'.includes(c))) return [];
+    out += c;
+  }
+  if (!chose || !out.trim()) return [];
+  const bare = out.slice(0, 500);
+  if (ends) return [bare];
+  return [`${out}${out.endsWith(' ') ? '' : ' '}${answerTail(answer)}`.slice(0, 500), bare];
+}
+
+/** What follows a filled line: the moment, then the label and the note — secrets out, one line. */
+function answerTail(answer: AnswerWords): string {
+  const at = answer.at && Number.isFinite(Date.parse(answer.at)) ? new Date(Date.parse(answer.at)) : new Date();
+  const said = [answer.label, answer.note].filter((part) => typeof part === 'string' && part.trim())
+    .map((part) => redactSecrets(String(part)).replace(/[\u0000-\u001f]+/g, ' ').trim()).join(': ');
+  return `${at.toISOString().replace(/\.\d{3}Z$/, 'Z')}${said ? ` — ${said}` : ''}`;
+}
+
+/** Whether `real` is `allowed` or lies below it — both already read through their links. */
+function within(allowed: string, real: string): boolean {
+  const rel = relative(allowed, real);
+  return rel === '' || !(rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
+
+/**
+ * An answer's folder that does not exist yet, made inside the plan's handoffs
+ * folder (steady-console phase 46, #660): a plan's `errands/` folder is
+ * created by its first errand file, so a decision asked before it was refused
+ * 409 and the person's answer was lost on the press. The nearest folder that
+ * DOES exist is read through its links and must lie inside `allowed` — the
+ * plan's handoffs folder, already real — before anything is made; the made
+ * folder is read again and checked again, so a link raced into the gap is
+ * refused, never written through. Outside the plan's handoffs folder the
+ * refusal stands, whatever exists.
+ */
+function madeWithin(
+  folder: string, allowed: string, shown: string,
+): { ok: true; real: string; made: string } | { ok: false; why: string } {
+  const outside = { ok: false as const, why: `${shown} is not in the plan's own handoffs folder, and the console writes an answer nowhere else` };
+  const missing: string[] = [];
+  let at = folder;
+  let base: string | null = null;
+  while (base === null) {
+    try {
+      base = realpathSync(at);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        return { ok: false, why: `${dirname(shown)} cannot be read — ${String((error as Error)?.message ?? error).slice(0, 120)}` };
+      }
+      const up = dirname(at);
+      if (up === at) return outside;
+      missing.unshift(basename(at));
+      at = up;
+    }
+  }
+  if (!within(allowed, base)) return outside;
+  const made = join(base, ...missing);
+  try {
+    mkdirSync(made, { recursive: true, mode: 0o755 });
+  } catch (error) {
+    return { ok: false, why: `${dirname(shown)} could not be made — ${String((error as Error)?.message ?? error).slice(0, 120)}` };
+  }
+  let real: string;
+  try { real = realpathSync(made); } catch { return { ok: false, why: `${dirname(shown)} could not be made` }; }
+  return within(allowed, real) ? { ok: true, real, made } : outside;
 }
 
 /**
  * Write an answer where its proof reads it — only under `dir`, the plan's OWN
  * handoffs folder (`docs/handoffs/<slug>/`), where a plan keeps the files a
  * person's answers go to: a proof naming any other file is never written,
- * however it is spelled. The file is opened with `O_NOFOLLOW` after its folder
- * was resolved inside `dir`, so a link in its place is refused rather than
- * followed; `append-line` adds one line, and `write` only CREATES the file —
- * an existing one is never overwritten (its proof already holds if it exists).
- * Answers the file written, relative to `root`, or why nothing was.
+ * however it is spelled. A folder the file needs that does not exist yet is
+ * made when it lies inside `dir` (#660, `madeWithin`). The file is opened with
+ * `O_NOFOLLOW` after its folder was resolved inside `dir`, so a link in its
+ * place is refused rather than followed; `append-line` adds one line, and
+ * `write` only CREATES the file — an existing one is never overwritten (its
+ * proof already holds if it exists). Answers the file written, relative to
+ * `root` (and the folder made, when one was), or why nothing was.
  */
 export function writeAnswer(
   target: AnswerTarget, dir: string, root: string, answer: AnswerWords,
-): { ok: true; file: string } | { ok: false; why: string } {
+): { ok: true; file: string; madeFolder?: string } | { ok: false; why: string } {
   const file = resolve(target.file);
   let allowed: string;
   try { allowed = realpathSync(dir); } catch { return { ok: false, why: `the plan's handoffs folder ${relative(root, dir) || dir} does not exist` }; }
   const folder = dirname(file);
   let real: string;
-  try { real = realpathSync(folder); } catch { return { ok: false, why: `${relative(root, folder) || folder} does not exist` }; }
-  const rel = relative(allowed, real);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  let madeFolder: string | undefined;
+  try {
+    real = realpathSync(folder);
+  } catch {
+    const made = madeWithin(folder, allowed, target.file);
+    if (!made.ok) return made;
+    real = made.real;
+    madeFolder = made.made;
+  }
+  if (!within(allowed, real)) {
     return { ok: false, why: `${target.file} is not in the plan's own handoffs folder, and the console writes an answer nowhere else` };
   }
   const name = basename(file);
@@ -313,7 +462,11 @@ export function writeAnswer(
   } finally {
     if (fd !== null) closeSync(fd);
   }
-  return { ok: true, file: relative(realpathSync(root), at) || at };
+  const realRoot = realpathSync(root);
+  return {
+    ok: true, file: relative(realRoot, at) || at,
+    ...(madeFolder ? { madeFolder: relative(realRoot, madeFolder) || madeFolder } : {}),
+  };
 }
 
 /** An answer file in words a person reads — `docs/handoffs/<slug>/<file>` where it is one, else its name. */

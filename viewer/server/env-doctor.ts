@@ -30,10 +30,15 @@ export type EnvIssue = {
    * delivery-channel row below. Absent on the issues computed once and kept.
    */
   id?: string;
+  /** A title of its own, where the kind's generic one would hide what the row means (N-63). */
+  title?: string;
 };
 
 /** The id of the boot doctor's channel row (zero-touch phase 17, FLT-1 ii). */
 export const DELIVERY_ISSUE_ID = 'delivery-channel';
+
+/** The channel row's title while no device, notifier or webhook exists (steady-console phase 7, N-63). */
+export const NOBODY_TITLE = 'No device or webhook — an unattended halt reaches nobody';
 
 /**
  * The `push-broken` rows a failed push raises (one-pool phase 18, #280): one
@@ -52,11 +57,17 @@ export const PUSH_REJECT_ISSUE_PREFIX = 'push-reject:';
  * `probeDelivery` (phase 11), so the run-start row and this one cannot
  * disagree. `category` names the first announcement that found nobody.
  */
-export function deliveryIssue(verdict: { ok: boolean; reason: string }, category?: string | null): EnvIssue | null {
+export function deliveryIssue(
+  verdict: { ok: boolean; reason: string; channels?: readonly string[] },
+  category?: string | null,
+): EnvIssue | null {
   if (verdict.ok) return null;
   return {
     kind: 'push-broken',
     id: DELIVERY_ISSUE_ID,
+    // No channel at all is the one case worth its own words (steady-console
+    // phase 7, N-63): an unattended halt would reach nobody.
+    ...(verdict.channels && verdict.channels.length === 0 ? { title: NOBODY_TITLE } : {}),
     detail: `${verdict.reason}${category ? ` — "${category}" announcements are reaching nobody` : ''}`,
     fix:
       'Give this console one way to reach you: subscribe a device (Settings → Notifications, from the phone), '

@@ -27,8 +27,8 @@ const MONDAY_0200Z = '2026-10-19T02:00:00Z'; // DeepSeek's first peak window
 const SATURDAY_0300Z = '2026-10-17T03:00:00Z';
 
 test('PB-1: every model the seed catalog knows has one dated book row with both cache writes', () => {
-  assert.equal(PRICE_BOOK.length, 15, 'ten Claude, two DeepSeek, three OpenAI');
-  assert.equal(PRICE_BOOK_READ, '2026-10-17');
+  assert.equal(PRICE_BOOK.length, 26, 'twenty-one Claude, two DeepSeek, three OpenAI');
+  assert.equal(PRICE_BOOK_READ, '2026-12-17');
   for (const r of PRICE_BOOK) {
     assert.ok(BOOK_PROVIDERS.includes(r.provider), `${r.model} names a book provider`);
     assert.match(r.from, /^\d{4}-\d{2}-\d{2}$/);
@@ -38,9 +38,9 @@ test('PB-1: every model the seed catalog knows has one dated book row with both 
   }
 });
 
-test('PB-2: the four current Claude models carry §3\'s rates — input, the 5 m and 1 h writes, a read, output', () => {
+test('PB-2: the four current Claude models carry the page\'s rates — input, the 5 m and 1 h writes, a read, output', () => {
   const table: Record<string, [number, number, number, number, number]> = {
-    'claude-fable-5-1': [10, 12.5, 20, 0.25, 50],
+    'claude-fable-5-2': [8, 10, 16, 0.2, 40],
     'claude-opus-5-5': [4, 5, 8, 0.2, 20],
     'claude-sonnet-5-5': [2, 2.5, 4, 0.1, 10],
     'claude-haiku-5-5': [0.1, 0.125, 0.2, 0.01, 0.5],

@@ -101,6 +101,13 @@ export type RelayRunner = {
   note(event: string, data?: Record<string, unknown>, phase?: number): void;
   park(reason: string, phase: number | null, kind: HaltKind): boolean;
   tellRelayAnswer?(phase: number, answers: readonly RelayAnswer[]): { ok: boolean; mark?: string; reason?: string };
+  /**
+   * The relayed question is a person card for its window (steady-console phase
+   * 15, N-37), as a tool card and a verification card are: the run waits on a
+   * person and the lane's watchdog stands down until the card comes down.
+   */
+  enterPersonWait?(phase: number, card: { id: string; until: string; on: string }): void;
+  leavePersonWait?(cardId: string): void;
 };
 
 /** A ruling row the relay appends (`runner/rulings.ts` `appendRuling`). */
@@ -479,6 +486,14 @@ export class Relay {
       ...(envelope.toolUseId ? { toolUseId: envelope.toolUseId } : {}),
     });
 
+    // A card a person may answer is up: the run waits on a person (N-37).
+    try {
+      this.deps.runner(run.id)?.enterPersonWait?.(phase, {
+        id: approval.id, until: new Date((this.deps.now?.() ?? Date.now()) + windowMs).toISOString(),
+        on: `relayed question: ${envelope.tool}`,
+      });
+    } catch (error) { log.warn('relay.person-wait-failed', { approvalId: approval.id, error: String(error) }); }
+
     return new Promise<RelayReply>((resolve) => {
       const entry: Held = { approval, run, phase, envelope, resolve, timer: null, journalled: new Set() };
       entry.timer = setTimeout(() => this.closeWindow(approval.id), answerMs);
@@ -504,6 +519,8 @@ export class Relay {
     if (!entry) return;
     this.held.delete(approvalId);
     if (entry.timer) clearTimeout(entry.timer);
+    // However it came down, the person wait ends with it (N-37).
+    try { this.deps.runner(entry.run.id)?.leavePersonWait?.(approvalId); } catch { /* bookkeeping */ }
     const card = entry.approval;
     const question = card.question!;
     if (entry.deferred) {

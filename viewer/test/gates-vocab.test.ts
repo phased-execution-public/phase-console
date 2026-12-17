@@ -32,7 +32,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { SKILL_DIR } from '../server/config.ts';
-import { loadGateVocab, gateKindOf, GATES_ENV_FALLBACK, type GateKind } from '../server/analysis/gates.ts';
+import { loadGateVocab, gateKindOf, noteChars, GATES_ENV_FALLBACK, type GateKind } from '../server/analysis/gates.ts';
+import { DELEGATION_COVERS } from '../shared/door-model.js';
 import {
   LAND_POLICIES, DEFAULT_LAND, GITLINK_POLICIES, DEFAULT_GITLINK,
   CONFLICT_POLICIES, DEFAULT_CONFLICT, BASE_BRANCH_WORDS, DEFAULT_BASE_BRANCH,
@@ -64,12 +65,13 @@ import {
   ISOLATION_DIRECTIVES, WORKTREE_RETENTION, DEFAULT_RETENTION, WORKTREE_LOCK_PREFIXES,
   DEFAULT_ISOLATION_FOR_NEW_BRANCH, retentionOf, retentionTtlHours,
 } from '../shared/worktree-model.js';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SCRIPTS = join(SKILL_DIR, 'scripts');
 
 /** One variable out of one `.env`, exactly as `phase-graph.sh` would read it. */
 function fromBash(file: string, name: string): string {
-  return execFileSync('bash', ['-c', `. "${join(SCRIPTS, file)}"; printf '%s' "$${name}"`], {
+  return execFileSync(vettedBash(), ['-c', `. "${join(SCRIPTS, file)}"; printf '%s' "$${name}"`], {
     encoding: 'utf8',
   });
 }
@@ -84,9 +86,26 @@ test('the shipped fallback is identical to scripts/gates.env', () => {
   assert.ok(file.ai.includes(file.default), 'the default must be a type that classifies as ai, or the audit\'s bias is not what ships');
 });
 
+test('#568/#564: the note limit, the grant horizon and the covers — one number and one list, read alike by the script, the server and the card', () => {
+  const file = loadGateVocab(SCRIPTS);
+  assert.equal(file.noteMax, GATES_ENV_FALLBACK.noteMax);
+  assert.equal(file.noteMax, 8000, 'GATE_NOTE_MAX ships at 8,000 characters');
+  assert.equal(Number(fromBash('gates.env', 'GATE_NOTE_MAX')), file.noteMax, 'bash reads the same number');
+  assert.equal(file.delegationMaxDays, GATES_ENV_FALLBACK.delegationMaxDays);
+  assert.equal(Number(fromBash('gates.env', 'GATE_DELEGATION_MAX_DAYS')), file.delegationMaxDays);
+  assert.equal(file.delegationMaxDays, 30, 'a grant reaches at most 30 days ahead');
+  // The covers' bash twin is held to its owner, `shared/door-model.js`.
+  assert.deepEqual(file.delegationCovers, [...DELEGATION_COVERS]);
+  assert.deepEqual(fromBash('gates.env', 'GATE_DELEGATION_COVERS').split(' '), [...DELEGATION_COVERS]);
+  assert.deepEqual(GATES_ENV_FALLBACK.delegationCovers, [...DELEGATION_COVERS]);
+  // A character is a code point in every layer: an accented letter is one, not two.
+  assert.equal(noteChars('é'.repeat(8000)), 8000);
+  assert.equal(noteChars('👍'), 1);
+});
+
 test('every key the reader looks for is actually present in the file', () => {
   const text = readFileSync(join(SCRIPTS, 'gates.env'), 'utf8');
-  for (const key of ['GATE_TYPES', 'GATE_TYPES_HUMAN', 'GATE_TYPES_AI', 'GATE_DEFAULT']) {
+  for (const key of ['GATE_TYPES', 'GATE_TYPES_HUMAN', 'GATE_TYPES_AI', 'GATE_DEFAULT', 'GATE_NOTE_MAX', 'GATE_DELEGATION_MAX_DAYS', 'GATE_DELEGATION_COVERS']) {
     assert.match(text, new RegExp(`^${key}="`, 'm'), `${key} is missing from gates.env`);
   }
 });

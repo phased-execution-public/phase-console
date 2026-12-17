@@ -106,6 +106,7 @@ const RETENTION: RetentionReport = {
   sinks: [{ sink: 'run-records', files: 3, bytes: 2048, due: 0 }],
   bytes: 2048,
   actions: [],
+  keptTrees: [],
 };
 
 /** What this console takes from the machine profile: it starts at the next login only, and keeps its own maxSessions. */

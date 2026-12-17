@@ -7,7 +7,9 @@
  *   type Heads-up                        → *Got it*
  *   status Checking                      → a ledger item's *Undo: I'm not finished*; else nothing
  *   status Waiting for the owner         → the request's first pressable action (Confirm)
- *   readiness Not yet                    → nothing to press until it is due
+ *   readiness Not yet                    → nothing to press until it is due — but a ledger
+ *                                          item a person snoozed or held offers *Take it
+ *                                          back now* (steady-console phase 25, N-27)
  *   a supervisor's card (Pro)            → the card's own one action
  *   type Approval                        → *Approve* (beside it *Deny*) — a permission's
  *                                          through its grant; a projected one with no
@@ -37,6 +39,7 @@ export type CardMove =
   | { move: 'grant' }
   | { move: 'card' }
   | { move: 'got-it' }
+  | { move: 'take-back' }
   | { move: 'row'; action: InboxAction };
 
 export type CardMoveInput = {
@@ -52,6 +55,8 @@ export type CardMoveInput = {
   options: readonly { id: string; label: string; flag?: string | undefined }[];
   /** A supervisor's card (Pro): it draws its own one action. */
   supervisor?: boolean;
+  /** A ledger item a person snoozed or held (steady-console phase 25) — NOT YET by their say. */
+  putOff?: 'snoozed' | 'held' | null;
 };
 
 const SETTLED: ReadonlySet<PersonStatus> = new Set(['passed', 'not-doing', 'closed']);
@@ -109,7 +114,10 @@ export function cardMoveOf(input: CardMoveInput): CardMove {
   }
   if (input.personStatus === 'owner')
     return first ? { move: 'row', action: first } : { move: 'none', why: 'no-action' };
-  if (input.readiness === 'not-yet') return { move: 'none', why: 'not-yet' };
+  if (input.readiness === 'not-yet')
+    return input.putOff && input.record === 'ledger'
+      ? { move: 'take-back' }
+      : { move: 'none', why: 'not-yet' };
   if (input.supervisor) return { move: 'card' };
   switch (input.type) {
     case 'approve':
@@ -137,7 +145,29 @@ export const MOVE_LABEL = Object.freeze({
   deny: 'Deny',
   gotIt: 'Got it',
   cannot: "I can't do this",
+  takeBack: 'Take it back now',
 });
+
+/**
+ * *Hold until…*'s words as a ref (steady-console phase 25, N-27): a date and
+ * time ("2026-12-14 09:00", read in the person's own zone), a GitHub
+ * pull-request or Actions-run link (the server takes it as its `gh:` ref), or
+ * a phase of the item's plan ("phase 7", "7") — anything else is null.
+ */
+export function holdRefFrom(text: string, slug: string | undefined): string | null {
+  const said = text.trim();
+  if (!said) return null;
+  if (/^https:\/\/github\.com\//.test(said)) return said;
+  const phase = /^(?:phase\s*)?0*([1-9][0-9]*)$/i.exec(said);
+  if (phase) return slug ? `phase:${slug}/${phase[1]}` : null;
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(said)) return null;
+  const at = Date.parse(said.replace(' ', 'T'));
+  return Number.isFinite(at) ? `date:${new Date(at).toISOString()}` : null;
+}
+
+/** What *Hold until…* takes, said when it reads none of it. */
+export const HOLD_HELP =
+  'Hold it until a date and time (2026-12-14 09:00), a pull request or CI run link, or a phase of this plan (phase 7).';
 
 /** What the primary says, or null when there is nothing to press (the card's own lent pieces name theirs). */
 export function cardMoveLabel(move: CardMove): string | null {
@@ -153,6 +183,8 @@ export function cardMoveLabel(move: CardMove): string | null {
       return MOVE_LABEL.approve;
     case 'got-it':
       return MOVE_LABEL.gotIt;
+    case 'take-back':
+      return MOVE_LABEL.takeBack;
     case 'row':
       return move.action.label;
     default:

@@ -23,6 +23,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
@@ -42,7 +43,7 @@ const script = join(repoRoot, 'scripts', 'phase-tasks.sh');
 
 /** Run the real script under the real target runtime (macOS system bash 3.2). */
 function publish(file: string, slug: string, phase: number | string, ...args: string[]): void {
-  execFileSync('/bin/bash', [script, slug, String(phase), ...args], {
+  execFileSync(vettedBash(), [script, slug, String(phase), ...args], {
     env: {
       ...process.env,
       PE_TASKS_FILE: file,

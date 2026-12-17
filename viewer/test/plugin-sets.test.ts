@@ -20,15 +20,17 @@ import { join } from 'node:path';
 import { SKILL_DIR } from '../server/config.ts';
 import {
   PLUGIN_KINDS, PLUGIN_SETS, PLUGIN_EDITIONS, UNATTENDED_WORDS, PLUGIN_MISSING_REASONS, PLUGIN_LISTING,
+  SKILL_NAME_MAX, SKILL_NAME_RE, isSkillName,
   entryIsSkill, entryPlugin, isPluginKind, pluginEntriesFor, pluginKindsOf, pluginListingBudget, pluginWordsOf,
 } from '../shared/plugin-sets.js';
 import { phasePluginsJournal, resolvePhasePlugins, type SessionLoads } from '../server/runner/loads.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const ENV = join(SKILL_DIR, 'scripts', 'plugin-sets.env');
 
 /** One variable out of the env, exactly as `phase-graph.sh` would read it. */
 function fromBash(name: string): string {
-  return execFileSync('bash', ['-c', `. "${ENV}"; printf '%s' "$${name}"`], { encoding: 'utf8' });
+  return execFileSync(vettedBash(), ['-c', `. "${ENV}"; printf '%s' "$${name}"`], { encoding: 'utf8' });
 }
 
 test('the bash twin carries the same kinds and, per kind, the same entries in the same order', () => {
@@ -77,5 +79,40 @@ test('the words of a Plugins line: backticks optional, commas or spaces, case fo
   assert.equal(entryPlugin('mattpocock-skills:to-tickets'), 'mattpocock-skills');
   assert.equal(entryPlugin('dataviz'), null);
   assert.ok(entryIsSkill('dataviz') && entryIsSkill('a:b') && !entryIsSkill('a@b'));
+});
+
+/**
+ * The skill-name shape (steady-console phase 31, #518): lowercase kebab-case
+ * of at most 64 characters, optionally `plugin:name` of the same shape — the
+ * JS side (`SKILL_NAME_RE` + `isSkillName`) and its bash twin
+ * (`SKILL_NAME_ERE` + `SKILL_NAME_MAX` in scripts/plugin-sets.env) accept
+ * exactly the same tokens.
+ */
+test('the skill-name shape accepts the same tokens on both sides (#518)', () => {
+  const ok = [
+    'dataviz', 'design-system', 'some-plugin:test-first', 'a-b:c-d', 'skill-v3', 'x:y', 'a1-b2',
+    'a'.repeat(64), `${'p'.repeat(64)}:${'s'.repeat(64)}`,
+  ];
+  const bad = [
+    'STAGE_TABLE', 'CamelCase', 'a_b', 'A:b', 'a:b-c:d', '-lead', 'trail-', 'a--b', 'a:-b', ':a', 'a:',
+    'a b', '`a`', 'a:b!', '', 'a'.repeat(65), `${'p'.repeat(65)}:x`,
+  ];
+  assert.equal(SKILL_NAME_MAX, 64);
+  for (const w of ok) assert.ok(isSkillName(w) && SKILL_NAME_RE.test(w), `accepted: ${JSON.stringify(w)}`);
+  for (const w of bad) assert.ok(!isSkillName(w), `refused: ${JSON.stringify(w)}`);
+  const bashAccepts = (w: string): boolean => {
+    try {
+      execFileSync(vettedBash(), ['-c',
+        `. "${ENV}"
+         printf '%s' "$1" | grep -xE "$SKILL_NAME_ERE" >/dev/null || exit 9
+         printf '%s' "$1" | awk -v m="$SKILL_NAME_MAX" '{ n = split($0, a, ":"); for (i = 1; i <= n; i++) if (length(a[i]) > m) exit 1 }' >/dev/null || exit 9`,
+        'x', w]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const w of ok) assert.ok(bashAccepts(w), `bash accepted: ${JSON.stringify(w)}`);
+  for (const w of bad) assert.ok(!bashAccepts(w), `bash refused: ${JSON.stringify(w)}`);
 });
 

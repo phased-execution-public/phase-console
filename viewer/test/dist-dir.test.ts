@@ -23,7 +23,7 @@ import { test } from 'node:test';
 
 import { VIEWER_DIR } from '../server/config.ts';
 import { SHOTS_DIR, STOPS, VIEWPORTS, readStamp, shotPath, type TourStamp } from '../e2e/lib/shots.ts';
-import { spawnConsole } from './spawn-console.ts';
+import { endConsoles, spawnConsole } from './spawn-console.ts';
 
 test('PHASE_CONSOLE_DIST_DIR redirects the served client and its stamp', async (t) => {
   const dist = mkdtempSync(join(tmpdir(), 'phase-console-dist-'));
@@ -31,9 +31,8 @@ test('PHASE_CONSOLE_DIST_DIR redirects the served client and its stamp', async (
   writeFileSync(join(dist, '.build-rev'), 'knob0000\n');
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port, [], { env: { PHASE_CONSOLE_DIST_DIR: dist } });
-  t.after(() => {
-    child.kill('SIGKILL');
-    box.cleanup();
+  t.after(async () => {
+    await endConsoles(box, [child]);
     rmSync(dist, { recursive: true, force: true });
   });
   assert.ok(await up(port), 'the console never answered');

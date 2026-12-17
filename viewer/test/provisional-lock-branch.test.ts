@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 
 import { PROVISIONAL_LEASE_S } from '../server/runner/runner-core.ts';
 import { drive, harness, repoAt } from './lane-harness.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SCRIPTS = fileURLToPath(new URL('../../scripts/', import.meta.url));
 const FIXTURES = fileURLToPath(new URL('../../tests/fixtures/plans/', import.meta.url));
@@ -74,7 +75,7 @@ test('PL-1 — the provisional claim passes tree → --worktree and branch → -
     mkdirSync(join(docs, 'docs', 'plans'), { recursive: true });
     mkdirSync(join(docs, 'docs', 'handoffs', 'demo'), { recursive: true });
     copyFileSync(join(FIXTURES, 'linear.md'), join(docs, 'docs', 'plans', 'demo.md'));
-    execFileSync('bash', [join(SCRIPTS, 'phase-lock.sh'), ...provisional], {
+    execFileSync(vettedBash(), [join(SCRIPTS, 'phase-lock.sh'), ...provisional], {
       cwd: docs,
       encoding: 'utf8',
       // File-only, and nothing inherited from a supervisor running this suite:

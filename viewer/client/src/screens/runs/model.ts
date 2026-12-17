@@ -376,8 +376,43 @@ export function rowClock(input: ClockInput): LabelledClock {
 export interface WaitLine {
   /** Stable across polls — keys React. */
   key: string;
-  kind: 'hold' | 'fence' | 'fold' | 'queue';
+  kind: 'hold' | 'fence' | 'fold' | 'queue' | 'withdrawn' | 'red-on-done';
   text: string;
+}
+
+/** `3 days ago` — the age of a mark at `now`, in the largest whole unit. */
+function agoWords(at: string, now: number): string {
+  const ms = now - Date.parse(at);
+  if (!Number.isFinite(ms) || ms < 60_000) return 'just now';
+  const units: [number, string][] = [
+    [31_557_600_000, 'year'],
+    [2_629_800_000, 'month'],
+    [604_800_000, 'week'],
+    [86_400_000, 'day'],
+    [3_600_000, 'hour'],
+    [60_000, 'minute'],
+  ];
+  for (const [size, name] of units) {
+    if (ms < size) continue;
+    const value = Math.floor(ms / size);
+    return `${value} ${name}${value === 1 ? '' : 's'} ago`;
+  }
+  return 'just now';
+}
+
+/**
+ * The run's open phases withdrawn from the queue (steady-console phase 22,
+ * #483): the slim row carries them (`SlimRun.withdrawn`), a whole run reads
+ * them off its records.
+ */
+function withdrawnOf(run: RunLike): { phase: number; at: string; by?: string; reason?: string }[] {
+  if (isSlimRun(run)) return [...(run.withdrawn ?? [])];
+  return Object.values(run.phases ?? {})
+    .filter(
+      (record) => record?.queueControl?.withdrawn && record.status !== 'done' && record.status !== 'skipped',
+    )
+    .map((record) => ({ phase: record.phase, ...record.queueControl!.withdrawn! }))
+    .sort((a, b) => a.phase - b.phase);
 }
 
 /** `P7, P8 and P9` — how the console names a run of phases in a sentence. */
@@ -440,6 +475,34 @@ export function waitLines(
         key: `fold:${key}`,
         kind: 'fold',
         text: `P${key}'s errand also stands for ${phaseList([...also].sort((a, b) => a - b))}: one wall, one ask`,
+      });
+    }
+  }
+  // A phase withdrawn from the queue, and how long ago (steady-console phase
+  // 22, #483): a withdrawal three days old swallowed every press, and nothing
+  // on this page said so.
+  for (const mark of withdrawnOf(run)) {
+    out.push({
+      key: `withdrawn:${mark.phase}`,
+      kind: 'withdrawn',
+      text:
+        `P${mark.phase} withdrawn from the queue ${agoWords(mark.at, now)}${mark.by ? ` by ${mark.by}` : ''}` +
+        `${mark.reason ? ` (${mark.reason})` : ''} — Re-queue it on the Queue page`,
+    });
+  }
+  // A phase the board reads done whose own §Verification ran red (steady-console
+  // phase 23, N-14): the row says `failed` on purpose, so it says why, and what
+  // answers it.
+  if (isSlimRun(run)) {
+    const red = Object.entries(run.records ?? {})
+      .filter(([, facts]) => facts?.redOnDone)
+      .map(([phase]) => Number(phase))
+      .sort((a, b) => a - b);
+    for (const phase of red) {
+      out.push({
+        key: `red-on-done:${phase}`,
+        kind: 'red-on-done',
+        text: `P${phase} reads done on the board, but its last §Verification was red — Re-check re-runs it`,
       });
     }
   }

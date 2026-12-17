@@ -26,6 +26,8 @@ export const keys = {
   /** Every preference described, with its value and where it came from (`GET /api/prefs/schema`). */
   prefsSchema: () => ['prefs-schema'] as const,
   plans: () => ['plans'] as const,
+  /** Every plan, the ones this console hides too, each marked `hidden` (steady-console phase 7, N-33) — under `plans`, so a write that reaches the list reaches this. */
+  plansWithHidden: () => ['plans', 'with-hidden'] as const,
   /**
    * The BOARD projection, and the prefix every other plan key hangs off.
    *
@@ -376,3 +378,11 @@ export const queryClientConfig: QueryClientConfig = {
 };
 
 export const createQueryClient = (): QueryClient => new QueryClient(queryClientConfig);
+
+/**
+ * One plan's runs, each WHOLE — `GET /api/runs?view=full&slug=` (steady-console
+ * phase 7, N-15: whole records are one plan's at a time). Under `['runs']`, so
+ * every event that re-reads the list re-reads it too. Not a member of `keys`:
+ * a member of that object rides first paint, and this has one page reading it.
+ */
+export const runsOfPlanKey = (slug: string) => ['runs', 'full', slug] as const;

@@ -197,5 +197,5 @@ load ../helpers/test_helper
   setup_docs linear linear
   run pg linear --lint
   [ "$status" -eq 0 ]
-  ! printf "%s" "$output" | grep -q "phase-section-repeated"
+  ! printf "%s" "$output" | grep -q "phase-section-repeated" || false
 }

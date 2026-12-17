@@ -26,6 +26,7 @@ import {
 } from '../../shared/turn-model.js';
 import { gateProofOf, proofPartsOf, proofWords, startAtOf, whenWords } from '../../shared/proof-words.js';
 import { guideDirection, type Guide } from '../../shared/guide-grammar.js';
+import { startWordsOf } from './fold.ts';
 import type { StepVerdict } from './verdict.ts';
 import { answerFileWords, answerLineFor, answerTargetOf } from './answer-target.ts';
 
@@ -138,6 +139,13 @@ export type StepFacts = {
   code?: string;
   options?: readonly { id: string; label: string; consequence?: string; recommended?: boolean }[];
   dueWhen?: string;
+  /** A person's snooze and hold (steady-console phase 25, #561 and N-27). */
+  snoozeUntil?: string;
+  heldUntil?: string;
+  /** Whom a hold waits for, in words (#692). */
+  heldFor?: string;
+  /** The phases the board must read done before it is due (steady-console phase 23, #486). */
+  dueAfter?: readonly number[];
   dueAt?: string;
   until?: string;
   deadline?: string;
@@ -193,8 +201,12 @@ export type ComposeFacts = {
   now: number;
 };
 
-/** The words a person never reads (exit criterion 1): a ref's scheme, an HTTP route, phase 0, the old frames. */
-export const MACHINE_WORDS = /\bcmd:|POST \/api|\bphase 0\b|\(the plan's own\)|— needs you/i;
+/**
+ * The words a person never reads (exit criterion 1): a ref's scheme, an HTTP
+ * route, phase 0, the old frames — and a `phase-console run` line, which is
+ * not on a person's PATH (steady-console phase 25, N-28): a verb is a press.
+ */
+export const MACHINE_WORDS = /\bcmd:|POST \/api|\bphase 0\b|\(the plan's own\)|— needs you|\bphase-console run\b/i;
 
 /* ------------------------------------------------------------------ *
  * The pieces
@@ -410,6 +422,8 @@ const PRESS_LABELS: Readonly<Record<string, string>> = Object.freeze({
   isolate: 'Give the run its own checkout',
   'isolate-phase': 'Give the phase its own checkout',
   'errand-tree': 'Prepare an errand tree',
+  // The failure-streak item's press (steady-console phase 25, N-28).
+  'clear-streak': 'Clear the streak',
 });
 
 /** An in-app press's label: the table's words, else the verb's own summary, raised. */
@@ -583,17 +597,35 @@ function iso(value: string | number | undefined | null): string | undefined {
 }
 
 /** An item's clocks — a ledger item's from its record, a projected one's from the first-seen store. */
+/** `held until phase 7 is next` — the start of an act the plan holds for the phase it unblocks. */
+function heldWords(step: Pick<StepFacts, 'dueAfter' | 'unblocks'>): string {
+  const next = step.unblocks?.length ? Math.min(...step.unblocks.map((u) => u.phase)) : null;
+  if (next !== null) return `held until phase ${next} is next`;
+  const after = step.dueAfter ?? [];
+  return `held until phase${after.length === 1 ? '' : 's'} ${after.join(', ')} read${after.length === 1 ? 's' : ''} done`;
+}
+
 export function timingOf(facts: ComposeFacts): TurnTiming {
   const step = facts.step;
   const assignedAt = (step ? iso(step.dueAt) ?? iso(step.declaredAt) : undefined)
     ?? iso(facts.firstSeen) ?? iso(facts.row?.since) ?? new Date(facts.now).toISOString();
   const dueWhen = step?.dueWhen ?? facts.row?.humanStep?.dueWhen;
-  const notYet = readinessOf({ state: step?.state ?? null, dueWhen: dueWhen ?? null, now: facts.now }) === 'not-yet';
-  const startAt = notYet && dueWhen ? startAtOf(dueWhen) : null;
+  // A person's snooze and hold (steady-console phase 25, #561 and N-27): NOT
+  // YET with its *when* — a snooze's end as `startAt`, a hold's ref in words.
+  const snoozeUntil = iso(step?.snoozeUntil) ?? null;
+  const heldUntil = step?.heldUntil ?? null;
+  const notYet = readinessOf({ state: step?.state ?? null, dueWhen: dueWhen ?? null, snoozeUntil, heldUntil, now: facts.now }) === 'not-yet';
+  const snoozed = notYet && !heldUntil && snoozeUntil && Date.parse(snoozeUntil) > facts.now ? snoozeUntil : null;
+  const startAt = notYet && dueWhen ? startAtOf(dueWhen) : snoozed;
   const openUntil = iso(step?.until) ?? iso(facts.row?.openUntil) ?? iso(facts.row?.expiresAt);
+  // A plan act held until the phase it unblocks is next (steady-console phase
+  // 23, #486) — the card says which phase, never a clock it does not have.
+  const held = notYet && !dueWhen && step?.dueAfter?.length ? heldWords(step) : null;
   return {
     assignedAt,
     ...(notYet && dueWhen ? { startWhen: whenWords(dueWhen) } : {}),
+    ...(held ? { startWhen: held } : {}),
+    ...(notYet && (heldUntil || snoozed) ? startWordsOf({ heldUntil, heldFor: step?.heldFor ?? null, snoozeUntil: snoozed }) : {}),
     ...(startAt ? { startAt } : {}),
     ...(iso(step?.deadline) ? { deadline: iso(step?.deadline)! } : {}),
     ...(openUntil ? { openUntil } : {}),

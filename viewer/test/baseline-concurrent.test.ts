@@ -12,8 +12,15 @@
  *       machine-load guard; its result reaches the session as a next-turn note;
  *       the verdict compares against it exactly as before, and a baseline still
  *       running when the session ends is awaited before the verdict — never
- *       dropped. A repository git will not export (a superproject) is measured
- *       before boarding, as it always was.
+ *       dropped. A superproject's baseline runs beside the session too
+ *       (steady-console phase 19, #524), on a clean export holding each
+ *       submodule its lines enter at that submodule's boarding head.
+ *
+ * Steady-console phase 15 (#452): the note carries a `baseline` operator mark
+ * (`markFor`), so a turn that folds it in and ends with `queued_turn_count: 0`
+ * closes the session's input at once — told to an open session or queued for
+ * its first handle alike. Before, the untagged note held the input to the idle
+ * closer.
  */
 
 // Redirects XDG_STATE_HOME/XDG_CONFIG_HOME before anything resolves them.
@@ -22,7 +29,7 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { getPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -31,6 +38,7 @@ import { verifyPhase, type VerifyOptions } from '../server/runner/verify.ts';
 import type { RunState, VerifySummary } from '../server/runner/state.ts';
 import { journalFile } from '../server/runner/run-paths.ts';
 import { BASELINE_NICE } from '../server/runner/verify-ledger.ts';
+import { spawnClaude, type SpawnRequest, type StreamEvent } from '../server/runner/spawn.ts';
 
 const TRASH: string[] = [];
 process.on('exit', () => { for (const dir of TRASH) rmSync(dir, { recursive: true, force: true }); });
@@ -49,7 +57,6 @@ function harness(opts: { superproject?: boolean } = {}): Harness {
   writeFileSync(join(root, 'docs', 'plans', 'demo.md'), '# demo\n');
   writeFileSync(join(root, 'src.txt'), 'the work\n');
   writeFileSync(join(root, '.gitignore'), 'scripts/\n.done-*\n');
-  if (opts.superproject) writeFileSync(join(root, '.gitmodules'), '');
   writeFileSync(join(scriptsDir, 'phase-graph.sh'), `#!/bin/bash
 S="${root}"
 case "$2" in
@@ -68,6 +75,18 @@ exit 0
   git('init', '-q');
   git('add', '-A');
   git('commit', '-q', '-m', 'base');
+  if (opts.superproject) {
+    // A real submodule, `lib`, from an origin beside the root.
+    const origin = mkdtempSync(join(tmpdir(), 'pc-bl3-lib-'));
+    TRASH.push(origin);
+    writeFileSync(join(origin, 'VERSION'), '1.0.0\n');
+    const inOrigin = (...args: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd: origin, stdio: 'ignore' });
+    inOrigin('init', '-q');
+    inOrigin('add', '-A');
+    inOrigin('commit', '-q', '-m', 'lib');
+    git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', origin, 'lib');
+    git('commit', '-q', '-m', 'mount lib');
+  }
   return { root, scriptsDir };
 }
 
@@ -139,8 +158,14 @@ test('BL-3: the session boards while the baseline runs — in a clean checkout o
   assert.equal(existsSync(baselineCwd), false, 'the checkout is removed once the baseline is in');
   assert.equal(state.phases['1']!.baseline?.tree, boardingTree, 'the baseline describes the tree the phase boarded on');
   assert.equal(state.phases['1']!.status, 'done');
-  const entry = journal(h.root, state).find((row) => row.event === 'phase.verify-baseline');
+  const rows = journal(h.root, state);
+  const entry = rows.find((row) => row.event === 'phase.verify-baseline');
   assert.equal(entry?.data.concurrent, true, 'journalled as run beside the session');
+  // A baseline with no port-bound line runs exactly as before (steady-console phase 20, #428).
+  assert.equal(entry?.data.portBound, undefined, 'no line is named port-bound');
+  assert.equal(entry?.data.deferred, undefined, 'and none deferred');
+  assert.equal(rows.some((row) => /^phase\.verify-(port-bound|port-wait|baseline-deferred)$/.test(row.event)), false);
+  assert.equal(state.phases['1']!.baseline?.commands.every((line) => line.from === 'measured' && !line.portBound), true);
 });
 
 test('BL-3: the baseline\'s result reaches the live session as a next-turn note — information, never an instruction', async () => {
@@ -299,29 +324,138 @@ test('BL-3: a niced command runs at the lower priority it was given', async () =
   assert.equal(niced, Math.min(getPriority() + BASELINE_NICE, floor));
 });
 
-test('BL-3: a repository git will not export (a superproject) is measured BEFORE boarding, in place, as it always was', async () => {
+test('BL-3: a superproject boards while its baseline runs beside it — each submodule its lines enter checked out at its boarding head (#524)', async () => {
   const h = harness({ superproject: true });
+  const lib = join(h.root, 'lib');
+  const boardingHead = gitOut(h.root, 'rev-parse', 'HEAD');
+  const libHead = gitOut(lib, 'rev-parse', 'HEAD');
   const order: string[] = [];
+  const sessionIn = deferred();
   let baselineCwd = '';
+  let seen: { version: string; head: string; linked: boolean } | null = null;
   const runner = new Runner({
     scriptsDir: h.scriptsDir,
     verifyBaseline: () => true,
     spawn: async () => {
       order.push('session');
+      // The session moves the submodule on — which the baseline must never read.
+      writeFileSync(join(lib, 'VERSION'), '2.0.0\n');
+      execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'lib 2'], { cwd: lib, stdio: 'ignore' });
+      sessionIn.resolve();
       writeFileSync(join(h.root, '.done-1'), '');
       return success();
     },
     verify: async (_text: string, opts: VerifyOptions) => {
-      order.push(opts.purpose ?? 'verify');
-      if (opts.purpose === 'baseline') baselineCwd = opts.cwd;
+      if (opts.purpose !== 'baseline') { order.push('verify'); return green(); }
+      order.push('baseline-start');
+      baselineCwd = opts.cwd;
+      // Bounded: measured BEFORE boarding (the old superproject path), no
+      // session can come while this waits — the order then says so.
+      await Promise.race([sessionIn.promise, new Promise((done) => { setTimeout(done, 3_000); })]);
+      seen = {
+        version: readFileSync(join(opts.cwd, 'lib', 'VERSION'), 'utf8'),
+        head: gitOut(join(opts.cwd, 'lib'), 'rev-parse', 'HEAD'),
+        linked: lstatSync(join(opts.cwd, 'lib')).isSymbolicLink(),
+      };
+      order.push('baseline-end');
       return green();
     },
-    verificationText: () => `\`${TEST}\``,
+    verificationText: () => '`npm --prefix lib test`',
   } as never);
   const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' });
   await runner.wait();
-  assert.deepEqual(order, ['baseline', 'session', 'verify']);
-  assert.equal(baselineCwd, h.root);
+
+  assert.ok(order.indexOf('session') < order.indexOf('baseline-end'), `the session boarded before the baseline ended: ${order.join(' → ')}`);
+  assert.notEqual(baselineCwd, h.root, 'measured in a clean export, never in place before boarding');
+  assert.deepEqual(seen, { version: '1.0.0\n', head: libHead, linked: false }, 'the entered submodule, checked out at its boarding head');
+  assert.equal(existsSync(baselineCwd), false, 'the export is removed once the baseline is in');
+  assert.doesNotMatch(gitOut(lib, 'worktree', 'list'), /pc-verify-export-/, 'and the submodule\'s registration with it');
+  assert.deepEqual(state.phases['1']!.baseline?.heads, { '': boardingHead, lib: libHead }, 'the heads it was measured on');
   const entry = journal(h.root, state).find((row) => row.event === 'phase.verify-baseline');
-  assert.equal(entry?.data.concurrent, false);
+  assert.equal(entry?.data.concurrent, true, 'journalled as run beside the session');
+  assert.deepEqual((entry?.data.export as { repos?: string[] } | undefined)?.repos, ['', 'lib']);
+  assert.equal(journal(h.root, state).some((row) => row.event === 'phase.verify-in-place'), false);
+});
+
+/**
+ * A `claude` that boards on its first line and holds the turn open until a
+ * second line arrives — the baseline note, read and never echoed — then marks
+ * the phase done in its cwd and, 700 ms later, ends the turn with
+ * `queued_turn_count: 0`. It exits when its input ends.
+ */
+const NOTE_STUB = `#!/usr/bin/env node
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const sid = process.env.PE_SESSION_ID || '10510510-0000-0000-0000-000000000105';
+const say = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+say({ type: 'system', subtype: 'init', session_id: sid, model: 'stub-1', tools: [] });
+let lines = 0;
+let buffer = '';
+let fallback = null;
+let ended = false;
+const endTurn = () => {
+  if (ended) return;
+  ended = true;
+  fs.writeFileSync(path.join(process.cwd(), '.done-1'), '');
+  setTimeout(() => say({ type: 'result', subtype: 'success', is_error: false, terminal_reason: 'completed', num_turns: 2,
+    total_cost_usd: 0.01, queued_turn_count: 0, session_id: sid, result: 'done' }), 700);
+};
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let i;
+  while ((i = buffer.indexOf('\\n')) >= 0) {
+    const line = buffer.slice(0, i).trim();
+    buffer = buffer.slice(i + 1);
+    if (!line) continue;
+    lines += 1;
+    if (lines === 1) fallback = setTimeout(endTurn, 8000);
+    if (lines === 2) { clearTimeout(fallback); endTurn(); }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 1000);
+`;
+
+test('BL-3 (#452): a told and a queued baseline note each close the session\'s input at the turn\'s end — never the idle closer', async () => {
+  const stubDir = mkdtempSync(join(tmpdir(), 'pc-bl3cli-'));
+  TRASH.push(stubDir);
+  writeFileSync(join(stubDir, 'claude'), NOTE_STUB, 'utf8');
+  chmodSync(join(stubDir, 'claude'), 0o755);
+  for (const mode of ['told', 'queued'] as const) {
+    const h = harness();
+    const closes: string[] = [];
+    const runner = new Runner({
+      scriptsDir: h.scriptsDir,
+      verifyBaseline: () => true,
+      // `told`: the baseline lands while the session's turn is open. `queued`:
+      // it lands before the session has a handle, and is held for the first one.
+      verify: async (_text: string, opts: VerifyOptions) => {
+        if (opts.purpose === 'baseline' && mode === 'told') await new Promise((done) => setTimeout(done, 400));
+        return green();
+      },
+      verificationText: () => `\`${TEST}\``,
+      spawn: async (request: SpawnRequest) => {
+        if (mode === 'queued') await new Promise((done) => setTimeout(done, 400));
+        return spawnClaude({
+          ...request,
+          env: { ...process.env, ...request.env, PATH: `${stubDir}:${request.env?.PATH ?? process.env.PATH ?? ''}` },
+          idleCloseMs: 60_000,
+          onEvent: (event: StreamEvent) => {
+            if (event.kind === 'input-closed') closes.push(event.cause);
+            request.onEvent?.(event);
+          },
+        });
+      },
+    } as never);
+    const started = Date.now();
+    const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+    await runner.wait();
+    const entry = journal(h.root, state).find((row) => row.event === 'phase.verify-baseline');
+    assert.equal(entry?.data.told, mode === 'told' ? true : 'queued', `${mode}: the journal says how the session was told`);
+    assert.deepEqual(closes, ['turn-end'], `${mode}: the note did not hold the input to the idle closer`);
+    assert.ok(Date.now() - started < 45_000, `${mode}: settled in ${Date.now() - started} ms`);
+    assert.equal(runner.current()!.phases['1']!.status, 'done', `${mode}: and the phase settled done`);
+  }
 });

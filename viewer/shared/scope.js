@@ -324,7 +324,7 @@ export function repoKeyOf(tree) {
  * @param {string} inner
  * @returns {boolean}
  */
-function sameGround(outer, inner) {
+export function sameGround(outer, inner) {
   if (!`${inner}/`.startsWith(`${outer}/`)) return false;
   const rest = inner.slice(outer.length);
   return !`${rest}/`.includes(`/${WORKTREE_HOME_SEGMENT}/`);
@@ -395,6 +395,27 @@ export function rootScopeToken(slug) {
 export function formatScope(tokens) {
   const list = Array.isArray(tokens) ? tokens : parseScope(tokens);
   return list.filter((token) => token !== SHARED_CHECKOUT_TOKEN).join(',');
+}
+
+/**
+ * The tokens of `tokens` that `scope` does not already cover — what a claim
+ * ADDS to a scope (steady-console phase 8, #488 #489: a session that widened
+ * its own lock). A token is covered by `all`, by itself and by any token it
+ * lies inside (`web/src` by `web`); a WIDER token is not covered by a narrower
+ * one (`web` adds to `web/src`). In order, deduped; the shared-checkout token
+ * is never added — it is an admission's, never a lock's.
+ * @param {readonly string[]} tokens
+ * @param {readonly string[]} scope
+ * @returns {string[]}
+ */
+export function uncoveredTokens(tokens, scope) {
+  const out = [];
+  for (const token of tokens) {
+    if (!token || token === SHARED_CHECKOUT_TOKEN || out.includes(token)) continue;
+    if (scope.some((have) => have === 'all' || have === '*' || `${token}/`.startsWith(`${have}/`))) continue;
+    out.push(token);
+  }
+  return out;
 }
 
 /** Which tokens of `a` and `b` actually collided — for saying *why* in a message. */

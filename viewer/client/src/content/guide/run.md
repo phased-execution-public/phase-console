@@ -109,6 +109,12 @@ delegates is a silent gap of several minutes.
 **Show detail (N)** adds the model's own reasoning and every hook call: worth having when something is
 wrong, noise when it is not.
 
+A phase withdrawn from the queue stays withdrawn until a person re-queues it: the run's wait line reads
+*P2 withdrawn from the queue 3 days ago by script (reason) — Re-queue it on the Queue page*, and the
+presses that would pick it back up refuse, naming the same road. A run whose record reads done while a
+red check the console still holds stands beside the board reads *done* with **redOnDone** and its wait
+line names **Re-check**.
+
 ## Asking it something mid-flight 🟡
 
 The box under the console puts a question to the session running *now*. **Ask** is answered in the same

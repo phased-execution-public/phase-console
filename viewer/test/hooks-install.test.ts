@@ -16,6 +16,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const {
   HOOK_BRIEF_TIMEOUT_SECONDS, HOOK_EVENTS, HOOK_TIMEOUT_SECONDS, defaultSettingsPath, hookCommand, hooksStatus, installHooks, uninstallHooks,
@@ -300,7 +301,7 @@ test('REG-2 / REG-3 (iv): with no console answering, the hook drains its own inb
     const stateDir = /^state_dir=(.*)$/m.exec(shell.stdout)![1];
     // Two sessions are two processes: since control-tower phase 108 (#172) a
     // SessionStart in a pid another record names ends that record (a `/clear`).
-    const hook = (event: string, sessionId: string, pid: number = process.pid) => spawnSync('/bin/bash', [join(SKILL_DIR, 'scripts', 'session-hook.sh')], {
+    const hook = (event: string, sessionId: string, pid: number = process.pid) => spawnSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'session-hook.sh')], {
       input: JSON.stringify({ session_id: sessionId, hook_event_name: event, cwd: real, transcript_path: `/t/${sessionId}.jsonl`, source: 'startup' }),
       env: { ...env, CLAUDE_PID: String(pid) }, encoding: 'utf8', cwd: real, timeout: 20_000,
     });
@@ -335,7 +336,7 @@ test('REG-2 / REG-3 (iv): with no console answering, the hook drains its own inb
 
 /* ---- the plugin's own hooks: the verifier (measured-console phase 10) ---- */
 
-const { PLUGIN_HOOK_COMMAND, pluginHooksStatus, verifyHooks } = await import('../server/hooks-install.ts');
+import { PLUGIN_HOOK_COMMAND, pluginHooksStatus, verifyHooks } from '../server/hooks-install.ts';
 const REPO = join(import.meta.dirname, '..', '..');
 
 /** A config dir whose installed skill plugin is `pluginRoot` (a version-2 registry, user scope). */

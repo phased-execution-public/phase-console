@@ -93,7 +93,7 @@ export const MECHANISM_LEGEND =
 /**
  * A halt kind, as a type — the array below is the one truth and this is the only
  * way to name it in a type position. Without it every consumer had to
- * retype the thirty-two words, which is exactly what `server/runner/state.ts`
+ * retype the thirty-three words, which is exactly what `server/runner/state.ts`
  * and `client/src/lib/api/runs.ts` both did. (The count in that sentence is held
  * to the array by `test/docs-parity.test.ts`: it read "seventeen" for months
  * while the array held eighteen — LFC-10.)
@@ -188,6 +188,13 @@ export const HALT_KINDS = Object.freeze(
     // parked for a person, who raises the phase's `Verify timeout:` or finds
     // the hang, then Re-checks.
     'verify-timeout',
+    // A §Verification command a PERSON cancelled while it ran (steady-console
+    // phase 18, #476) — *Cancel this verification* on its hang item, which is
+    // `POST /api/run/<slug>/stop {phase}`. Not a red, never charged, no ledger
+    // row for the cut command: PHASE-level, parked with the proof still owed,
+    // and Re-check runs the §Verification again. Not `interrupted`: the
+    // handoff reads complete, so reconcile would close it on the board's word.
+    'verify-cancelled',
     // A run that asked for its OWN checkout was refused one (control-tower
     // phase 90, #123 #139). RUN-level: every phase would board in the shared
     // checkout, which is exactly what the run asked not to do — so it parks
@@ -207,6 +214,16 @@ export const HALT_KINDS = Object.freeze(
     // path named at boarding or before its verification, rather than wedging.
     'run-tree-locked',
   ]),
+);
+
+/**
+ * The parks a person's ANSWER ends (steady-console phase 22, #576). Each is one
+ * phase's own ask — its session's `needs-human`, a plan it held for approval, a
+ * card nobody answered — so the answer that boards that phase again lifts the
+ * run's park at once (`liftAnsweredPark`), never after the slowest live sibling.
+ */
+export const ANSWERED_PARK_KINDS = Object.freeze(
+  /** @type {const} */ (['needs-human', 'plan-approval', 'awaiting-person']),
 );
 
 /**
@@ -263,6 +280,7 @@ export const PHASE_HALT_KINDS = Object.freeze(
     'worktree-merge',
     'landing-conflict',
     'verify-timeout',
+    'verify-cancelled',
     'run-tree-config',
     'run-tree-locked',
   ]),
@@ -345,7 +363,18 @@ export const ACCOUNT_HALT_KINDS = Object.freeze(
  *     MCP park; `verification` — an unrunnable §Verification park.
  */
 export const HALT_HOLDER_KINDS = Object.freeze(
-  /** @type {const} */ (['gate', 'errand', 'cap', 'retry', 'lock', 'blocked', 'qa', 'mcp', 'verification']),
+  /** @type {const} */ ([
+    'gate',
+    'errand',
+    'cap',
+    'retry',
+    'lock',
+    'blocked',
+    'qa',
+    'mcp',
+    'verification',
+    'withdrawn',
+  ]),
 );
 
 /** @typedef {(typeof HALT_HOLDER_KINDS)[number]} HaltHolderKind */
@@ -363,6 +392,9 @@ export const HALT_HOLDER_VERBS = Object.freeze(
     'qa-recover',
     'mcp-continue',
     'errand-answered',
+    // A phase withdrawn from the queue (steady-console phase 22, #483): the
+    // queue's Re-queue — Retry refuses it by name.
+    'requeue',
   ]),
 );
 
@@ -523,6 +555,9 @@ export const KIND_PROFILE = {
   // owed is a judgement — raise `Verify timeout:` or find the hang — and then
   // Re-check, which runs the three checks and spawns nothing.
   'verify-timeout': { sessionShaped: false, humanClass: null, autoClass: null, park: true },
+  // The same row (#476): a person cancelled the command, and a person's
+  // Re-check runs it again — nothing a session or the ladder could add.
+  'verify-cancelled': { sessionShaped: false, humanClass: null, autoClass: null, park: true },
   'run-preflight': { sessionShaped: false, humanClass: null, autoClass: 'ladder:resource', park: true },
   'recovery-failed': { sessionShaped: false, humanClass: 'interrupted-resume', autoClass: 'ladder' },
   'orphaned-session': { sessionShaped: false, humanClass: null, autoClass: null, park: true },

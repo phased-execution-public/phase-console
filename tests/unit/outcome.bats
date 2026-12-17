@@ -190,7 +190,7 @@ load ../helpers/outcome_helper
   run pe_outcome demo 8 needs-human --needs human-acts --act --title "Restart the build box" --open-command "ssh box sudo reboot" --proof 'date:2026-08-11T00:00:00Z'
   [ "$status" -eq 0 ] || { echo "$output"; return 1; }
   grep -q '"kind": "operator-act"' "$PE_OUTCOME_FILE"
-  ! grep -q '"run_act"' "$PE_OUTCOME_FILE"
+  ! grep -q '"run_act"' "$PE_OUTCOME_FILE" || false
   rm -f "$PE_OUTCOME_FILE"
   run pe_outcome demo 8 blocked --needs run --run-act isolate --act
   [ "$status" -eq 2 ]

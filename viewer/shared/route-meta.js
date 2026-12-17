@@ -246,6 +246,19 @@ export const INSIGHT_SECTIONS = Object.freeze([
 ]);
 
 /**
+ * Settings ▸ Accounts' bays (steady-console phase 28), read off
+ * `#/settings/accounts?bay=<bay>`: the accounts, the pool, the keys and prices,
+ * the removed accounts and the machine's credentials. The first is the default,
+ * so its address carries no `bay`.
+ * @type {readonly string[]}
+ */
+export const ACCOUNT_BAYS = Object.freeze([
+  'accounts',
+  'removed',
+  'credentials',
+]);
+
+/**
  * Short addresses for two readings of the phases (one-pool phase 16, #376):
  * `#/plan/:slug/schedule` and `#/plan/:slug/burnup` land, in one hop, on
  * `#/plan/:slug/phases?view=schedule` and `?view=burnup` — the plan's

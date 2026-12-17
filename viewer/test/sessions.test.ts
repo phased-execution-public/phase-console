@@ -38,7 +38,7 @@ import { handleApi } from '../server/api/routes.ts';
 import { journalFile, newRun, phaseRecord, saveRun } from '../server/runner/state.ts';
 import { defaultCategories, routeFor } from '../server/push/catalogue.ts';
 import type { SessionEvent, SessionInfo } from '../server/terminal.ts';
-import { sandbox, spawnConsole } from './spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole } from './spawn-console.ts';
 
 /* ------------------------------------------------------------------ *
  * The announce policy
@@ -775,7 +775,6 @@ test('POST /api/shutdown stops an unsupervised console, and refuses to do it by 
     assert.ok(announced, 'the drain waited on the shutdown announcement');
     assert.ok((announced.data?.delivery as string[]).length > 0, 'and it left with a delivery, never []');
   } finally {
-    child.kill('SIGKILL');
-    box.cleanup();
+    await endConsoles(box, [child]);
   }
 });

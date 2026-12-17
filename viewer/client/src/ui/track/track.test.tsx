@@ -304,6 +304,47 @@ describe('the track', () => {
     await expectNoAxeViolations(container);
   });
 
+  it('with its labels below, stands each mark on the line and its words under it, in columns that wrap', () => {
+    const { container } = render(
+      <>
+        <Track labels="below" label="The pool’s walk">
+          <Station paint="running" halo>
+            1 · work
+          </Station>
+          <Station paint="done" hollow="state">
+            2 · spare
+          </Station>
+          <Station paint="queued" hollow="line">
+            not in the walk
+          </Station>
+        </Track>
+        <Track orientation="vertical" labels="below">
+          <Station paint="done" />
+        </Track>
+      </>,
+    );
+    const [walk, upright] = [...container.querySelectorAll('[data-track]')];
+    expect(walk!.getAttribute('data-labels')).toBe('below');
+    // A vertical track has its words beside its marks, whatever it is asked.
+    expect(upright!.hasAttribute('data-labels')).toBe(false);
+    const [next, ring, off] = stations(container);
+    expect(next!.hasAttribute('data-halo')).toBe(true);
+    expect(next!.hasAttribute('data-hollow')).toBe(false);
+    expect(ring!.getAttribute('data-hollow')).toBe('state');
+    expect(off!.getAttribute('data-hollow')).toBe('line');
+    // Equal columns that wrap, and the leg beside the marks — never through the words.
+    expect(RULES).toMatch(
+      /\[data-labels='below'\]\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(var\(--station-column/,
+    );
+    expect(RULES).toMatch(
+      /\[data-labels='below'\] > \.ui-station:not\(:last-child\)::after\s*\{[^}]*position:\s*absolute[^}]*inset-block-start:\s*calc\(\(var\(--station-size\) - var\(--station-line\)\) \/ 2\)/,
+    );
+    // A ring keeps its hue, or wears the line's; the next one's halo is its own tint.
+    expect(RULES).toMatch(/\[data-hollow\] > \.ui-station-dot\s*\{[^}]*var\(--state-vivid\)/);
+    expect(RULES).toMatch(/\[data-hollow='line'\] > \.ui-station-dot\s*\{[^}]*var\(--track\)/);
+    expect(RULES).toMatch(/\[data-halo\] > \.ui-station-dot\s*\{[^}]*var\(--state-tint\)/);
+  });
+
   it('has no axe violations', async () => {
     const { container } = render(
       <Track label="Steps">

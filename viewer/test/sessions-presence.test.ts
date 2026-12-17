@@ -21,6 +21,7 @@ import { execFileSync, spawn as spawnProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
@@ -33,6 +34,7 @@ const { inboxOutcomeFile, inboxOutcomePhase } = await import('../server/runner/o
 const { instanceId } = await import('../shared/instances.mjs');
 const { recent: recentLog } = await import('../server/log.ts');
 const { PEER_CLAIM_WINDOW_MS } = await import('../server/sessions/registry.ts');
+const { laneSessionName } = await import('../server/runner/spawn.ts');
 
 const SCRIPTS = join(SKILL_DIR, 'scripts');
 
@@ -74,7 +76,9 @@ function scratch(): { root: string; cleanup: () => void } {
   mkdirSync(join(root, 'docs', 'plans'), { recursive: true });
   mkdirSync(join(root, 'docs', 'handoffs', 'alpha'), { recursive: true });
   writeFileSync(join(root, 'docs', 'plans', 'alpha.md'), PLAN, 'utf8');
-  return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  // Retried, as pty-broker.test.ts's is: a child still writing under the root as the
+  // test ends turned the removal into ENOTEMPTY on a loaded machine (2026-12-07).
+  return { root, cleanup: () => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) };
 }
 
 function gitInit(root: string): void {
@@ -360,7 +364,7 @@ test('phase-outcome.sh from a shell with no PE_OUTCOME_FILE lands in the inbox; 
       // refuses to arm a resume of (REG-1) — the case beside this one pins that.
       const env = { ...process.env, DOCS_ROOT: root, PE_SESSION_ID: 's-inbox' };
       delete (env as Record<string, unknown>).PE_OUTCOME_FILE;
-      const out = execFileSync('/bin/bash', [join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'waiting-external', '--wait-minutes', '45', '--reason', 'image build', '--watch', 'gh:x#run/1'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const out = execFileSync(vettedBash(), [join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'waiting-external', '--wait-minutes', '45', '--reason', 'image build', '--watch', 'gh:x#run/1'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       assert.match(out, /"session_id": "s-inbox"/);
       // The stamp is the script's own `date -u`, so the file is FOUND rather
       // than predicted (S9-a): one declaration, so exactly one name is there,
@@ -426,7 +430,7 @@ test('REG-1: a declaration from a session still running is refused and kept — 
       svc.ingestSessionEvent({ version: 1, session_id: 's-took-over', event: 'SessionStart', cwd: root, pid: process.pid, source: 'startup', at: new Date().toISOString() });
       const env = { ...process.env, DOCS_ROOT: root, PE_SESSION_ID: 's-took-over' };
       delete (env as Record<string, unknown>).PE_OUTCOME_FILE;
-      execFileSync('/bin/bash', [join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'waiting-external', '--wait-minutes', '45', '--reason', 'took the phase over', '--watch', 'date:2026-09-13T21:15:00Z'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      execFileSync(vettedBash(), [join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'waiting-external', '--wait-minutes', '45', '--reason', 'took the phase over', '--watch', 'date:2026-09-13T21:15:00Z'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       // FOUND, not predicted: the name carries the script's own `date -u`
       // stamp since S9-a, so the only honest way to name it is to look.
       const inbox = dirname(inboxOutcomeFile(root, 'alpha', 2));
@@ -529,7 +533,7 @@ test('an unsupervised waiting-external park is answered by the wait budget — r
       };
       const refusals = (): number => lines().filter((line) => line.event === 'phase.wait-budget-spent').length;
       const declare = (minutes: string): void => {
-        execFileSync('/bin/bash', [
+        execFileSync(vettedBash(), [
           join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'waiting-external',
           '--wait-minutes', minutes, '--reason', 'a very slow build',
         ], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -754,7 +758,7 @@ test('WAI-8 / SLF-4: an unsupervised `partial` past its cap is recorded, not boa
       const env = { ...process.env, DOCS_ROOT: root, PE_SESSION_ID: 's-partial' };
       delete (env as Record<string, unknown>).PE_OUTCOME_FILE;
       const declare = (): void => {
-        execFileSync('/bin/bash', [
+        execFileSync(vettedBash(), [
           join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'partial', '--reason', 'context',
         ], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       };
@@ -826,7 +830,7 @@ test('WAI-8: an unsupervised needs-human --until a month out is capped at seven 
       const env = { ...process.env, DOCS_ROOT: root, PE_SESSION_ID: 's-month' };
       delete (env as Record<string, unknown>).PE_OUTCOME_FILE;
       const monthOut = new Date(Date.now() + 30 * 24 * 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-      execFileSync('/bin/bash', [
+      execFileSync(vettedBash(), [
         join(SCRIPTS, 'phase-outcome.sh'), 'alpha', '2', 'needs-human', '--needs', 'credential',
         '--reason', 'the token', '--until', monthOut,
       ], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1180,7 +1184,7 @@ test('a lock still outranks the run, and a run nobody has resolved is the only o
  * Zero-touch phase 16 — the backlog, the inbox without a console, the peers
  * ------------------------------------------------------------------ */
 
-const { INSTANCE_STATE_DIR } = await import('../server/config.ts');
+import { INSTANCE_STATE_DIR } from '../server/config.ts';
 const SESSIONS_DIR = join(INSTANCE_STATE_DIR, 'sessions');
 const INBOX_DIR = join(SESSIONS_DIR, 'inbox');
 
@@ -1371,12 +1375,15 @@ test('ACC-7.3 (REG-3): a live foreign session in the plan\'s root with no lock o
       await new Promise((resolve) => setTimeout(resolve, 150));
       assert.equal(granted, null, 'queued behind the peer: no grant, no spawn');
 
-      // The classifier reads the same peer with no lock: `foreign-live` from presence alone.
+      // The classifier reads the same peer with no lock as a FACT, never as a
+      // situation (steady-console phase 8, N-4 — this case read `foreign-live`
+      // from presence alone, and that park is what held a run behind a person's
+      // terminal): the admission above is the wait, and it is a queue.
       const { evidence, situation } = await svc.classifyPhase('alpha', 2, null, { 1: 'done', 2: 'ready', 3: 'waiting' });
       assert.equal(evidence.lock, null);
       assert.equal(evidence.registry?.peer, true);
       assert.equal(evidence.registry?.sessionId, 's-peer-hand');
-      assert.equal(situation.id, 'foreign-live');
+      assert.notEqual(situation.id, 'foreign-live');
 
       // A second session starting in the root is told the first is there.
       const second = await call(svc, 'POST', '/hooks/session', {
@@ -1479,4 +1486,14 @@ test('REG-3 claim window: a session working THIS phase holds it past the window 
       assert.equal(peer.leaseUntil, undefined, 'working the phase is not a window: nothing lapses');
     } finally { svc.close(); }
   } finally { cleanup(); }
+});
+
+test('N-31 (steady-console phase 29): the console\'s own lane is named as its lane, never like an interactive peer', () => {
+  assert.equal(laneSessionName('steady-console', 7), 'lane steady-console p7');
+  assert.equal(laneSessionName('steady-console', 7, 'closeout'), 'lane steady-console p7 closeout');
+  // Every lane the runner starts is named through the one helper.
+  for (const file of ['runner-attempt.ts', 'runner-loop.ts', 'runner-control.ts']) {
+    const source = readFileSync(join(SKILL_DIR, 'viewer', 'server', 'runner', file), 'utf8');
+    assert.doesNotMatch(source, /name: [^\n]*`\$\{state\.slug\} p\$\{phase\}/, file);
+  }
 });

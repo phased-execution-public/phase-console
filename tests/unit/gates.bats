@@ -143,7 +143,7 @@ pack"
   refute_contains "$output" "playwright install"
 }
 
-@test "gates: --list --quick is the eight cheap stages" {
+@test "gates: --list --quick is the eight cheap stages, and --quick --ci runs npm-ci first (#655)" {
   run "$SYS_BASH" "$GATES" --list --quick
   [ "$status" -eq 0 ]
   [ "$output" = "quarantine
@@ -154,6 +154,22 @@ lint-test
 typecheck-test
 format-check
 scrub" ]
+  run "$SYS_BASH" "$GATES" --list --quick --ci
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "npm-ci" ]
+  [ "${lines[1]}" = "quarantine" ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" = "9" ]
+}
+
+@test "gates: the missing-node_modules advice holds for --quick too — its --ci really reinstalls" {
+  T="$BATS_TEST_TMPDIR/nonm"
+  mkdir -p "$T/scripts" "$T/viewer/client/dist"
+  cp "$GATES" "$T/scripts/gates.sh"
+  cp "$PE_SCRIPTS/gates-marker.sh" "$T/scripts/gates-marker.sh"
+  run env PLAYWRIGHT_BROWSERS_PATH="$BATS_TEST_TMPDIR/browsers" "$SYS_BASH" "$T/scripts/gates.sh" --quick
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "npm --prefix viewer ci"
+  assert_contains "$output" "or pass --ci"
 }
 
 @test "gates: --ci puts npm-ci first — before the build reads node_modules — and only then" {

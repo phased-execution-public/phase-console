@@ -16,6 +16,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readMemoryBlock } from '../server/engine.ts';
 import { blockedByView, qaHeldBy } from '../server/service-core.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const ok = (stdout: string) => readMemoryBlock({ code: 0, stdout, stderr: '', ms: 1, timedOut: false });
 
@@ -101,7 +102,7 @@ test('detail() puts blockedBy and qaHeld on the phase view itself', async () => 
       '### Phase 3 — third', '- **Size:** S', '- **Verification:** `true`', '',
     ].join('\n'), 'utf8');
     const env = { ...process.env, DOCS_ROOT: root };
-    const script = (name: string, ...args: string[]) => execFileSync('bash', [join(SKILL_DIR, 'scripts', name), ...args], {
+    const script = (name: string, ...args: string[]) => execFileSync(vettedBash(), [join(SKILL_DIR, 'scripts', name), ...args], {
       cwd: root, env, stdio: 'pipe',
     });
     script('new-handoff.sh', 'demo', '1', 'first', 'complete');

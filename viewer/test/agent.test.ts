@@ -497,6 +497,30 @@ test('a recovery ticket honors model, effort and skills — the dialog depends o
   assert.match(prompt, /plan-repair|Repair/i, 'and it is still the recovery briefing');
 });
 
+test('AG-25 (steady-console phase 25, N-22): a recovery session is launched without the question tool, and its prompt is never read as a tool name', () => {
+  const built = buildAgentLaunch({ kind: 'claude', intent: 'recovery' }, {
+    ...CTX,
+    recovery: {
+      class: 'plan-repair', slug: 'alpha',
+      scriptsDir: '/opt/phased-execution/scripts', skillId: 'phased-execution',
+      issues: [{ kind: 'index-drift', message: 'INDEX says done, handoff says blocked' }],
+    } as never,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  const args = built.launch.args;
+  const at = args.indexOf('--disallowedTools');
+  assert.ok(at >= 0, `the recovery argv carries --disallowedTools: ${JSON.stringify(args.slice(0, -1))}`);
+  assert.equal(args[at + 1], 'AskUserQuestion');
+  // The CLI's tool list is variadic: a flag must follow it, or the positional prompt would be a tool name.
+  assert.match(args[at + 2] ?? '', /^--/, 'a flag ends the tool list');
+  assert.match(args[args.length - 1]!, /END YOUR TURN on the question/, 'the prompt is still last, and tells it how to ask');
+
+  const plain = buildAgentLaunch({ kind: 'claude', prompt: 'hello' }, CTX);
+  assert.equal(plain.ok, true);
+  if (plain.ok) assert.ok(!plain.launch.args.includes('--disallowedTools'), 'any other session keeps its question tool');
+});
+
 test('the wizard asks the launch words as one block, in the order the plan authored them, after the issues key (phase 15)', () => {
   // The nine plan fields many-plans-one-repo phase 2 added (plus the per-phase
   // `Isolation:` phase 7 slotted among them) are what the launch form's seven

@@ -8,11 +8,16 @@
  * SENIORITY (control-tower phase 86, #128 #132 #114), never "the board's ready
  * phases first":
  *
+ *  −⅒. a phase that KEEPS its lane over UNCOMMITTED work (`keepsLane.paths
+ *      > 0`, steady-console phase 14, #533) — ahead even of a person's
+ *      re-board: nobody boards into another phase's uncommitted files, and a
+ *      person's press waits for it, told so (`boardingVerdict` behind `kept`);
  *   0. a PERSON's re-board (`boardingHint.by` is the person slot): an
- *      operator's resume-phase or Retry outranks every console candidate;
- *   ⅒. a wrap-up that KEEPS its lane (`keepsLane`, control-tower phase 109,
- *      #192) — it handed off `partial` with its own WIP uncommitted in a
- *      shared tree, so no sibling boards into that tree before it;
+ *      operator's resume-phase or Retry outranks every other console candidate;
+ *   ⅒. a phase that keeps its lane over nothing uncommitted (control-tower
+ *      phase 109, #192; one-pool phase 21) — a wrap-up, its own live job, a
+ *      probed file: right after a person's re-board, since a person may board
+ *      over a job they can see, and before every other sibling;
  *   ¼. an operator's PIN, then a lane KEPT for it (control-tower phase 100,
  *      #135 B.8, D.16) — the plan's next lane, by a person's word;
  *   ½. an operator's BUMP (control-tower phase 99) or ORDER (one-pool phase
@@ -83,14 +88,16 @@ export function boardingOrderOf(phases: readonly number[], input: BoardingInput)
     const aside = standsAside(record.queueControl, nowMs);
     const order = !person && !aside ? record.queueControl?.order : undefined;
     const bump = !person && !order ? record.queueControl?.bump : undefined;
-    // A wrap-up that keeps its lane (control-tower phase 109, #192).
-    const keeps = !person && !aside ? record.keepsLane : undefined;
+    // A phase that keeps its lane (control-tower phase 109, #192) — over
+    // uncommitted work it outranks even a person's re-board (#533).
+    const dirty = !aside && (record.keepsLane?.paths ?? 0) > 0;
+    const keeps = (dirty || !person) && !aside ? record.keepsLane : undefined;
     // A pin and a kept lane (control-tower phase 100).
     const pin = !person && !aside && !keeps ? record.queueControl?.pin : undefined;
     const kept = !person && !aside && !keeps && !pin ? record.queueControl?.reserve : undefined;
     const promoted = !person && !aside && !keeps && !pin && !kept && !bump && !order && !wipRed ? input.promotionOf(phase) : null;
     const sibling = order && typeof order.anchor === 'object' && order.anchor.slug === input.slug ? order.anchor.phase : null;
-    const rank = aside ? 6 : person ? 0 : keeps ? 0.1 : pin ? 0.25 : kept ? 0.3
+    const rank = aside ? 6 : dirty ? -0.1 : person ? 0 : keeps ? 0.1 : pin ? 0.25 : kept ? 0.3
       : order ? (order.anchor === 'last' ? 5.5 : 0.5)
         : bump ? 0.5 : wipRed ? 1 : promoted ? 1.75 : input.landingReserve?.has(phase) ? 2 : owesVerification(record) ? 3 : senior ? 4 : 5;
     const at = keeps ? Date.parse(keeps.at)
@@ -103,7 +110,7 @@ export function boardingOrderOf(phases: readonly number[], input: BoardingInput)
     return {
       phase, index, rank, clock: Number.isFinite(at) ? at : Number.POSITIVE_INFINITY,
       ...(sibling != null && sibling !== phase ? { anchor: { phase: sibling, side: order!.side } } : {}),
-      why: person
+      why: person && !dirty
         ? { clock: 'operator', since: record.boardingHint!.at }
         : keeps
           ? { clock: 'lane-kept', since: keeps.at }

@@ -369,7 +369,13 @@ function LiveRun({
             count={verifications ? verifications.total : null}
             everything={everything}
           >
-            <RunVerificationFold slug={slug} run={run} planPhases={detail.phases} />
+            <RunVerificationFold
+              slug={slug}
+              run={run}
+              planPhases={detail.phases}
+              allowWrites={allowWrites}
+              evaluator={detail.evaluator}
+            />
           </RunFold>
         )}
 

@@ -31,7 +31,7 @@ import { createServer } from 'node:net';
 import { request } from 'node:http';
 
 import { VIEWER_DIR } from '../server/config.ts';
-import { spawnConsole } from './spawn-console.ts';
+import { endConsoles, spawnConsole } from './spawn-console.ts';
 
 type Reply = { status: number; type: string; body: string; headers: NodeJS.Dict<string | string[]> };
 
@@ -101,7 +101,7 @@ async function waitFor(port: number, tries = 1200): Promise<boolean> { // ~60 s:
 test('the console answers in both build states', async (t) => {
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port);
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await waitFor(port)) assert.fail('the console did not come up');
 
@@ -176,7 +176,9 @@ test('the console answers in both build states', async (t) => {
     assert.match(stream.type, /text\/event-stream/);
     assert.equal(stream.headers['content-encoding'], undefined,
       'an encoded SSE stream is a stream the browser reads late or not at all');
-    assert.match(stream.body, /^event: hello/, 'and it still streams — this frame arrived unprompted');
+    // The stream opens with its reconnect delay, then hello (steady-console
+    // phase 7, N-58); either arriving unprompted proves it streams.
+    assert.match(stream.body, /^(retry: \d+\n\n|event: hello)/, 'and it still streams — this frame arrived unprompted');
   });
 
   await t.test('an API read carries a validator and says what it varies on', async () => {

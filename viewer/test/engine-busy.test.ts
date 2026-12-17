@@ -20,13 +20,18 @@
  * EB-3: `plan-repair-script` (any plan-repair rung for a lint or read stop)
  * climbs only after a lint that RAN shows a real defect — never over a clean
  * lint, never over one that could not run.
+ * EB-4 (steady-console phase 2, #473, #509): a board read bash DIED under — exit
+ * 139 and not a byte said, Homebrew's bash 5.3 in `sv_locale` — is the machine
+ * as a timeout is: waited out on the same series, `run.engine-busy` saying how
+ * it ended; a series that never answers halts with the exit and the last
+ * words; a read that answered with an error halts at once, as it always did.
  */
 
 import './state-sandbox.ts';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -341,4 +346,111 @@ test('EB-3: a lint that RAN and failed is a real defect — then, and only then,
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(scripts, [2]);
   } finally { svc.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+/* ------------------------------------------------------------------ *
+ * EB-4 — a read bash DIED under is the machine too (steady-console phase 2, #473, #509)
+ * ------------------------------------------------------------------ */
+
+import { ENGINE_RETRY_BACKOFF_MS, setEngineRetryBackoff } from '../server/engine.ts';
+
+/**
+ * A plan whose `--memory-block` read does what `$S/board` says: `die N` exits
+ * 139 having printed nothing for the next N attempts (a read is two attempts —
+ * the engine's own retry), `crash` exits 139 every time with bash's last words
+ * on stderr, `error` answers exit 1 in the engine's own words. `$S/reads`
+ * gains a line per attempt.
+ */
+function dyingPlan(how: string): Repo & { attempts: () => number } {
+  const made = stubRepo({
+    prefix: 'pc-engine-died-',
+    scripts: ({ state: stub }) => ({
+      'phase-graph.sh': `#!/usr/bin/env bash
+S="${stub}"; mode="\${2:-}"; arg="\${3:-}"
+case "$mode" in
+  --memory-block)
+    echo x >> "$S/reads"
+    how="$(cat "$S/board" 2>/dev/null)"
+    case "$how" in
+      "die "*) n="\${how#die }"; if [ "$n" -gt 0 ]; then echo "die $((n - 1))" > "$S/board"; exit 139; fi ;;
+      crash) echo "phase-graph.sh: line 412: 4242 Segmentation fault: 11 in sv_locale" >&2; exit 139 ;;
+      error) echo "ERROR: the phase graph names phase 9, which has no section" >&2; exit 1 ;;
+    esac
+    if grep -qx 1 "$S/done"; then echo "done: 1"; echo "ready: "; else echo "done: "; echo "ready: 1"; fi
+    echo "in-progress: "; echo "stuck: "; echo "waiting: " ;;
+  --gate-status) echo "clear (no gate)" ;;
+  --qa-history) exit 0 ;;
+  --boot-prompt) echo "BOOT phase $arg" ;;
+  --size) echo M ;;
+  *) exit 0 ;;
+esac
+`,
+      'phase-lock.sh': FREE_LOCK_SH,
+      'validate.sh': VALIDATE_OK_SH,
+    }),
+  });
+  writeFileSync(join(made.state, 'board'), `${how}\n`);
+  return {
+    ...made,
+    markDone: (phase) => writeFileSync(join(made.state, 'done'), `${phase}\n`),
+    attempts: () => {
+      try { return readFileSync(join(made.state, 'reads'), 'utf8').split('\n').filter(Boolean).length; } catch { return 0; }
+    },
+  };
+}
+
+test('EB-4: a `--memory-block` read that exits 139 with no output is waited out on the engine-busy series — `run.engine-busy` says why, nothing halts, nothing is charged, and the run carries on when the engine answers', async () => {
+  setEngineRetryBackoff(10);
+  const r = dyingPlan('die 4');
+  try {
+    let calls = 0;
+    const { instance, frames } = harness(r, async () => { calls += 1; r.markDone(1); return ok(); }, 0);
+    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going', onlyPhases: [1] } as never);
+    await instance.wait();
+    const state = instance.current()!;
+
+    assert.deepEqual(journalled(frames, 'run.halt'), [], 'a read bash died under says nothing about the plan');
+    assert.equal(calls, 1, 'once the engine answered, the phase boarded');
+    assert.equal(state.phases['1']?.status, 'done');
+    assert.equal(state.consecutiveFailures, 0, 'nothing charged');
+    const waits = journalled(frames, 'run.engine-busy');
+    assert.deepEqual(waits.map((w) => [w.attempt, w.why, w.code, w.signal]), [[1, 'crash-exit', 139, null], [2, 'crash-exit', 139, null]],
+      'two reads of two attempts each died; each wait says how');
+    assert.match(String(waits[0].error), /phase-graph\.sh --memory-block died with exit 139, twice, with no output/);
+    assert.equal(journalled(frames, 'run.engine-busy-cleared').length, 1);
+  } finally { r.cleanup(); setEngineRetryBackoff(ENGINE_RETRY_BACKOFF_MS); }
+});
+
+test('EB-4: a dead read that outlasts the whole series halts `plan-unreadable` with its exit code and its stderr tail in the reason — and still charges nothing', async () => {
+  setEngineRetryBackoff(10);
+  const r = dyingPlan('crash');
+  try {
+    const { instance, frames } = harness(r, async () => ok(), 0);
+    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going', onlyPhases: [1] } as never);
+    await instance.wait();
+    const state = instance.current()!;
+
+    assert.equal(journalled(frames, 'run.engine-busy').length, MAX_WAITS, 'every wait of the series was spent first');
+    assert.equal(state.halt?.kind, 'plan-unreadable');
+    const reason = state.halt?.reason ?? '';
+    assert.match(reason, new RegExp(`could not read the plan ${MAX_WAITS + 1} times in a row`));
+    assert.match(reason, /exit 139/, 'how the last read ended');
+    assert.match(reason, /Segmentation fault: 11 in sv_locale/, 'and its last words');
+    assert.equal(state.consecutiveFailures, 0);
+  } finally { r.cleanup(); setEngineRetryBackoff(ENGINE_RETRY_BACKOFF_MS); }
+});
+
+test('EB-4: a read that ANSWERED with an error — exit 1, the engine\'s own words — still halts at once: no wait, no retry', async () => {
+  const r = dyingPlan('error');
+  try {
+    const { instance, frames } = harness(r, async () => ok(), 0);
+    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going', onlyPhases: [1] } as never);
+    await instance.wait();
+    const state = instance.current()!;
+
+    assert.deepEqual(journalled(frames, 'run.engine-busy'), [], 'an answer is not waited out');
+    assert.equal(r.attempts(), 1, 'nor read twice');
+    assert.equal(state.halt?.kind, 'plan-unreadable');
+    assert.match(state.halt?.reason ?? '', /^the engine could not read the plan: .*phase 9, which has no section/);
+  } finally { r.cleanup(); }
 });

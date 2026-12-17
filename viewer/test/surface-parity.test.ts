@@ -231,7 +231,9 @@ export function emittedEvents(
     const pro = proLines(text);
     text.split('\n').forEach((raw, i) => {
       if (/^\s*(?:\/\/|\*)/.test(raw)) return;
-      for (const m of raw.matchAll(/([\w.]+)\.emit\(\s*'([a-z][\w:-]*)'/g)) {
+      // `writer.event('…'` is a frame a stream writes itself, with no emit
+      // behind it — `/events`'s `reset` (steady-console phase 7, N-58).
+      for (const m of raw.matchAll(/([\w.]+)\.(?:emit|(?<=writer\.)event)\(\s*'([a-z][\w:-]*)'/g)) {
         const name = runner && m[1] === 'this' ? `run:${m[2]}` : m[2]!;
         const free = !isProPath(rel) && !pro.has(i + 1);
         out.set(name, (out.get(name) ?? false) || free);

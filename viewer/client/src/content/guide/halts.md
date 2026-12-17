@@ -37,7 +37,7 @@ and in a past run's **Why it stopped**.
 | **Usage limits and budget** (**Limits**) | The run spent all the money it was allowed, or every model it may use is at its usage limit. | Switch account, or raise the budget by minutes or dollars. |
 | **Environment and network** (**Environment**) | An MCP server a phase needs would not connect, or a session, a recovery or the console's drive loop crashed. Or the run's tree is blocked: a git lock file nothing is writing (*A git lock file nothing is writing blocks the run's tree.*), or git configuration a session planted that the console will not run (*A session changed its tree's git configuration in a way the console will not run.*). | Continue once the network or the server is back, or continue without it. For a blocked tree, check that no git of yours is running there, remove the lock or the setting the halt names, then **Retry**. |
 | **Plan defect** (**Plan**) | The plan fails its lint, cannot be read, or has a verification line the console will not run as written. | Repair the plan file, then continue. |
-| **Verification and unfinished work** (**Verification**) | A phase finished and its verification did not pass, a session wrote no handoff, a verification command ran past its time limit twice, or too many phases failed in a row. | Resume the phase with the failure, close it out, or retry it. |
+| **Verification and unfinished work** (**Verification**) | A phase finished and its verification did not pass, a session wrote no handoff, a verification command ran past its time limit twice, you cancelled a verification while it ran, a pass stopped before some line ever ran, or too many phases failed in a row. | Resume the phase with the failure, close it out, or retry it. |
 | **External wait** (**External**) | Something outside the console has to happen first: a CI run, a date, a phase of another plan. | Look again once the thing it waits on has happened. |
 | **Conflicts, locks and restarts** (**Conflicts**) | Two lanes changed the same lines, a finished phase would not merge onto the run branch, an earlier console's session still holds a phase, the console restarted mid-run, a run could not get the checkout it asked for, or nothing is ready to run. | Release the lock, continue, or retry the phase that holds it. |
 | **Stopped by you** (**By you**) | You stopped the run. | Start the run again when you want it to carry on. |
@@ -102,6 +102,32 @@ The card shows the count, *2/2 phases failed in a row*, beside **Clear the strea
 the runner names them: *phase 1, then phase 2*. The loop never relaunches this stop by the clock.
 Only your press does — **Continue**, a phase's **Retry from scratch**, or **Recover & continue** —
 and it resets the count.
+
+## While a phase verifies
+
+A verification line that runs long raises its own items, on the clock the plan's own limit sets:
+
+- **Heads-up first.** At `max(15 min, 0.8 × the line's limit)` the item reads *fyi* and names the line,
+  the pid and the minutes. Its doors are **Leave it running** and **Cancel this verification**. A
+  cancelled pass writes no ledger row, keeps the previous verification and charges nothing — the run
+  halts in the **Verification** family as `verify-cancelled`, and **Re-check** runs the §Verification
+  again.
+- **It turns into a summons** two minutes past the limit, naming the limit and its source, with the
+  same two doors.
+- **A line never ran** — the pass stopped at a red before it — parks the phase for you, uncharged, with
+  the words *N §Verification line(s) never ran — run them, then Re-check.*
+- **A red line you waive** stays waived per line: the fold offers **Waive this line**, at most three
+  lines a phase, and **Take the waiver back** takes one back.
+- **A line nobody ran three verdicts running** raises one heads-up, *a verification line is unverified*,
+  with the line named; a green run, a waiver or the terminal door clears it.
+
+A phase you re-board while its parent's verification is still owed boards **unverified** and says so on
+its card.
+
+A git lock that is **movable** — nothing holds it, and it is older than this console's boot — lets the
+halt card do the whole repair: the sentence adds *Move it aside does both*, and the press renames the
+lock and retries the phase. A lock that is not movable keeps the older road: *remove the lock, then
+Retry.*
 
 ## An outage is not a credential fault
 

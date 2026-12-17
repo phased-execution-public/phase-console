@@ -334,6 +334,12 @@ export function resolveSessionLoads(input: {
  */
 export type PhasePluginSet = {
   kinds: string[];
+  /**
+   * Qualified `plugin:skill` names the phase's Skills line named (steady-console
+   * phase 31, N-17) — each implies its plugin for that phase, resolved like a
+   * kind's entry of word `ready`; a bare name never implies a plugin.
+   */
+  named: string[];
   /** `enabledPlugins` ids switched ON for this session alone — installed in the console's config dir. */
   enabled: string[];
   /** Entries the session loads anyway: their plugin is in the seed, switched on for autopilot, or carries the skill. */
@@ -356,12 +362,18 @@ export type PhasePluginSet = {
  */
 export function resolvePhasePlugins(input: {
   kinds: readonly string[];
+  /**
+   * The skills the plan named for the phase (`skillsFor`). Only a QUALIFIED
+   * `plugin:skill` among them implies its plugin, resolved exactly like a
+   * kind's entry of word `ready` (steady-console phase 31, N-17).
+   */
+  skills?: readonly string[];
   loads: SessionLoads | null;
   /** The config dir's installs, `installed_plugins.json`'s ids. */
   installed: readonly string[];
   permissionMode?: string;
 }): PhasePluginSet {
-  const out: PhasePluginSet = { kinds: [...input.kinds], enabled: [], already: [], missing: [], env: {}, requires: [] };
+  const out: PhasePluginSet = { kinds: [...input.kinds], named: [], enabled: [], already: [], missing: [], env: {}, requires: [] };
   const base = input.loads?.enabledPlugins ?? {};
   const loadedPlugin = (plugin: string): boolean =>
     Object.entries(base).some(([id, on]) => on && id.split('@')[0] === plugin);
@@ -370,25 +382,35 @@ export function resolvePhasePlugins(input: {
     Object.assign(out.env, entry.env ?? {});
     if (entry.requires && !out.requires.includes(entry.requires)) out.requires.push(entry.requires);
   };
-  for (const entry of pluginEntriesFor(input.kinds)) {
+  const resolveEntry = (entry: PluginEntry): void => {
     if (entry.unattended === 'plan-mode' && input.permissionMode !== 'plan') {
       out.missing.push({ name: entry.name, reason: 'plan-mode-only' });
-      continue;
+      return;
     }
     const plugin = entryPlugin(entry.name);
     const skill = entryIsSkill(entry.name);
-    if (skill && skills.has(entry.name)) { out.already.push(entry.name); loads(entry); continue; }
+    if (skill && skills.has(entry.name)) { out.already.push(entry.name); loads(entry); return; }
     if (plugin && loadedPlugin(plugin)) {
-      if (skill) { out.missing.push({ name: entry.name, reason: 'skill-not-carried' }); continue; }
-      out.already.push(entry.name); loads(entry); continue;
+      if (skill) { out.missing.push({ name: entry.name, reason: 'skill-not-carried' }); return; }
+      out.already.push(entry.name); loads(entry); return;
     }
     const install = plugin ? input.installed.find((id) => id.split('@')[0] === plugin) : undefined;
     if (install) {
       if (!out.enabled.includes(install)) out.enabled.push(install);
       loads(entry);
-      continue;
+      return;
     }
     out.missing.push({ name: entry.name, reason: 'not-installed' });
+  };
+  const kindsEntries = pluginEntriesFor(input.kinds);
+  for (const entry of kindsEntries) resolveEntry(entry);
+  for (const name of input.skills ?? []) {
+    // A bare name never implies a plugin: the Skill tool resolves it itself.
+    if (!name.includes(':')) continue;
+    // A name a kind already resolved is that kind's, not `named` twice.
+    if (kindsEntries.some((entry) => entry.name === name)) continue;
+    out.named.push(name);
+    resolveEntry({ name, edition: 'pro', unattended: 'ready' });
   }
   return out;
 }
@@ -409,6 +431,7 @@ export function installedPluginIds(configDir: string): string[] {
 export function phasePluginsJournal(set: PhasePluginSet): Record<string, unknown> {
   return {
     kinds: set.kinds,
+    ...(set.named.length ? { named: set.named } : {}),
     ...(set.enabled.length ? { enabled: set.enabled } : {}),
     ...(set.already.length ? { already: set.already } : {}),
     ...(set.missing.length ? { missing: set.missing.map((one) => `${one.name} (${one.reason})`) } : {}),

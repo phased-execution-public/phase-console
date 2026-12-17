@@ -2,15 +2,16 @@
  * The sessions' toolbar — the one grammar (design.md principle 8): search ·
  * filter · group · sort · ⋯ · Everything, and below 900 the same words in one
  * View sheet (7.0, quiet-console phase 15). The mechanism is `ui/toolbar.tsx`;
- * what is here is a SESSION's vocabulary: the four kinds, with how many of
- * each this machine is running; the two shapes (a section per kind, or one
- * list); the three orders; and the one act a session page has always offered
- * beside its own, a plan written with AI.
+ * what is here is a SESSION's vocabulary: the four kinds and the repositories
+ * the rows work in, each with how many rows it covers; the two shapes (a section
+ * per kind, or one list); the four orders; and the one act a session page has
+ * always offered beside its own, a plan written with AI.
  *
  * The kind, the shape and the order persist (`prefs.sessionsKind`,
  * `sessionsGroup`, `sessionsSort` — the 6.x keys, reused): a kind is a view a
- * person left set. The words are per visit — a search term is a question asked
- * a moment ago, and would startle anyone still narrowing the list tomorrow.
+ * person left set. The words and the repository are per visit — each is a
+ * question asked a moment ago, and would startle anyone still narrowing the
+ * list tomorrow.
  */
 
 import { Suspense, lazy, useId, useState } from 'react';
@@ -44,6 +45,8 @@ export interface SessionsToolbarProps {
   everything: Everything;
   /** How many of each kind exist — counted over every row, never over what a filter left. */
   counts: Readonly<Record<SessionGroupKind, number>>;
+  /** The repositories the rows name, with how many name each — over every row, as `counts` is. */
+  repos: readonly (readonly [string, number])[];
   /** Every row, and how many the list draws now. */
   total: number;
   shown: number;
@@ -104,6 +107,53 @@ function KindPanel({
   );
 }
 
+/** The repositories as one choice, each with how many sessions work in it. */
+function RepoPanel({
+  value,
+  repos,
+  total,
+  onChange,
+}: {
+  value: string;
+  repos: readonly (readonly [string, number])[];
+  total: number;
+  onChange: (repo: string) => void;
+}) {
+  const id = useId();
+  // The one chosen stays on offer when the last session in it ends, to be undone.
+  const offered = value && !repos.some(([repo]) => repo === value) ? [...repos, [value, 0] as const] : repos;
+  return (
+    <RadioGroup
+      aria-label="Which repository"
+      value={value || 'every'}
+      onValueChange={(next) => onChange(next === 'every' ? '' : next)}
+      data-testid="sessions-filter-repo"
+    >
+      <RadioItem
+        id={`${id}-every`}
+        value="every"
+        label={
+          <>
+            Every repository <span className="tnum text-ink-muted">{total}</span>
+          </>
+        }
+      />
+      {offered.map(([repo, count]) => (
+        <RadioItem
+          key={repo}
+          id={`${id}-${repo}`}
+          value={repo}
+          label={
+            <>
+              <span className="mono">{repo}</span> <span className="tnum text-ink-muted">{count}</span>
+            </>
+          }
+        />
+      ))}
+    </RadioGroup>
+  );
+}
+
 function Choices<V extends string>({
   name,
   value,
@@ -134,14 +184,19 @@ function Choices<V extends string>({
 export function SessionsToolbar(props: SessionsToolbarProps) {
   const { filters, onFilters, sort, onSort, group, onGroup, everything, counts, total, shown, onClear } =
     props;
+  const { repos } = props;
+  const repo = filters.repo;
   const [wizard, setWizard] = useState(false);
   const kind = kindOf(filters.kind);
   const sortSpec = SORTS.find((s) => s.id === sort) ?? SORTS[0]!;
   const groupSpec = SESSION_GROUPINGS.find((g) => g.id === group) ?? SESSION_GROUPINGS[0]!;
   const kinds = SESSION_GROUPS.filter((one) => counts[one.kind] > 0).length;
   const query = filters.query.trim();
-  const narrowed = Boolean(kind || query);
+  const narrowed = Boolean(kind || query || repo);
   const hidden = Math.max(0, total - shown);
+  // A choice that keeps every row is no choice: offer what would narrow, and what is chosen.
+  const byKind = kinds > 1 || Boolean(kind);
+  const byRepo = repos.some(([, count]) => count < total) || Boolean(repo);
 
   const verbs: ToolbarVerb[] = [
     {
@@ -160,18 +215,40 @@ export function SessionsToolbar(props: SessionsToolbarProps) {
         search={{
           value: filters.query,
           onChange: (next) => onFilters({ query: next }),
-          placeholder: 'Find a session',
-          label: 'Find a session by name, directory or id',
+          placeholder: 'Find a session or a repo',
+          label: 'Find a session by name, directory, repository or id',
         }}
         // One kind and nothing chosen is no choice: the filter would offer the
         // list it already shows, twice.
-        {...(kinds > 1 || kind
+        {...(byKind || byRepo
           ? {
               filter: {
-                ...(kind ? { value: SESSION_GROUPS.find((one) => one.kind === kind)?.short ?? kind } : {}),
-                active: kind ? 1 : 0,
+                ...(kind || repo
+                  ? {
+                      value: [kind && (SESSION_GROUPS.find((one) => one.kind === kind)?.short ?? kind), repo]
+                        .filter(Boolean)
+                        .join(' · '),
+                    }
+                  : {}),
+                active: (kind ? 1 : 0) + (repo ? 1 : 0),
                 panel: (
-                  <KindPanel value={kind} counts={counts} onChange={(next) => onFilters({ kind: next })} />
+                  <div className="flex flex-col gap-4">
+                    {byKind && (
+                      <KindPanel
+                        value={kind}
+                        counts={counts}
+                        onChange={(next) => onFilters({ kind: next })}
+                      />
+                    )}
+                    {byRepo && (
+                      <RepoPanel
+                        value={repo}
+                        repos={repos}
+                        total={total}
+                        onChange={(next) => onFilters({ repo: next })}
+                      />
+                    )}
+                  </div>
                 ),
               },
             }

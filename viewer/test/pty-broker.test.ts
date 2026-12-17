@@ -44,6 +44,7 @@ import { BrokerClient } from '../server/pty/client.ts';
 import { brokerPaths, frame } from '../server/pty/protocol.ts';
 import { Terminals } from '../server/terminal.ts';
 import { sweepBrokers } from './broker-sweep.ts';
+import { removeSandbox } from './spawn-console.ts';
 
 const BROKER = fileURLToPath(new URL('../server/pty/broker.ts', import.meta.url));
 
@@ -56,11 +57,12 @@ const BROKER = fileURLToPath(new URL('../server/pty/broker.ts', import.meta.url)
  */
 function sandbox(): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'pcb-'));
-  // Retries, because cleanup races the broker's OWN exit-time tidying: a
-  // shutdown message is fire-and-forget, so the broker may still be unlinking
-  // its socket while rmSync walks the directory — on Linux that surfaces as
-  // ENOTEMPTY (CI, ubuntu). `force` alone does not retry that class.
-  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) };
+  // `removeSandbox` (the one teardown, #550), because cleanup races the
+  // broker's OWN exit-time tidying: a shutdown message is fire-and-forget, so
+  // the broker may still be unlinking its socket while rmSync walks the
+  // directory — on Linux that surfaces as ENOTEMPTY (CI, ubuntu). `force`
+  // alone does not retry that class; `removeSandbox` waits the writer out.
+  return { dir, cleanup: () => removeSandbox(dir) };
 }
 
 /** Wait for a predicate, polling — the honest shape for "a process did a thing". */

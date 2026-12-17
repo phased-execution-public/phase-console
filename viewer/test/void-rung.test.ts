@@ -38,7 +38,7 @@ const { Service } = await import('../server/service.ts');
 const { journalFile, loadRun, newRun, phaseRecord, saveRun } = await import('../server/runner/state.ts');
 const { Runner } = await import('../server/runner/runner.ts');
 const {
-  countedRungs, triedRungKeys, rungWasWithdrawn,
+  countedRungs, triedRungKeys, rungWasWithdrawn, RUNG_WITHDRAWN_NOTE, SESSIONLESS_RUNG_VEHICLES,
 } = await import('../shared/ladder-model.js');
 const { RUNG_OUTCOMES, SETTLED_RUNG_OUTCOMES } = await import('../shared/run-lifecycle.js');
 const { FIXTURE_DIR } = await import('./journal-fixture.ts');
@@ -163,19 +163,23 @@ test('VR-2: `withdrawn` is a rung outcome, and a settled one', () => {
     'it has finished — it just finished without an opinion');
 });
 
-test('VR-2: the void predicate is "pending, with no attempt after the rung"', () => {
-  const rung = { at: '2026-09-20T14:46:41.219Z' };
-
-  assert.equal(rungWasWithdrawn({ status: 'pending' }, rung), true,
-    'no attemptStartedAt at all — the lane never spawned');
-  assert.equal(rungWasWithdrawn({ status: 'pending', attemptStartedAt: '2026-09-20T09:00:00.000Z' }, rung), true,
-    'an attempt from BEFORE the rung is a previous lane, not this one');
-
-  assert.equal(rungWasWithdrawn({ status: 'pending', attemptStartedAt: '2026-09-20T14:47:00.000Z' }, rung), false,
-    'an attempt after the rung DID board — the rung was tried');
-  assert.equal(rungWasWithdrawn({ status: 'failed' }, rung), false, 'a record that moved is evidence');
-  assert.equal(rungWasWithdrawn({ status: 'done' }, rung), false);
+test('VR-2: the void predicate is "no attempt began after the rung opened", whatever the record reads (#553)', () => {
+  const rung = { at: '2026-09-20T14:46:41.219Z', rung: 'unblock-session' };
+  for (const status of ['pending', 'gated', 'parked', 'interrupted', 'waiting']) {
+    assert.equal(rungWasWithdrawn({ status }, rung), true,
+      `${status}: no attemptStartedAt at all — the lane never spawned`);
+    assert.equal(rungWasWithdrawn({ status, attemptStartedAt: '2026-09-20T09:00:00.000Z' }, rung), true,
+      `${status}: an attempt from BEFORE the rung is a previous lane, not this one`);
+    assert.equal(rungWasWithdrawn({ status, attemptStartedAt: '2026-09-20T14:47:00.000Z' }, rung), false,
+      `${status}: an attempt after the rung DID board — the rung was tried`);
+  }
   assert.equal(rungWasWithdrawn(undefined, rung), false);
+  // A rung whose turn is no session — a park, a clock, a card — keeps #16's
+  // rule: only a record still `pending` proves it never had one.
+  for (const vehicle of SESSIONLESS_RUNG_VEHICLES) {
+    assert.equal(rungWasWithdrawn({ status: 'pending' }, { at: rung.at, rung: vehicle }), true, `${vehicle} over pending`);
+    assert.equal(rungWasWithdrawn({ status: 'waiting' }, { at: rung.at, rung: vehicle }), false, `${vehicle} over waiting`);
+  }
 });
 
 test('VR-2: countedRungs and triedRungKeys ignore a withdrawn record', () => {
@@ -307,4 +311,79 @@ test('VR-4: a stale never-started errand over a ready phase is cleared, and the 
     assert.deepEqual(drive.retried, [2],
       'a bare Retry boarded it first time — so can the heal pass');
   } finally { cleanup(); }
+});
+
+/* ------------------------------------------------------------------ *
+ * VR-5 — #553: the record's word is not the evidence
+ * ------------------------------------------------------------------ */
+
+/**
+ * The measured run (#553, hub 4123, 2026-12-04, run 8956bbb65f8c): phase 1's
+ * `unblock-session` rung queued behind a hand session's lease; the console's
+ * restart withdrew the queue entry, the boot's gate read died and parked the
+ * phase `gated`, and the heal sweep scored the rung `failed` on merit — "the
+ * record reads gated", `costUsd: 0`, no session — spending the situation's
+ * table and filing an errand over a remedy that never had a turn.
+ */
+const NEVER_RAN = ['gated', 'parked', 'interrupted', 'pending'] as const;
+
+function neverRanRun(root: string, status: string): RunState {
+  const state = newRun({ slug: 'alpha', root, autoRecover: true });
+  state.status = 'parked';
+  state.halt = { at: '2026-12-04T00:13:16.717Z', reason: 'nothing is ready to run', kind: 'nothing-ready' } as never;
+  state.phases['1'] = { ...phaseRecord(state, 1), status: 'done' } as never;
+  state.phases['2'] = {
+    ...phaseRecord(state, 2), status, attempts: 1, attemptStartedAt: '2026-12-03T22:00:00.000Z',
+    ...(status === 'gated' ? { gate: { clear: false, kind: 'unreadable', detail: 'phase-graph.sh --gate-status died with exit 139' } } : {}),
+  } as never;
+  state.recoveries = {
+    2: {
+      attempts: 1, lastAt: '2026-12-04T00:09:17.915Z',
+      rungs: [{ situation: 'blocked-declared:unknown', rung: 'unblock-session', at: '2026-12-04T00:09:17.915Z', outcome: 'running' }],
+    },
+  } as never;
+  saveRun(state);
+  return state;
+}
+
+test('VR-5 (#553): the heal sweep settles a never-run rung `withdrawn` whether the record reads pending, gated, parked or interrupted', async () => {
+  for (const status of NEVER_RAN) {
+    const { root, cleanup } = scratch();
+    try {
+      const svc = service(root);
+      stubDrive(svc);
+      const run = neverRanRun(root, status);
+      await svc.maybeAutoRecover('alpha');
+      const disk = loadRun(root, 'alpha', run.id, null)!;
+      const rung = disk.recoveries!['2']!.rungs![0]!;
+      assert.equal(rung.outcome, 'withdrawn', `${status}: got ${rung.outcome} (${rung.note ?? 'no note'})`);
+      assert.equal(rung.note, RUNG_WITHDRAWN_NOTE, `${status}: the door says what the evidence is`);
+      assert.equal(rung.costUsd ?? 0, 0);
+      assert.ok(!journalled(root, run.id, 'phase.rung-settled').some((line) => line.outcome === 'failed'),
+        `${status}: never scored failed`);
+    } finally { cleanup(); }
+  }
+});
+
+test('VR-5 (#553): the runner door settles it `withdrawn` too, whatever the record reads', () => {
+  for (const status of NEVER_RAN) {
+    const instance = new Runner({ scriptsDir: SCRIPTS, spawn: async () => { throw new Error('never spawned'); } } as never);
+    const state = newRun({ slug: 'alpha', root: '/tmp/none', autoRecover: true });
+    state.phases['2'] = { ...phaseRecord(state, 2), status, attemptStartedAt: '2026-12-03T22:00:00.000Z' } as never;
+    Object.assign(state, {
+      recoveries: {
+        2: {
+          attempts: 1, lastAt: '2026-12-04T00:09:17.915Z',
+          rungs: [{ situation: 'blocked-declared:unknown', rung: 'unblock-session', at: '2026-12-04T00:09:17.915Z', outcome: 'running' }],
+        },
+      },
+    });
+    (instance as never as Record<string, unknown>).state = state;
+    (instance as never as Record<string, unknown> as {
+      settleRungsAfterAttempt: (phase: number, since: string) => void;
+    }).settleRungsAfterAttempt(2, '2026-12-04T00:12:16.535Z');
+    const rung = state.recoveries!['2']!.rungs![0]!;
+    assert.equal(rung.outcome, 'withdrawn', `${status}: got ${rung.outcome ?? 'still open'}`);
+    assert.equal(rung.note, RUNG_WITHDRAWN_NOTE);
+  }
 });

@@ -27,6 +27,7 @@ import { join } from 'node:path';
 
 import type { WatchState } from '../server/watch-refs.ts';
 import type { RunState } from '../server/runner/state.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
@@ -123,7 +124,7 @@ test('DP-3: the script hears the console refuse its ref and exits 2 with the rea
     const file = join(runDir(root, 'demo'), 'run-abc123-p4-outcome.json');
     mkdirSync(runDir(root, 'demo'), { recursive: true });
     const out = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
-      execFile('bash', [SCRIPT, 'demo', '4', 'waiting-external', '--wait-minutes', '30', '--watch', PUSH], {
+      execFile(vettedBash(), [SCRIPT, 'demo', '4', 'waiting-external', '--wait-minutes', '30', '--watch', PUSH], {
         encoding: 'utf8', timeout: 60_000,
         env: {
           ...process.env, DOCS_ROOT: root, PE_OUTCOME_FILE: file, PHASE_OUTCOME_PROBE: '1',

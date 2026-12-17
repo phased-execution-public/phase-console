@@ -172,7 +172,21 @@ export function useStepVerbs(view: HumanStepView) {
   function snooze(minutes = 60) {
     if (!id) return;
     void run('snooze', () => api.humanStepSnooze(id, minutes)).then((got) => {
-      if (got?.snoozed) toast(`No reminder before ${hourMinute(got.snoozed.until)}.`, 'ok');
+      // The server's sentence says where it went, and what a cap cut the ask to (#561).
+      if (got?.snoozed)
+        toast(
+          got.sentence ?? `No reminder before ${hourMinute(got.snoozed.until)}.`,
+          'ok',
+          got.snoozed.capped ? 8000 : undefined,
+        );
+    });
+  }
+
+  /** *Hold until…* a ref, or — `null` — *Take it back now* (steady-console phase 25, N-27). */
+  function hold(until: string | null) {
+    if (!id) return;
+    void run('snooze', () => api.humanStepHold(id, until)).then((got) => {
+      if (got?.sentence) toast(got.sentence, 'ok');
     });
   }
 
@@ -192,6 +206,7 @@ export function useStepVerbs(view: HumanStepView) {
     openOnMachine,
     check,
     snooze,
+    hold,
     cannot,
     closeTerminal: () => setTicket(null),
     cancelConfirm: () => setConfirm(null),

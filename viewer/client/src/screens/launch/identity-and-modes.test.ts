@@ -11,7 +11,8 @@
 import { describe, expect, it } from 'vitest';
 import type { AccountView, PhaseView } from '@/data/api';
 import { phaseModeSource } from './per-phase';
-import { accountOption, offeredAccounts, sameLogin } from './sections';
+import { sameLogin } from '@shared/account-standing.js';
+import { accountOption, offeredAccounts } from './sections';
 
 const machine = {
   id: 'default',

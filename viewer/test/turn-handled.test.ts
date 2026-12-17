@@ -16,6 +16,9 @@
  *         and `GET /api/turn` carries the newest rows and the count since the last look;
  *   HD-6  a session writes a file of its own, read as `session` whatever a line
  *         claims — never a console source, a fold, or a console row's count.
+ *   HD-7  a ledger that grew is read from its last whole line onward, one that did
+ *         not move not at all, a rotated one whole; the fold equals a whole read
+ *         (steady-console phase 6, N-56).
  *   (turn-by-turn phase 7: `run.superseded` is the console's own close, under HD-2.)
  */
 
@@ -24,12 +27,14 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { HANDLED_SOURCES, HANDLED_LINK_KINDS } from '../shared/turn-model.js';
 import { harness, call, SLUG, INSTANCE_STATE_DIR } from './turn-harness.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
+import { readBytes, readCounts, resetReadCounts } from '../server/read-meter.ts';
 
 const { HandledLedger, handledOfJournal, parseHandledLink, HANDLED_EVENTS, HANDLED_FILE, HANDLED_SESSION_FILE } = await import('../server/turn/handled.ts');
 const { Journal } = await import('../server/runner/journal.ts');
@@ -96,7 +101,7 @@ test('HD-2: each source is read off its own journal line, linked to it; a person
 
 test('HD-3: a session\'s phase-outcome.sh handled row reads beside the console\'s — and a link is held to its four kinds', () => {
   const file = scratch();
-  execFileSync('bash', [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'alpha', '3', 'handled', '--what', 'Rebased the run branch myself',
+  execFileSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'alpha', '3', 'handled', '--what', 'Rebased the run branch myself',
     '--note', 'the policy allows git rebase', '--link', 'commit:abc1234', '--link', 'https://github.com/o/r/pull/7', '--link', 'journal:alpha/r1#12'], {
     env: { ...process.env, PE_HANDLED_FILE: join(dirname(file), HANDLED_SESSION_FILE), PE_NOW: '2026-10-07T10:00:00Z', PE_SESSION_ID: '', CLAUDE_CODE_SESSION_ID: '' },
     stdio: 'pipe',
@@ -207,4 +212,48 @@ test('HD-5: a run\'s journal line reaches the console\'s handled log, and GET /a
   } finally {
     h.cleanup();
   }
+});
+
+test('HD-7: a ledger that grew is read from its last whole line onward, one that did not move not at all, a rotated one whole — and the fold equals a whole read (steady-console phase 6, N-56)', () => {
+  const file = scratch();
+  const ledger = new HandledLedger(file);
+  for (let i = 1; i <= 400; i += 1) ledger.record(handledOfJournal(autoGrant(i, `Bash(rule-${i % 40}:*)`, 1 + (i % 5)))!);
+  ledger.rows();
+
+  // Nothing moved: nothing read, and the same frozen answer.
+  resetReadCounts();
+  const held = ledger.rows();
+  assert.equal(readCounts().handled, 0, 'a ledger that did not move is not read');
+  assert.equal(ledger.rows(), held);
+  assert.ok(Object.isFrozen(held) && Object.isFrozen(held[0]) && Object.isFrozen(held[0]!.links), 'what every caller shares is frozen');
+
+  // It grew by one line: that line is what is read.
+  const before = statSync(file).size;
+  ledger.record(handledOfJournal(autoGrant(401, 'Bash(rule-1:*)', 2))!);
+  const growth = statSync(file).size - before;
+  resetReadCounts();
+  const grown = ledger.rows();
+  assert.equal(readBytes().handled, growth, `read ${readBytes().handled} bytes of a ${statSync(file).size}-byte ledger that grew by ${growth}`);
+  assert.deepEqual(grown, new HandledLedger(file).rows(), 'the fold equals a whole read');
+
+  // A line still being written is not folded; once it ends it is read from its start.
+  const other = scratch();
+  new HandledLedger(other).record({ source: 'session', slug: 'alpha', phase: 3, what: 'Torn, then whole' });
+  const line = readFileSync(other, 'utf8').trim();
+  appendFileSync(file, line.slice(0, 20));
+  assert.equal(ledger.rows().length, grown.length, 'half a line is not a row');
+  appendFileSync(file, `${line.slice(20)}\n`);
+  resetReadCounts();
+  const whole = ledger.rows();
+  assert.equal(readBytes().handled, Buffer.byteLength(`${line}\n`), 'the torn line is read again from its start, and nothing before it');
+  assert.equal(whole.length, grown.length + 1);
+  assert.deepEqual(whole, new HandledLedger(file).rows());
+
+  // A rotation: the live file moves to `.1` and a new one starts — both are read whole.
+  renameSync(file, `${file}.1`);
+  ledger.record(handledOfJournal(autoGrant(402, 'Bash(rule-2:*)', 3))!);
+  resetReadCounts();
+  const rotated = ledger.rows();
+  assert.equal(readBytes().handled, statSync(file).size + statSync(`${file}.1`).size, 'a rotation reads both files whole');
+  assert.deepEqual(rotated, new HandledLedger(file).rows());
 });

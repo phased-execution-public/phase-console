@@ -101,6 +101,9 @@ test('RD-2: a journal line wakes a round, debounced; the round\'s own lines wake
   await sleep(60);
   assert.equal(runs, 0, 'the round\'s own lines never wake another round');
   for (let i = 0; i < 5; i += 1) round.poke('phase.tool-denied');
+  // The debounced round is waited for by its count, then 80 ms more for a second one
+  // that should never come — the fixed 80 ms alone can end before it on a loaded machine.
+  for (const until = Date.now() + 10_000; runs < 1 && Date.now() < until;) await sleep(5);
   await sleep(80);
   assert.equal(runs, 1, 'a burst of lines is one round');
   // Asked for during a round: the same promise, and one round after it.
@@ -110,8 +113,9 @@ test('RD-2: a journal line wakes a round, debounced; the round\'s own lines wake
   await first;
   // The round after it is waited for by its count, not a fixed sleep: under
   // load a 30 ms window read 2 (control-tower phase 142's free-tree run). A
-  // round that never comes still fails, at the bound; a fourth still shows.
-  for (const until = Date.now() + 2_000; runs < 3 && Date.now() < until;) await sleep(5);
+  // round that never comes still fails, at the bound; a fourth still shows. The bound
+  // was 2 s until a suite run at load ~50 read 2 there (2026-12-07).
+  for (const until = Date.now() + 10_000; runs < 3 && Date.now() < until;) await sleep(5);
   await sleep(30);
   assert.equal(runs, 3, 'the round, and ONE more for what was asked during it');
   round.stop();

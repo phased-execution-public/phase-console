@@ -1,0 +1,64 @@
+
+ RUN  v4.1.10 /work/shop
+
+ ❯ broken.test.ts (0 test)
+ ❯ cart.test.ts (3 tests | 2 failed) 4ms
+     × adds two items 3ms
+       × applies a coupon 1ms
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  broken.test.ts [ broken.test.ts ]
+Error: Cannot find module './does-not-exist' imported from /work/shop/broken.test.ts
+ ❯ broken.test.ts:1:1
+      1| import { thing } from './does-not-exist';
+       | ^
+      2| import { test } from 'vitest';
+      3| test('never runs', () => { thing(); });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯
+
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  cart.test.ts > cart > adds two items
+AssertionError: expected 2 to be 3 // Object.is equality
+
+- Expected
++ Received
+
+- 3
++ 2
+
+ ❯ cart.test.ts:3:48
+      1| import { describe, expect, test } from 'vitest';
+      2| describe('cart', () => {
+      3|   test('adds two items', () => { expect(1 + 1).toBe(3); });
+       |                                                ^
+      4|   test('keeps the total', () => { expect(2).toBe(2); });
+      5|   describe('discounts', () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯
+
+ FAIL  cart.test.ts > cart > discounts > applies a coupon
+AssertionError: expected 'a' to be 'b' // Object.is equality
+
+Expected: "b"
+Received: "a"
+
+ ❯ cart.test.ts:6:50
+      4|   test('keeps the total', () => { expect(2).toBe(2); });
+      5|   describe('discounts', () => {
+      6|     test('applies a coupon', () => { expect('a').toBe('b'); });
+       |                                                  ^
+      7|   });
+      8| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯
+
+
+ Test Files  2 failed (2)
+      Tests  2 failed | 1 passed (3)
+   Start at  04:57:39
+   Duration  98ms (transform 30ms, setup 0ms, import 21ms, tests 4ms, environment 0ms)
+

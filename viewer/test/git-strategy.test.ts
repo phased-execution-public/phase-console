@@ -64,6 +64,7 @@ const { SHARED_CHECKOUT_TOKEN } = await import('../shared/scope.js');
 const { runDir, consoleRunsDir, readStoredRun } = await import('../server/runner/state.ts');
 const { ensureIntegration, isRegistered, laneNames, worktreeHome } = await import('../server/runner/worktree.ts');
 const { printedCommits } = await import('../server/runner/scope-drift.ts');
+const { consoleFilesBlock } = await import('../server/runner/runner-core.ts');
 import type { LockView } from '../server/runner/scheduler.ts';
 import type { StreamEvent } from '../server/runner/spawn.ts';
 import type { SpawnFn, SpawnOutcome, SpawnRequest } from '../server/runner/spawn.ts';
@@ -255,15 +256,23 @@ async function driveOn(
   return driver;
 }
 
-test.after(() => rmSync(STATE_HOME, { recursive: true, force: true }));
+test.after(() => rmSync(STATE_HOME, { recursive: true, force: true }));const { journalFile } = await import('../server/runner/run-paths.ts');
+const { SKILL_DIR } = await import('../server/config.ts');
+const { Service } = await import('../server/service.ts');
+const { GitStrategyRefusal } = await import('../server/prelude.ts');
 
-test('a default-branch run composes the prompt it always composed — not one byte more', async () => {
+
+
+test('a default-branch run composes no git strategy — only the console\'s files and the git-config rule ride along', async () => {
   const r = stubbedPlan();
   try {
     const prompts = await promptsFor(r, { onlyPhases: [1], skills: ['graph-tool'] });
     assert.doesNotMatch(prompts[0]!, /Git strategy/);
     assert.doesNotMatch(prompts[0]!, /pe\/demo/);
     assert.doesNotMatch(prompts[0]!, /worktree/i);
+    // steady-console phase 22 (N-52, #460): the one block every boot prompt
+    // carries, whatever the git mode — byte for byte the composer's.
+    assert.ok(prompts[0]!.includes(consoleFilesBlock('demo')), 'the console files block rides a default-branch boot too');
   } finally { r.cleanup(); }
 });
 
@@ -302,7 +311,7 @@ test('a new-branch run states the branch rule between the plan and the directive
     assert.ok(boot >= 0 && boot < git, 'the plan speaks first');
     assert.ok(git < directive, 'the directive keeps the last word');
     // A scoped run is not the plan finishing, so no PR is asked for.
-    assert.doesNotMatch(text, /pull request/i);
+    assert.doesNotMatch(text, /Opening the pull request|gh pr create/);
     // And nothing about sharing: nobody else is here.
     assert.doesNotMatch(text, /worktree/i);
   } finally { r.cleanup(); }
@@ -365,8 +374,10 @@ test('a cross-run holder in a shared repository warns and offers the QUEUE — n
 test('the PR block lands on the last phase and only there', async () => {
   const r = stubbedPlan();
   try {
+    // A plan that lands by integration and allows the run branch's push — the
+    // two facts N-19 asks before the block is written.
     const prompts = await promptsFor(r, { gitMode: 'new-branch' },
-      { planTitle: () => 'Demo: the whole feature' });
+      { planTitle: () => 'Demo: the whole feature', planLand: () => 'integrate', pushAllowed: () => true });
     assert.equal(prompts.length, 2, 'the stub plan has two phases and both ran');
     assert.doesNotMatch(prompts[0]!, /pull request/i, 'phase 1 is not the last — phase 2 is not done');
     assert.match(prompts[1]!, /Opening the pull request — this is the plan's LAST remaining phase/);
@@ -381,7 +392,7 @@ test('openPr: false keeps the branch and drops the PR ask', async () => {
   try {
     const prompts = await promptsFor(r, { gitMode: 'new-branch', openPr: false });
     assert.match(prompts[1]!, /ONE plan-wide branch/);
-    assert.doesNotMatch(prompts[1]!, /pull request/i);
+    assert.doesNotMatch(prompts[1]!, /Opening the pull request|gh pr create/);
   } finally { r.cleanup(); }
 });
 
@@ -392,7 +403,85 @@ test('a scoped run finishing the board\'s last open phase still opens no PR', as
     // is done and this is the sole lane — but the run was never the plan.
     writeFileSync(join(r.state, 'done'), '2\n');
     const prompts = await promptsFor(r, { onlyPhases: [1], gitMode: 'new-branch' });
-    assert.doesNotMatch(prompts[0]!, /pull request/i);
+    assert.doesNotMatch(prompts[0]!, /Opening the pull request|gh pr create/);
+  } finally { r.cleanup(); }
+});
+
+/* ------------------------------------------------------------------ *
+ * steady-console phase 22 — the boot prompt tells the truth about landing
+ * (N-19) and names the console's own files (N-52, #460).
+ * ------------------------------------------------------------------ */
+
+/** The plan's `permission.destructive` row, allowing exactly the run branch's push. */
+const pushesRunBranch = (_state: unknown, _phase: number, command: string): boolean => command === 'git push origin pe/demo';
+
+test('N-19: the final phase of a `Landing: hold` plan that allows the push is told to push the run branch and open no PR', async () => {
+  const r = stubbedPlan();
+  try {
+    // `openPr: true` is the launch's word; it never overrides `Landing: hold`.
+    const prompts = await promptsFor(r, { gitMode: 'new-branch', openPr: true },
+      { planLand: () => 'hold', pushAllowed: pushesRunBranch });
+    assert.equal(prompts.length, 2);
+    const last = prompts[1]!;
+    assert.match(last, /Landing is `hold`: nothing moves `pe\/demo` onto/);
+    assert.match(last, /- Push `pe\/demo` with `git push origin pe\/demo` after each commit — that\s+one command, alone — and open no pull request\./);
+    assert.doesNotMatch(last, /gh pr create/, 'the prompt holds no `gh pr create`');
+    assert.doesNotMatch(last, /Opening the pull request|git push -u/);
+    // Every phase of a hold run commits on the run branch, so each is told the same.
+    assert.match(prompts[0]!, /Push `pe\/demo` with `git push origin pe\/demo` after each commit/);
+  } finally { r.cleanup(); }
+});
+
+test('N-19: under `hold` with the push denied, the session is told neither to push nor to open a PR', async () => {
+  const r = stubbedPlan();
+  try {
+    const prompts = await promptsFor(r, { gitMode: 'new-branch', openPr: true },
+      { planLand: () => 'hold', pushAllowed: () => false });
+    const last = prompts[1]!;
+    assert.match(last, /- Do not push `pe\/demo`, and open no pull request: the plan's\s+`permission\.destructive` row does not allow `git push origin pe\/demo`\./);
+    assert.doesNotMatch(last, /gh pr create|git push -u|Opening the pull request|Push `pe\/demo` with/);
+  } finally { r.cleanup(); }
+});
+
+test('N-19: a plan that does not hold but denies the push gets no PR block either', async () => {
+  const r = stubbedPlan();
+  try {
+    const prompts = await promptsFor(r, { gitMode: 'new-branch' }, { planLand: () => 'integrate' });
+    assert.doesNotMatch(prompts[1]!, /Opening the pull request|gh pr create|git push -u/);
+    assert.doesNotMatch(prompts[1]!, /Landing is `hold`/);
+  } finally { r.cleanup(); }
+});
+
+test('N-19: a `Landing: pr` plan that allows the push keeps the PR block', async () => {
+  const r = stubbedPlan();
+  try {
+    const prompts = await promptsFor(r, { gitMode: 'new-branch' }, { planLand: () => 'pr', pushAllowed: pushesRunBranch });
+    const last = prompts[1]!;
+    assert.doesNotMatch(last, /Landing is `hold`|open no pull request/);
+    let runBranchBlock = true;
+    if (runBranchBlock) {
+      assert.match(last, /Opening the pull request — this is the plan's LAST remaining phase/);
+      assert.match(last, /git push -u origin pe\/demo/);
+    } else {
+      assert.doesNotMatch(last, /Opening the pull request/);
+    }
+  } finally { r.cleanup(); }
+});
+
+test('N-52 + #460: a new-branch boot carries the console files block — the files by path, and never a `git config` that writes', async () => {
+  const r = stubbedPlan();
+  try {
+    const prompts = await promptsFor(r, { onlyPhases: [1], gitMode: 'new-branch' });
+    const text = prompts[0]!;
+    assert.ok(text.includes(consoleFilesBlock('demo')));
+    assert.match(text, /docs\/handoffs\/demo\/\.locks\/ — every phase's lock; a modified lock file is\s+the console's lease refresh/);
+    assert.match(text, /docs\/handoffs\/demo\/gate-status\.md — a Gate press/);
+    assert.match(text, /docs\/handoffs\/demo\/landing\.md — a landing record/);
+    assert.match(text, /None of them is another session's work/);
+    assert.match(text, /Never run a `git config` that writes, at any scope/);
+    assert.match(text, /GIT_SSH_COMMAND='ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=60' git -C <repo> push origin <branch>/);
+    // After the git strategy, before the skill directive's last word.
+    assert.ok(text.indexOf('Git strategy') < text.indexOf("The console's own files"));
   } finally { r.cleanup(); }
 });
 
@@ -3177,10 +3266,10 @@ test('P7 — the run branch is cut from the base the PLAN names, and the prompt 
  * control-tower phase 11 (#18) — the plan's git lines are answered at launch
  * ------------------------------------------------------------------ */
 
-const { journalFile } = await import('../server/runner/run-paths.ts');
-const { SKILL_DIR } = await import('../server/config.ts');
-const { Service } = await import('../server/service.ts');
-const { GitStrategyRefusal } = await import('../server/prelude.ts');
+
+
+
+
 
 const BRANCH_LINE = {
   kind: 'branch', plan: 'feature/checkout', honourable: false,

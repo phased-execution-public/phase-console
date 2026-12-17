@@ -312,6 +312,11 @@ Settings ▸ Permissions ▸ **Owner keys** افزوده می‌شوند. از �
 روی *Last hour*، *6 h*، *24 h* یا *All*. Sessions ▸ Locks هم یک نقشه دارد
 (<span dir="ltr">`#/sessions/locks?view=map`</span>): هر ادعا روی مدتِ اجاره‌اش، ادعای منقضی هاشورخورده، و فازی که منتظرِ
 آن است با ◌. Settings ▸ Appearance ▸ **Palette** ظاهرِ ۶.x، `departures`، را کنارِ `quiet`ِ ۷.۰ برمی‌گرداند.
+طرحی که روی این کنسول نمی‌خواهید مخفی می‌شود — *Hide from this console* روی ردیفش — و نوارِ ابزارِ طرح‌ها
+*N hidden* را با **Unhide** نشان می‌دهد؛ مخفی‌کردن یک ترجیح است، هرگز یک حذف.
+
+نشستی که همه‌ی ابزارهایش فقط می‌خوانند فقط‌خواندنی می‌رود (<span dir="ltr">`PE_READ_ONLY`</span>): هیچ قفلی
+نگه نمی‌دارد، پشتِ هیچ‌چیز صف نمی‌بندد، و هرگز تداخلِ scope نمی‌سازد.
 
 **وقتی خطِ قرمز مالِ فاز نیست.** روی کارتِ راستی‌آزماییِ نمای اجرا، **Waive this line** و بعد **Waive it for phase N**
 با یک دلیل، آن فاز را از اجرای همان یک خط بازمی‌دارد — به‌صورتِ یک ruling روی دفترِ طرح ثبت و زیرِ *Waived by the
@@ -332,6 +337,22 @@ operator* فهرست می‌شود. خطی که منتظرِ جایی در بو�
 <span dir="ltr">`run tail <slug> <N>`</span> و <span dir="ltr">`run explain <slug> <N>`</span> بقیه را
 می‌خوانند، و `explain` اول خلاصهٔ گزارشِ فاز را چاپ می‌کند. `phase-console doctor` پروسه‌های کنسولی را که
 ریشهٔ نصبشان دیگر وجود ندارد فهرست می‌کند، و `doctor --stop-strays` دقیقاً همان‌ها را متوقف می‌کند.
+
+**یک دروازه را می‌شود واگذار کرد، برای یک طرح و مدتی.** <span dir="ltr">`gate-approve.sh <slug> --delegate
+<who> --expires <ISO|Nd>`</span> می‌گذارد کسی که نامش را می‌برید دروازه‌های دستیِ یک طرح را تأیید کند و به
+کارت‌هایش جواب بدهد — <span dir="ltr">`--phases`</span>، <span dir="ltr">`--class`</span> و
+<span dir="ltr">`--covers`</span> تنگش می‌کنند — حداکثر ۳۰ روز؛ فشارِ واگذارنده
+<span dir="ltr">`Door: delegated:<id>`</span> را ثبت می‌کند و جوابِ کارتی که واگذار شده *Allow once* یا
+*Deny* است، هرگز یک قانونِ به‌خاطرسپردنی. Settings ▸ Permissions ▸ **Delegations** فهرست و باطلش می‌کند، و
+<span dir="ltr">`docs/handoffs/<slug>/gate-delegations.md`</span> دفترِ آن است.
+
+**کارِ درازِ یک نشست، از بودجهٔ یک‌جای ماشین.** <span dir="ltr">`scripts/phase-job.sh run [--heavy]
+--sentinel <f> [--log <f>] -- <command…>`</span> کاری شروع می‌کند که کنسول می‌بیندش: وقتی کار سنگین است
+صندلیِ سنگینِ ماشین را می‌گیرد، <span dir="ltr">`job`</span>، <span dir="ltr">`pid`</span>،
+<span dir="ltr">`sentinel`</span> و <span dir="ltr">`log`</span> را چاپ می‌کند و همان لحظه با ۰ خارج
+می‌شود — فایلِ sentinel وقتی دستور تمام شود کدِ خروج را نگه می‌دارد. فازی که باید منتظرِ کارِ خودش
+بماند <span dir="ltr">`waiting-external --watch cmd:"test -f <file>"`</span> اعلام می‌کند و نوبتش را تمام
+می‌کند؛ کنسول فاز را روی آن watch پارک می‌کند و وقتی sentinel بیاید همان نشست را از سر می‌گیرد.
 
 ## چیزها کجا زندگی می‌کنند (دو جا)
 

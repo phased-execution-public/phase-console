@@ -5,15 +5,43 @@
  */
 
 import { useCallback, useMemo, useState } from 'react';
-import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { plural } from '@/lib/format';
 import { toast } from '@/ui/toast';
 import { api, type LockFilter, type PlanDetail } from './api';
 import { keys } from './keys';
 import { press } from './press';
 
-export function usePlans(enabled = true) {
-  return useQuery({ queryKey: keys.plans(), queryFn: api.plans, enabled });
+export function usePlans(enabled = true, hidden = false) {
+  // `hidden` brings the plans this console hides too, each marked `hidden: true` —
+  // the Plans page's read, so its toolbar can say *N hidden* and list them with
+  // *Unhide* (steady-console phase 7, N-33, #611). Every other reader of the list
+  // leaves a hidden plan out.
+  return useQuery({
+    queryKey: hidden ? keys.plansWithHidden() : keys.plans(),
+    queryFn: () => api.plans(hidden),
+    enabled,
+  });
+}
+
+/**
+ * Hide a plan from this console, or show it again. A display choice kept in
+ * the console's preferences — never a change to the plan's files — and the
+ * server refuses (409) to hide a plan with a live run. The lists, the inbox
+ * and the totals are read again either way.
+ */
+export function usePlanVisibility() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ slug, hidden }: { slug: string; hidden: boolean }) => api.planVisibility(slug, hidden),
+    // The server's own sentence — a plan with a run in progress is refused, and says so.
+    onError: (error) => toast(error instanceof Error ? error.message : String(error), 'error'),
+    onSettled: () => {
+      for (const queryKey of [keys.plans(), keys.stats(), keys.inbox()]) {
+        void client.invalidateQueries({ queryKey });
+      }
+    },
+  });
 }
 
 /**

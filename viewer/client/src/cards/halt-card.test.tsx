@@ -36,6 +36,7 @@ const api = vi.hoisted(() => ({
   runRecover: vi.fn(async () => ({ outcome: 'resumed', detail: 'ok', steps: [], run: null })),
   runMcpContinue: vi.fn(async () => ({ run: null })),
   runHold: vi.fn(async () => ({ run: null })),
+  queueAct: vi.fn(async () => ({ ok: true, changed: true })),
 }));
 vi.mock('@/data/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/data/api')>();
@@ -458,6 +459,38 @@ describe('a nothing-ready card lists its holders, each with its own single actio
     await waitFor(() => expect(api.runRetry).toHaveBeenCalledWith('held', 5));
   });
 
+  it("a withdrawn phase's holder presses the queue's requeue, never Retry (#483)", async () => {
+    mount(
+      <HaltCard
+        run={run({
+          slug: 'atlases',
+          status: 'parked',
+          halt: h(
+            'nothing-ready',
+            'nothing left to run on its own — phase 2 is withdrawn from the queue since 2026-10-28 22:26Z by script.',
+            undefined,
+            {
+              holders: [
+                {
+                  phase: 2,
+                  kind: 'withdrawn',
+                  verb: 'requeue',
+                  why: 'phase 2 is withdrawn from the queue since 2026-10-28 22:26Z by script',
+                },
+              ],
+            },
+          ),
+        })}
+      />,
+    );
+    const [row] = screen.getAllByTestId('halt-holder');
+    expect(row!.getAttribute('data-holder-kind')).toBe('withdrawn');
+    expect(within(row!).getByText('Withdrawn')).toBeTruthy();
+    fireEvent.click(within(row!).getByText('Re-queue it'));
+    await waitFor(() => expect(api.queueAct).toHaveBeenCalledWith('requeue', { slug: 'atlases', phase: 2 }));
+    expect(api.runRetry).not.toHaveBeenCalledWith('atlases', 2);
+  });
+
   it('#150 ask 4: a cross-plan gate names the blocker behind the blocker, with phases left and ETA', () => {
     const chained = [
       {
@@ -615,6 +648,26 @@ describe('the cards that had no criterion, each through the family (criterion 8)
         ),
     },
     {
+      name: 'the API’s own sentence beside the kind it returned',
+      issue: '#455',
+      stopped: run({
+        slug: 'signin',
+        halt: h('credential-refused', 'refused', undefined, {
+          evidence: {
+            source: 'api',
+            matched: 'oauth_org_not_allowed',
+            said: 'The plan could not be billed.',
+            phase: 3,
+            slug: 'signin',
+          },
+        }),
+      }),
+      expect: (card) =>
+        expect(within(card).getByTestId('halt-evidence').textContent).toBe(
+          'The API returned “oauth_org_not_allowed” — signin, phase 3. It said: “The plan could not be billed.”',
+        ),
+    },
+    {
       name: 'the same block charged once is that block',
       issue: '#42 (phase 87)',
       stopped: run({
@@ -668,6 +721,45 @@ describe('the cards that had no criterion, each through the family (criterion 8)
     await waitFor(() =>
       expect(api.runPlanDecision).toHaveBeenCalledWith('decide', { phase: 2, decision: 'approve' }),
     );
+  });
+
+  it('#664 — a waiting card names the boot hold while it stands, in the hold’s own words', () => {
+    const waiting = () =>
+      run({
+        slug: 'held',
+        status: 'paused',
+        halt: h('waiting-external', 'phase 6 waits on its CI run', 6),
+        phases: {
+          '6': { phase: 6, status: 'waiting', attempts: 1, costUsd: 0, watch: ['gh:acme/app#run/1'] },
+        },
+      } as never);
+    const words = 'No declared watch is asked while it stands: a waiting phase wakes only on its own clock.';
+    const first = mount(<HaltCard run={waiting()} />);
+    fireEvent.click(screen.getByTestId('halt-details-toggle'));
+    expect(screen.getByTestId('halt-watch')).toBeTruthy();
+    expect(screen.queryByTestId('halt-watch-boot-hold')).toBeNull();
+    first.unmount();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    client.setQueryData(keys.state(), {
+      allowRun: true,
+      root: { ok: true, path: '/repo' },
+      bootHold: {
+        kind: 'autostart-off',
+        at: '2026-12-08T00:00:00.000Z',
+        by: 'fleet.json',
+        why: 'autostart: false',
+        watches: words,
+      },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <HaltCard run={waiting()} />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId('halt-details-toggle'));
+    expect(screen.getByTestId('halt-watch-boot-hold').textContent).toContain(words);
   });
 
   it('#20 — the crash-loop card is the family’s, with its one recovery', async () => {

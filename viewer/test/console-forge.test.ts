@@ -503,7 +503,14 @@ test('OD-5: every call of an authority method in the router is reached by an AUT
   const fill = (path: string) => path.replace(/:([a-z]+)/g, (_, name: string) => (name === 'phase' ? '3' : 'demo'));
   // What each row's route needs in its body to reach its press — one entry per row, so a new row needs one too.
   const probes: Record<string, { path?: string; body: Record<string, unknown> }[]> = {
-    'answer-card': [{ body: { decision: 'allow' } }, { path: '/api/approvals/a1/extend', body: { minutes: 5 } }],
+    'answer-card': [
+      { body: { decision: 'allow' } }, { path: '/api/approvals/a1/extend', body: { minutes: 5 } },
+      // A delegate's answer under a grant (steady-console phase 26, N-23).
+      { body: { decision: 'allow', delegation: 'abcdef012345', by: 'a delegate' } },
+    ],
+    // A delegation of a plan's gates (steady-console phase 26, #564): made, and ended.
+    'grant-delegation': [{ body: { delegate: 'ai-session-supervisor', expires: '7d' } }],
+    'revoke-delegation': [{ body: {} }],
     'edit-policy': [{ body: { add: { allow: ['Bash(ls:*)'] } } }],
     'edit-prefs': [{ body: { theme: 'dark' } }],
     'run-settings': [{ body: { maxParallel: 1 } }],
@@ -511,7 +518,11 @@ test('OD-5: every call of an authority method in the router is reached by an AUT
     'answer-run-request': [{ body: { phase: 3, answer: 'approve' } }],
     'approve-plan': [{ body: { phase: 1, decision: 'approve' } }],
     'delegate-step': [{ body: { phase: 1, instruction: 'do it yourself' } }],
-    'waive-verify-line': [{ body: { phase: 3, line: 'npm test', reason: 'the red is the fixture\'s' } }],
+    'waive-verify-line': [
+      { body: { phase: 3, line: 'npm test', reason: 'the red is the fixture\'s' } },
+      // …and taken back (steady-console phase 26).
+      { body: { phase: 3, line: 'npm test', revoke: true } },
+    ],
     'remember-ruling': [{ body: { scope: 'global' } }],
     'approve-gate': [{ body: { approve: true } }],
     'console-write': [{ body: { action: 'gate-approve', slug: 'demo', phase: 3 } }],

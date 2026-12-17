@@ -19,7 +19,8 @@
  *      inventories of what the response carried BEFORE this phase. Every entry
  *      must still be reachable through some documented `include`, and the test
  *      names the group that returns it. Delete a field for real and this fails,
- *      whatever the include set.
+ *      whatever the include set. One key has a route of its own instead, and
+ *      the test reads it there (`BOARD_TEXT_ROUTE`).
  *   2. `include=full` must be the union of every group — so an operator with
  *      `curl`, or a client older than this server, can always get the old shape
  *      back in one request.
@@ -58,16 +59,26 @@ const KB = (value: unknown): number => Buffer.byteLength(JSON.stringify(value) ?
  * ------------------------------------------------------------------ */
 
 /**
+ * Where `boardText` is reached now — a route, not an include (steady-console
+ * phase 6, N-59). The terminal's board is a bash run of its own, 27 s on a
+ * 42-phase plan under `/bin/bash` 3.2 at load ~30, so the detail stopped
+ * waiting for it: the Source fold reads it from this route (`useBoardText`),
+ * and the board projection carries it only once this revision's is read.
+ */
+const BOARD_TEXT_ROUTE = 'GET /api/plans/<slug>/board';
+
+/**
  * Every top-level key `GET /api/plans/<slug>` returned before this phase,
  * captured from a live response, mapped to the include group that returns it
- * now (`''` = still in the board projection, no include needed).
+ * now (`''` = still in the board projection, no include needed;
+ * `BOARD_TEXT_ROUTE` = read at that route, and carried once read).
  *
  * Adding a field to the response means adding it here. That is the point: the
  * inventory is the contract, and a field with no entry is a field nobody has
  * decided the reachability of.
  */
 const PRE_CHANGE_DETAIL_KEYS: Record<string, string> = {
-  summary: '', plan: '', phases: '', route: '', batches: '', boardText: '', lint: '',
+  summary: '', plan: '', phases: '', route: '', batches: '', boardText: BOARD_TEXT_ROUTE, lint: '',
   handoffs: '', index: '', eta: '', cost: '', forecast: '', qa: '', locks: '', git: '',
   memory: 'memory',
 };
@@ -295,6 +306,7 @@ const carried = (phases: readonly Record<string, unknown>[]): Set<string> => {
 
 test('every top-level key the plan detail used to carry is reachable through a documented include', () => {
   for (const [key, group] of Object.entries(PRE_CHANGE_DETAIL_KEYS)) {
+    if (group === BOARD_TEXT_ROUTE) continue; // read at its route by the next test
     if (!group) {
       assert.ok(key in BOARD, `'${key}' claims to be in the board projection and is not`);
       continue;
@@ -309,6 +321,19 @@ test('every top-level key the plan detail used to carry is reachable through a d
       `?include=${group} must return '${key}' — it is the documented way to reach it`,
     );
   }
+});
+
+test('the board text is reachable at its own route, and the board projection carries it once read', async () => {
+  const routed = Object.entries(PRE_CHANGE_DETAIL_KEYS).filter(([, group]) => group === BOARD_TEXT_ROUTE);
+  assert.deepEqual(routed.map(([key]) => key), ['boardText'], 'the board text is the one key with a route of its own');
+  // Both directions, as for an include: absent until read, or the inventory is wrong…
+  assert.ok(!('boardText' in BOARD), `'boardText' is documented at ${BOARD_TEXT_ROUTE} but the detail waited for it`);
+  assert.ok(!('boardText' in FULL), '?include=full does not wait for it either (N-59: the detail never awaits it)');
+  // …and reachable where the inventory says: the route's handler is `Service.boardText`.
+  const text = await SVC.boardText(SLUG);
+  assert.match(text, new RegExp(`^Phase graph — ${SLUG} `, 'm'), `${BOARD_TEXT_ROUTE} answers the plan's board`);
+  const read = (await SVC.detail(SLUG))!;
+  assert.equal(read.boardText, text, 'once this revision\'s is read, the board projection carries it');
 });
 
 test('every PhaseView key the response used to carry is reachable through a documented include', () => {

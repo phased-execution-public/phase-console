@@ -16,10 +16,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  applyEvent, attemptSignals, evaluateStall, livenessOf, newLaneSignals, noteWaitDenied, oldestOpenTool, stallThresholds,
+  applyEvent, attemptSignals, endsSilentEpisode, evaluateStall, livenessOf, newLaneSignals, noteWaitDenied, oldestOpenTool, stallThresholds,
   type LaneSignals,
   mintWatchRef, WATCH_ONESHOT_LEADS, waitScope,
-  clockLoop, knownEndOf, ownBackgroundWork,
+  clockLoop, knownEndOf, ownBackgroundWork, ownLiveWork,
 } from '../server/runner/liveness.ts';
 import { VERIFY_ENV_FALLBACK } from '../server/runner/verify-env.ts';
 import {
@@ -682,7 +682,8 @@ test('O6: the local-job nudge waits out the window the wait procedure grants', a
  * ------------------------------------------------------------------ */
 
 test('LS-1 — the silence kinds are one vocabulary, owned by attention-model', () => {
-  assert.deepEqual([...SILENCE_KINDS], ['no-output', 'unproductive', 'in-tool', 'own-job', 'external-wait']);
+  // `awaiting-person`: steady-console phase 15, N-37.
+  assert.deepEqual([...SILENCE_KINDS], ['no-output', 'unproductive', 'in-tool', 'own-job', 'external-wait', 'awaiting-person']);
 });
 
 test('LS-2 — nothing on the wire at all: `no-output`, on the productive clock, against stallSilentMs', () => {
@@ -968,4 +969,70 @@ test('a silent lane whose last output is a link and waiting words reads as a sus
   applyEvent(signals, { kind: 'text', text: 'The suite passed; the report is at https://ci.example.com/run/9.' }, T0 + 6);
   assert.equal(signals.suspectedStep, undefined);
   assert.equal(evaluateStall(signals, thresholds, T0 + 6 + thresholds.stallSilentMs)?.suspectedStep, undefined);
+});
+
+test('N-12: ownLiveWork — an own agent, a background Bash that works and a live announced pid are work; a poll, a Monitor and a subagent\'s task are not (steady-console phase 15)', () => {
+  const s = newLaneSignals(0);
+  const start = (taskId: string, extra: Partial<Extract<StreamEvent, { kind: 'background' }>>) =>
+    applyEvent(s, { kind: 'background', op: 'started', taskId, ...extra } as StreamEvent, 1_000, VERIFY_ENV_FALLBACK);
+  start('agent', { taskType: 'local_agent', description: 'Independent QA' });
+  start('build', { taskType: 'local_bash', description: 'build the image', summary: 'npm run build > /tmp/b.log 2>&1' });
+  start('poll', { taskType: 'local_bash', description: 'wait for it', summary: 'until [ -f /tmp/b.done ]; do sleep 30; done' });
+  start('mon', { taskType: 'local_bash', tool: 'Monitor', description: 'watch the log' });
+  start('sub', { taskType: 'local_agent', ownedBySubagent: true, description: 'a subagent\'s own' });
+  assert.equal(s.backgroundTasks!.find((task) => task.id === 'poll')!.wait, true, 'the poll is marked a wait from its own command');
+  assert.equal(s.backgroundTasks!.find((task) => task.id === 'build')!.wait, undefined);
+  s.ownPids = [4242, 4343, 1];
+  const work = ownLiveWork(s, (pid) => pid === 4242);
+  assert.deepEqual(work.tasks.map((task) => task.id), ['agent', 'build']);
+  assert.deepEqual(work.pids, [4242], 'a dead pid and pid 1 are nobody\'s work');
+  applyEvent(s, { kind: 'background', op: 'ended', taskId: 'agent', status: 'completed' } as StreamEvent, 2_000, VERIFY_ENV_FALLBACK);
+  applyEvent(s, { kind: 'background', op: 'ended', taskId: 'build', status: 'completed' } as StreamEvent, 2_000, VERIFY_ENV_FALLBACK);
+  assert.deepEqual(ownLiveWork(s, () => false), { tasks: [], pids: [] });
+});
+
+test('N-37: a person\'s card stands the watchdog down — no silent, spinning, looping or external-wait — and the silence reads awaiting-person; a stalemate and a retry storm stand (steady-console phase 15)', () => {
+  const thresholds = stallThresholds();
+  const s = newLaneSignals(0);
+  // 50 minutes inside a wait of its own, nothing said: an external-wait card.
+  applyEvent(s, { kind: 'tool', id: 'w', name: 'Bash', summary: 'until grep -q DONE /tmp/p37/t.log; do sleep 10; done' } as StreamEvent, 1_000, VERIFY_ENV_FALLBACK);
+  const at = 50 * MINUTE;
+  assert.equal(evaluateStall(s, thresholds, at, { verifyEnv: VERIFY_ENV_FALLBACK })?.signal, 'external-wait');
+  // A card goes up at minute 48, expiring at minute 108.
+  s.awaitingPerson = { sinceMs: 48 * MINUTE, untilMs: 108 * MINUTE, cards: 1 };
+  assert.equal(evaluateStall(s, thresholds, at, { verifyEnv: VERIFY_ENV_FALLBACK }), null, 'held on a person: nothing to judge');
+  assert.deepEqual(livenessOf(4, s, thresholds).silence, { kind: 'awaiting-person', sinceMs: 48 * MINUTE, thresholdMs: 60 * MINUTE });
+  // A stalemate and a retry storm are the session's own record, and stand.
+  s.retriesSinceProgress = thresholds.stallRetryBurst;
+  assert.equal(evaluateStall(s, thresholds, at, { verifyEnv: VERIFY_ENV_FALLBACK })?.signal, 'retrying');
+  s.retriesSinceProgress = 0;
+  s.idleAttempts = thresholds.stallStalemateAttempts;
+  assert.equal(evaluateStall(s, thresholds, at, { verifyEnv: VERIFY_ENV_FALLBACK })?.signal, 'stalemate');
+  s.idleAttempts = 0;
+  delete s.awaitingPerson;
+  assert.equal(evaluateStall(s, thresholds, at, { verifyEnv: VERIFY_ENV_FALLBACK })?.signal, 'external-wait', 'the card down: judged again');
+});
+
+/**
+ * steady-console phase 23, N-14 — a silent episode ends at the lane's first
+ * PRODUCTIVE event, the clock `silent` runs on: a retry or a usage window is
+ * the plumbing, not the session, and ending the episode on one would let a
+ * 429 loop take its own card down every thirty seconds. The runner applies
+ * this at the event (`runner.ts` `onStream`); `attempt-liveness.test.ts` AL-3
+ * drives it there.
+ */
+test('N-14: the first productive event ends a silent episode, and a retry or a usage window does not', () => {
+  const t0 = Date.parse('2026-12-04T07:40:00.000Z');
+  const signals = newLaneSignals(t0);
+  applyEvent(signals, { kind: 'text', text: 'Reading the handoff.' } as StreamEvent, t0);
+  const stall = evaluateStall(signals, stallThresholds(), t0 + 12 * MINUTE);
+  assert.equal(stall?.signal, 'silent', 'twelve quiet minutes are an episode');
+
+  assert.equal(endsSilentEpisode(stall, { kind: 'retry', attempt: 3, delayMs: 30_000, category: 'rate_limit' } as unknown as StreamEvent), false);
+  assert.equal(endsSilentEpisode(stall, { kind: 'limits' } as unknown as StreamEvent), false);
+  assert.equal(endsSilentEpisode(stall, { kind: 'text', text: 'Back.' } as StreamEvent), true, 'a turn is the session speaking');
+  assert.equal(endsSilentEpisode(stall, { kind: 'tool', name: 'Bash', id: 't1', summary: 'git status' } as unknown as StreamEvent), true);
+  // Only a silent episode: the other signals have clocks of their own.
+  assert.equal(endsSilentEpisode({ ...stall!, signal: 'external-wait' }, { kind: 'text', text: 'x' } as StreamEvent), false);
+  assert.equal(endsSilentEpisode(null, { kind: 'text', text: 'x' } as StreamEvent), false);
 });

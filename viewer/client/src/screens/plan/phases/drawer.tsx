@@ -798,6 +798,9 @@ function Diagnosis({ slug, phase, run }: { slug: string; phase: number; run: Run
           {data.closeout.note ? ` (${data.closeout.note})` : ''}.
         </p>
       )}
+      {data.workingTreeUnreadable && (
+        <p className="text-meta text-ink-muted">{`Working tree — could not be read: ${data.workingTreeUnreadable}`}</p>
+      )}
       {data.workingTree.length > 0 && (
         <Disclosure label={`${plural(data.workingTree.length, 'uncommitted path')}`} openLabel="Hide them">
           <pre className={PRE}>{data.workingTree.join('\n')}</pre>

@@ -59,11 +59,16 @@ import {
   readAcks,
   removeAck,
   removeAckMany,
+  silentEpisodeHolds,
   writeAck,
   writeAckMany,
   type InboxFacts,
   type InboxItem,
+  type InboxRunPhase,
+  WAIVE_LINES_MAX,
+  redLinesOf,
 } from '../server/inbox.ts';
+import { instantWords } from '../shared/proof-words.js';
 import { planWrite } from '../server/writes.ts';
 import { INBOX_KINDS, INBOX_SEVERITIES, inboxItemId, sortInbox } from '../shared/attention-model.js';
 import { parseHash, toHash } from '../shared/routes.js';
@@ -381,6 +386,12 @@ function stallFacts(over: Partial<InboxFacts> = {}): InboxFacts {
           stall: { signal: 'retrying', since: ago(2 * MIN), detail: '5 API retries in a row' },
         },
       },
+      // The lane entries the verify-hanging row reads since steady-console
+      // phase 18 (#476): each command's own clock, never `verifyingSince`.
+      verifying: {
+        6: { purpose: 'verify', command: 'pnpm test', commandStartedAt: ago(25 * MIN), pid: 4242, consolePid: 1 },
+        7: { purpose: 'verify', command: 'pnpm test', commandStartedAt: ago(2 * MIN), pid: 4243, consolePid: 1 },
+      },
     }],
     plans: [{ slug: 'demo', updatedAt: ago(9 * 24 * HOUR) }, { slug: 'shelved', closed: true, updatedAt: ago(30 * 24 * HOUR) }],
     stalledPlans: [
@@ -486,6 +497,50 @@ test('a frozen lane raises no stall row — from the slot OR from a second child
   );
 });
 
+/**
+ * steady-console phase 23, N-14 — the runner's episode is the row's clock only
+ * while it is the live attempt's and the lane has said nothing productive
+ * since it began. Measured: the hub's tfw1 P22 read "silent for 8 h" at 07:46Z
+ * while it had run again since 07:40Z.
+ */
+test('N-14: an 8 h-old silent episode on a lane that spoke a minute ago raises no session-silent row', () => {
+  const base = stallFacts();
+  const run = base.runs![0];
+  const silentRows = (lane: InboxRunPhase) => buildInbox({ ...base, runs: [{ ...run, phases: { ...run.phases, 1: lane } }] }, NOW)
+    .items.filter((i) => i.kind === 'stall' && i.id.endsWith('session-silent') && i.phase === 1);
+
+  const spoke = silentRows({
+    phase: 1, status: 'running',
+    liveness: { lastOutputAt: ago(MIN), turnsSinceLastTool: 0 },
+    stall: { signal: 'silent', since: ago(8 * HOUR), detail: 'no output for 480 min' },
+  });
+  assert.deepEqual(spoke, [], 'the lane spoke a minute ago — its silence is over, whatever the record still carries');
+
+  // An episode an EARLIER attempt left: the row reads the live attempt's own
+  // output, so it is 40 minutes and not 8 hours.
+  const earlier = silentRows({
+    phase: 1, status: 'running',
+    liveness: { procStartedAt: ago(45 * MIN), lastOutputAt: ago(40 * MIN), turnsSinceLastTool: 0 },
+    stall: { signal: 'silent', since: ago(8 * HOUR), detail: 'no output for 480 min' },
+  });
+  assert.equal(earlier.length, 1, 'the live attempt has been quiet past the floor — that is a row');
+  assert.equal(earlier[0].since, ago(40 * MIN), 'counted from the live attempt\'s last output, never the earlier episode');
+
+  // Output that may be a retry burst alone is not the session speaking: the
+  // silent clock is the productive one, and the episode stands.
+  const retrying = silentRows({
+    phase: 1, status: 'running',
+    liveness: { lastOutputAt: ago(20 * 1000), turnsSinceLastTool: 0, retries: { count: 12, since: ago(39 * MIN) } },
+    stall: { signal: 'silent', since: ago(40 * MIN), detail: 'no output for 40 min' },
+  });
+  assert.equal(retrying.length, 1, 'retries are not output');
+  assert.equal(retrying[0].since, ago(40 * MIN));
+
+  assert.equal(silentEpisodeHolds(ago(40 * MIN), { lastOutputAt: ago(40 * MIN) }), true, 'quiet since it began');
+  assert.equal(silentEpisodeHolds(ago(40 * MIN), null), true, 'a record from before the stamp is believed');
+  assert.equal(silentEpisodeHolds(undefined, null), false, 'an episode with no clock holds nothing');
+});
+
 test('a stalled session carries the three verbs that answer one', () => {
   const { items } = buildInbox(stallFacts(), NOW);
   const silent = items.find((i) => i.kind === 'stall' && i.id.endsWith('session-silent'))!;
@@ -569,6 +624,27 @@ test('a closed plan is never idle, because a closed plan claims nothing', () => 
   // "idle for seven days" would drift the first time one learned about a new
   // kind of activity.
   assert.match(idle[0].need, /phases 4, 5 are startable/);
+});
+
+test('#500: a park whose clock passed while its phase is queued for admission is not overdue — the entry IS the resume', () => {
+  // Phase 4 is parked past its clock (20 min ago) — and has a live queue
+  // entry: it was resumed, and waits behind what the queue already names.
+  const entry = (runId?: string) => ({
+    slug: 'demo', phase: 4, ...(runId ? { runId } : {}), since: NOW - 20 * MIN,
+    waitingOn: [{ kind: 'reserved', slug: 'usage brake', phase: null, owner: 'the account at 95 %' }],
+  });
+  const overdue = (facts: InboxFacts) => buildInbox(facts, NOW).items
+    .filter((i) => i.kind === 'stall' && i.id.endsWith('park-overdue')).map((i) => i.phase);
+
+  assert.deepEqual(overdue(stallFacts()), [4], 'with no entry the park is still overdue');
+  assert.deepEqual(overdue(stallFacts({ queue: { live: 1, queued: 1, entries: [entry('run-s')] } })), [],
+    'queued for admission by its own run: no park-overdue row');
+  assert.deepEqual(overdue(stallFacts({ queue: { live: 1, queued: 1, entries: [entry()] } })), [],
+    'an entry that names no run speaks for the plan\'s phase');
+  assert.deepEqual(overdue(stallFacts({ queue: { live: 1, queued: 1, entries: [entry('run-other')] } })), [4],
+    'another run\'s entry for the same phase does not resume this one');
+  assert.deepEqual(overdue(stallFacts({ queue: { live: 1, queued: 1, entries: [{ ...entry('run-s'), phase: 5 }] } })), [4],
+    'nor does an entry for another phase');
 });
 
 test('a stopped run does not raise stall rows off the liveness its lane left behind', () => {
@@ -914,6 +990,43 @@ test('an errand whose QA ask is already answered raises no row', () => {
     'a recorded verdict answers the qa-pending ask');
 });
 
+test('#570: a QA row reading `-` answers no qa-pending ask — the errand row stands', () => {
+  // `-` is the row nobody filled (its reviewer died with a checkpointed
+  // session). The suppression read any word but `pending` as an answer, so the
+  // one ask a person could act on vanished behind a verdict nobody gave.
+  const errandRun = (situation: string) => ({
+    id: 'r-live', slug: 'liveplan', status: 'parked', resolved: false,
+    updatedAt: '2026-01-01T00:00:00Z',
+    phases: {}, recoveries: {
+      2: { attempts: 2, lastAt: '2026-01-01T00:00:00Z', errand: {
+        phase: 2, situation, tried: [],
+        need: 'A QA verdict for this phase — the plan gates on QA and none is recorded.',
+        how: 'Run QA from the phase page.',
+        at: '2026-01-01T00:00:00Z',
+      } },
+    },
+  });
+  const planReading = (result: string) => ({
+    slug: 'liveplan', title: 'liveplan', closed: false,
+    updatedAt: '2026-01-01T00:00:00Z',
+    qaMode: { mode: 'on' },
+    qa: [{ phase: 2, result, report: '-' }],
+    issues: [],
+    phases: [{ phase: 2, title: 'two', state: 'done', gated: false }],
+  });
+  const errandRows = (situation: string, result: string) => buildInbox(
+    { plans: [planReading(result)], runs: [errandRun(situation)], flags: {} } as never, NOW,
+  ).items.filter((i) => i.kind === 'errand' && i.slug === 'liveplan').length;
+
+  for (const owed of ['-', 'none', 'pending', 'unknown']) {
+    assert.equal(errandRows('qa-pending', owed), 1, `a row reading ${owed} leaves the review owed — the ask stands`);
+  }
+  for (const given of ['pass', 'fail', 'waived']) {
+    assert.equal(errandRows('qa-pending', given), 0, `a ${given} verdict answers the qa-pending ask`);
+  }
+  assert.equal(errandRows('qa-failed', '-'), 1, 'and a qa-failed ask is answered only by pass or waived');
+});
+
 /* ------------------------------------------------------------------ *
  * Identity, dedupe and order
  * ------------------------------------------------------------------ */
@@ -929,7 +1042,7 @@ test('ids are minted by inboxItemId and by nothing else', () => {
     inboxItemId({ kind: 'qa', slug: 'demo', phase: 2, subject: 'fail' }),
     inboxItemId({ kind: 'qa', slug: 'demo', phase: 3, subject: 'pending' }),
     inboxItemId({ kind: 'sign-in', subject: 'machine' }),
-    inboxItemId({ kind: 'sign-in', subject: 'work' }),
+    inboxItemId({ kind: 'sign-in', subject: 'work:login-ended' }),
     inboxItemId({ kind: 'mcp-auth', subject: 'ctx7' }),
     inboxItemId({ kind: 'mcp-auth', subject: 'files' }),
     inboxItemId({ kind: 'lock', slug: 'demo', phase: 9, subject: 'expired' }),
@@ -1099,7 +1212,7 @@ test('a capability flag never hides an item — it disables the action and names
       ?.actions.some((a) => a.verb === 'qa-record'),
     false,
   );
-  assert.equal(flagOf(inboxItemId({ kind: 'sign-in', subject: 'work' }), 'login'), 'accounts');
+  assert.equal(flagOf(inboxItemId({ kind: 'sign-in', subject: 'work:login-ended' }), 'login'), 'accounts');
   assert.equal(flagOf(inboxItemId({ kind: 'mcp-auth', subject: 'ctx7' }), 'login'), 'mcp');
   assert.equal(flagOf(inboxItemId({ kind: 'lock', slug: 'demo', phase: 9, subject: 'expired' }), 'release'), 'writes');
 
@@ -1799,6 +1912,28 @@ test('overlap and unknown raise nothing — the radar has four words and one of 
   }
 });
 
+test('#574: the recommendation follows what the target\'s own branch changed — never Serialize by default', () => {
+  // The target is beta (the younger isolated run), side `b` of the pair.
+  const made = { ...CONFLICT, own: { a: [], b: ['viewer/server/inbox.ts'] }, base: 'origin/main' };
+  const [serialize] = conflicts({ git: bothSee(made), flags: { allowRun: true } });
+  assert.equal(serialize.options?.find((o) => o.recommended)?.id, 'serialize', 'beta changed the file: moving it helps');
+
+  const inherited = { ...CONFLICT, own: { a: ['viewer/server/inbox.ts'], b: [] }, base: 'origin/main' };
+  const [leave] = conflicts({ git: bothSee(inherited), flags: { allowRun: true } });
+  assert.equal(leave.options?.find((o) => o.recommended)?.id, 'leave', 'beta changed nothing: the conflict is the base\'s');
+  assert.match(leave.how, /inherited from origin\/main — resolved when pe\/alpha lands/);
+
+  const [unknown] = conflicts({ git: bothSee(CONFLICT), flags: { allowRun: true } });
+  assert.equal(unknown.options?.find((o) => o.recommended), undefined, 'no record of the target\'s own files: nothing is recommended');
+
+  const busy = conflicts({
+    git: [{ ...OLDER, radar: [made] }, { ...YOUNGER, inFlight: [3], radar: [made] }],
+    flags: { allowRun: true },
+  } as never)[0]!;
+  assert.deepEqual(busy.actions, [], 'phase 3 is in flight: the settings route would refuse the press');
+  assert.match(busy.how, /phase 3 is in flight/);
+});
+
 /* ------------------------------------------------------------------ *
  * One derivation — the guards the fact map now owns
  * ------------------------------------------------------------------ */
@@ -2222,9 +2357,40 @@ test('instance health: an orphaned sibling and a sibling with no live process ar
 
   assert.equal(buildInbox(facts([sibling({ unit: true, stopMarker: true })]), NOW).items.length, 0, 'Stay off is a decision');
   assert.equal(buildInbox(facts([sibling({ unit: true, autostart: false })]), NOW).items.length, 0, 'autostart:false is a decision');
-  assert.equal(buildInbox(facts([sibling({ stoppedAt: '2026-09-13T04:12:17.000Z' })]), NOW).items.length, 0,
-    'a foreground console closed cleanly is not down — nothing was meant to keep it up');
   assert.equal(buildInbox(facts([sibling({ liveness: 'running' })]), NOW).items.length, 0);
+});
+
+test('steady-console phase 12, N-47: a registered console with no unit that closed cleanly is down too — expected up unless a person said otherwise — and its row names install', () => {
+  const sibling = (over: Record<string, unknown>) => ({
+    id: '185f41dd-zarekar.com', name: 'zarekar.com', root: '/tmp/zarekar.com', liveness: 'stopped', discrepancies: [] as string[],
+    unit: false, autostart: true as boolean | 'once', stopMarker: false, lastSeenAt: '2026-12-05T10:00:00.000Z',
+    stoppedAt: '2026-12-05T10:00:00.000Z' as string | null,
+    ...over,
+  });
+  const facts = (siblings: ReturnType<typeof sibling>[]) => ({
+    fleet: { delivery: { ok: true, reason: 'x' }, unread: 0, remote: null, siblings },
+  }) satisfies InboxFacts;
+
+  // Reversed: "a foreground console closed cleanly is not down" — nothing brings it back, so it is.
+  const down = buildInbox(facts([sibling({})]), NOW).items;
+  assert.equal(down.length, 1, 'one needs-you row');
+  assert.equal(down[0]!.severity, 'needs-you');
+  assert.equal(down[0]!.id, inboxItemId({ kind: 'health', subject: 'sibling-down:185f41dd-zarekar.com' }));
+  assert.match(down[0]!.title, /"zarekar.com" is down/);
+  assert.equal(down[0]!.how, 'Start it: phase-console start zarekar.com — or give it a launch unit: phase-console install zarekar.com');
+  assert.match(down[0]!.need, /no launch unit/);
+  assert.match(down[0]!.need, /Stay off/, 'the row names the ways a person says it stays down');
+  assert.match(down[0]!.need, /phase-console autostart zarekar.com false/);
+  assert.match(down[0]!.need, /phase-console remove zarekar.com/);
+
+  const crashed = buildInbox(facts([sibling({ discrepancies: ['stale-heartbeat'], stoppedAt: null })]), NOW).items;
+  assert.equal(crashed.length, 1, 'one that died is one row, not two');
+  assert.match(crashed[0]!.how, /phase-console install zarekar.com/, 'a unit-less console that died is offered a unit as well');
+
+  assert.equal(buildInbox(facts([sibling({ stopMarker: true })]), NOW).items.length, 0, 'Stay off is a decision, unit or none');
+  assert.equal(buildInbox(facts([sibling({ autostart: false })]), NOW).items.length, 0, 'so is autostart: false');
+  assert.equal(buildInbox(facts([sibling({ autostart: 'once' })]), NOW).items.length, 1, 'once is still expected up');
+  assert.equal(buildInbox(facts([sibling({ liveness: 'running' })]), NOW).items.length, 0, 'a beating console raises nothing');
 });
 
 /* ------------------------------------------------------------------ *
@@ -2553,7 +2719,7 @@ test('phase 132: every row that asks a person for an act carries a turn view; th
  * options, the approval blocks, the options with at most one recommended
  * ------------------------------------------------------------------ */
 
-const { turnView } = await import('../server/turn/index.ts');
+import { turnView } from '../server/turn/index.ts';
 
 /** A run parked on an identity change, its errand naming both logins. */
 function identityFacts(): InboxFacts {
@@ -2701,4 +2867,155 @@ test('TB4-3: the conflict, the QA verdict, the relayed question and the session\
     assert.ok(item.options.filter((o) => o.recommended).length <= 1);
     assert.equal(item.check, 'The option you choose is the result.', `${row.kind}: its check`);
   }
+});
+
+/* ------------------------------------------------------------------ *
+ * watch-overdue — a ref nobody asks (steady-console phase 18, #481)
+ * ------------------------------------------------------------------ */
+
+test('#481: a ref ten minutes past its row\'s nextDueAt — or with no row ten minutes after its declaration — raises ONE watch-overdue item naming the ref and its checkedAt, with the one action recheck', () => {
+  const cmd = 'cmd:test -f /tmp/ds2-p8/l5.exit';
+  const date = `date:${new Date(NOW + 3 * 60 * MIN).toISOString()}`;
+  const checkedAt = new Date(NOW - 35 * MIN).toISOString();
+  type Rec = NonNullable<NonNullable<InboxFacts['runs']>[number]['phases']>[string];
+  const record = (over: Partial<NonNullable<Rec>> = {}): NonNullable<Rec> => ({
+    phase: 8,
+    status: 'waiting',
+    declared: { status: 'waiting-external', at: new Date(NOW - 60 * MIN).toISOString(), watch: [cmd, date] },
+    watchState: {
+      refs: [
+        { ref: cmd, state: 'pending', checkedAt, nextDueAt: NOW - 11 * MIN },
+        { ref: date, state: 'pending', checkedAt: new Date(NOW - MIN).toISOString(), nextDueAt: NOW + 3 * 60 * MIN },
+      ],
+    },
+    ...over,
+  });
+  const runOf = (rec: NonNullable<Rec>, status = 'waiting') => ({ id: 'run-w', slug: 'demo', status, phases: { '8': rec } });
+  const overdue = (over: Partial<InboxFacts>) => buildInbox({ flags: { allowRun: true }, ...over }, NOW).items
+    .filter((i) => i.kind === 'stall' && i.id.endsWith('watch-overdue'));
+
+  const one = overdue({ runs: [runOf(record())] });
+  assert.equal(one.length, 1, 'one item');
+  assert.equal(one[0]!.phase, 8);
+  assert.match(one[0]!.title, /Demo phase 8 — a check of what it waits for is 11 min overdue/);
+  assert.match(one[0]!.need, /It waits until the file \/tmp\/ds2-p8\/l5\.exit exists\./, 'the ref, in words');
+  assert.ok(one[0]!.need.includes(instantWords(checkedAt)!), `names when it was last asked: ${one[0]!.need}`);
+  assert.deepEqual(JSON.parse(JSON.stringify(one[0]!.actions.map((a) => [a.verb, a.endpoint, a.method, a.body]))),
+    [['recheck', '/api/run/demo/recheck', 'POST', { expectRunId: 'run-w', phase: 8 }]], 'its one action is recheck');
+
+  // Two refs overdue on one phase are still ONE item, naming the older.
+  const both = overdue({ runs: [runOf(record({ watchState: { refs: [
+    { ref: cmd, state: 'pending', checkedAt, nextDueAt: NOW - 11 * MIN },
+    { ref: date, state: 'pending', checkedAt, nextDueAt: NOW - 30 * MIN },
+  ] } }))] });
+  assert.equal(both.length, 1);
+  assert.match(both[0]!.need, /It waits until it is \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC or later\./, 'the older: the date');
+  assert.match(both[0]!.need, /and 1 more of its refs/);
+
+  // No row at all, ten minutes after the declaration that named it.
+  const unasked = overdue({ runs: [runOf(record({ watchState: { refs: [] } }))] });
+  assert.equal(unasked.length, 1);
+  assert.match(unasked[0]!.need, /has not checked it yet/);
+  assert.deepEqual(overdue({ runs: [runOf(record({
+    watchState: { refs: [] }, declared: { status: 'waiting-external', at: new Date(NOW - 9 * MIN).toISOString(), watch: [cmd] },
+  }))] }), [], 'nine minutes after the declaration: not yet');
+
+  // Probed on time: nothing.
+  assert.deepEqual(overdue({ runs: [runOf(record({ watchState: { refs: [
+    { ref: cmd, state: 'pending', checkedAt, nextDueAt: NOW - 9 * MIN },
+    { ref: date, state: 'pending', checkedAt, nextDueAt: NOW + 3 * 60 * MIN },
+  ] } }))] }), [], 'nine minutes past due is inside the floor');
+  // A refused, a landed and a clockless row are not overdue; nor is a retired ref.
+  assert.deepEqual(overdue({ runs: [runOf(record({ declared: { status: 'waiting-external', at: new Date(NOW - 60 * MIN).toISOString(), watch: [cmd] }, watchState: { refs: [
+    { ref: cmd, state: 'refused', checkedAt, nextDueAt: NOW - 30 * MIN },
+  ] } }))] }), []);
+  assert.deepEqual(overdue({ runs: [runOf(record({ declared: { status: 'waiting-external', at: new Date(NOW - 60 * MIN).toISOString(), watch: [cmd] }, watchState: { refs: [
+    { ref: cmd, state: 'landed', checkedAt, nextDueAt: NOW - 30 * MIN },
+  ] } }))] }), []);
+  assert.deepEqual(overdue({ runs: [runOf(record({ watchRetired: [cmd], declared: { status: 'waiting-external', at: new Date(NOW - 60 * MIN).toISOString(), watch: [cmd] } }))] }), []);
+
+  // An ineligible phase — a session running on it — is not watched, so not overdue.
+  assert.deepEqual(overdue({ runs: [runOf(record({ status: 'running' }), 'running')] }), [], 'ineligible');
+  // A fleet hold that binds the plan asks nothing by design.
+  assert.deepEqual(overdue({ runs: [runOf(record())], fleetHold: { at: new Date(NOW).toISOString(), by: 'op' } }), [], 'a hold on every plan');
+  assert.deepEqual(overdue({ runs: [runOf(record())], fleetHold: { at: new Date(NOW).toISOString(), plans: ['demo'] } }), [], 'a hold on this plan');
+  assert.equal(overdue({ runs: [runOf(record())], fleetHold: { at: new Date(NOW).toISOString(), plans: ['other'] } }).length, 1,
+    'a hold on another plan binds nothing here');
+});
+
+
+/* ------------------------------------------------------------------ *
+ * steady-console phase 25 (N-27): one gate is one item, and a QA verdict is
+ * owed only once the phase's session has ended
+ * ------------------------------------------------------------------ */
+
+test('IB-25a (N-27): a manual gate on a ready phase and a run parked gated-manual on it are ONE item — the gate\'s Approval, both rows in its rows', () => {
+  const at = '2026-08-22T11:00:00.000Z';
+  const facts = {
+    flags: { allowRun: true, allowWrites: true },
+    runs: [{
+      id: 'r-gate', slug: 'demo', status: 'parked', updatedAt: at,
+      phases: { 4: { phase: 4, status: 'parked' } },
+      recoveries: {
+        4: { errand: { phase: 4, situation: 'gated-manual', tried: [], need: 'A person to approve the gate on phase 4.', how: 'Approve the gate on the phase page.', at } },
+      },
+    }],
+    plans: [{
+      slug: 'demo', updatedAt: at,
+      phases: [{ phase: 4, title: 'Four', state: 'ready', gated: true, gateKind: 'human', gate: { clear: false, kind: 'human', detail: 'nobody has signed this off' } }],
+    }],
+  } as unknown as InboxFacts;
+  const inbox = buildInbox(facts, NOW, { all: true });
+  const gate = inbox.items.find((i) => i.kind === 'gate')!;
+  const errand = inbox.items.find((i) => i.kind === 'errand' && i.id.includes('gated-manual'))!;
+  assert.ok(gate && errand, 'both rows are built');
+  assert.equal(errand.turn?.item, gate.turn?.item, 'the errand row takes the gate row\'s view');
+  const answer = turnView(inbox, { steps: [], now: NOW, edition: 'pro' });
+  const items = Object.values(answer.groups).flat().filter((item) => item.slug === 'demo' && item.phase === 4);
+  assert.equal(items.length, 1, `one item: ${items.map((i) => i.item).join(', ')}`);
+  const [item] = items;
+  assert.equal(item!.type, 'approve', 'the gate\'s Approval');
+  assert.equal(item!.rows[0], gate.id, 'the gate\'s row leads');
+  assert.deepEqual([...item!.rows].sort(), [gate.id, errand.id].sort(), 'both rows in its rows');
+  assert.equal(item!.approval?.what, 'Open the gate on Phase 4 of demo');
+});
+
+test('IB-25b (N-27): a QA verdict is owed only once the phase\'s session has ended — never while the board reads done and its session is live', () => {
+  const at = '2026-08-22T11:00:00.000Z';
+  const factsWith = (status: string, sessions: unknown[] = []) => ({
+    flags: { allowRun: true, allowWrites: true },
+    runs: [{ id: 'r-qa', slug: 'demo', status: 'running', updatedAt: at, phases: { 2: { phase: 2, status } } }],
+    sessions,
+    plans: [{
+      slug: 'demo', updatedAt: at, qaMode: { mode: 'on' }, qa: [{ phase: 2, result: 'pending' }],
+      phases: [{ phase: 2, title: 'Two', state: 'done' }],
+    }],
+  }) as unknown as InboxFacts;
+  const owed = (facts: InboxFacts) => buildInbox(facts, NOW, { all: true }).items
+    .filter((i) => i.kind === 'qa' && i.humanStep?.title === "Record phase 2's QA verdict");
+  assert.equal(owed(factsWith('running')).length, 0, 'its session still runs — no row');
+  assert.equal(owed(factsWith('verifying')).length, 0, 'its §Verification still runs — no row');
+  const live = [{ sessionId: 's-2', kind: 'autopilot', presence: 'live', plan: { slug: 'demo', phase: 2 } }];
+  assert.equal(owed(factsWith('done', live)).length, 0, 'a live session on it in the registry — no row');
+  const ended = [{ sessionId: 's-2', kind: 'autopilot', presence: 'ended', plan: { slug: 'demo', phase: 2 } }];
+  assert.equal(owed(factsWith('done', ended)).length, 1, 'the session ended with the verdict pending — the row');
+});
+
+test('steady-console phase 26: a red verification\'s item offers Waive this line on each red line, at most three, bound to the run', () => {
+  const ran = [
+    { command: 'npm test', ok: false }, { command: 'npm run lint', ok: true }, { command: 'npm test', ok: false },
+    { command: 'bash tests/run-tests.sh', ok: false }, { command: 'npm run typecheck', ok: false }, { command: 'gh issue list', ok: false },
+  ];
+  assert.equal(WAIVE_LINES_MAX, 3);
+  assert.deepEqual(redLinesOf({ verify: { ran } } as unknown as InboxRunPhase), ['npm test', 'bash tests/run-tests.sh', 'npm run typecheck']);
+  assert.deepEqual(redLinesOf(undefined), []);
+  const base = facts();
+  const runs = (base.runs ?? []).map((run) => (run.id === 'run-1' ? { ...run, phases: { '4': { verify: { ran } } } } : run));
+  const item = find(buildInbox({ ...base, runs, flags: { ...base.flags, allowRun: true } } as InboxFacts, NOW).items, ERRAND_ID);
+  const waive = (item?.actions ?? []).filter((action) => action.verb === 'verify-waive');
+  assert.equal(waive.length, 3, JSON.stringify(item?.actions));
+  assert.deepEqual(waive.map((action) => action.label), ['Waive this line: npm test', 'Waive this line: bash tests/run-tests.sh', 'Waive this line: npm run typecheck']);
+  assert.deepEqual(waive[0]!.body, { phase: 4, line: 'npm test', expectRunId: 'run-1' });
+  assert.equal(waive[0]!.endpoint, '/api/run/demo/verify-waive');
+  assert.equal(waive[0]!.says?.field, 'reason');
 });

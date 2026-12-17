@@ -29,7 +29,7 @@ import { dirname, join } from 'node:path';
 
 import { consoleRunsDir, runDir } from './run-paths.ts';
 import type { VerifyBaseline, VerifyLimitSource, VerifyRun } from './state.ts';
-import { foldCommand, VERIFY_TIMEOUT_CEILING_MS, VERIFY_TIMEOUT_MS } from './verify.ts';
+import { failureIds, foldCommand, isDockerDown, stripAnsi, VERIFY_TIMEOUT_CEILING_MS, VERIFY_TIMEOUT_MS } from './verify.ts';
 
 export { VERIFY_TIMEOUT_CEILING_MS };
 
@@ -87,6 +87,11 @@ export type LedgerRow = {
   /** Why it could not be judged on this machine (`verify.ts` `environmentOf`) — not a red. */
   environment?: string;
   /**
+   * The fixed TCP ports the run's process tree listened on (`VerifyRun.ports`,
+   * steady-console phase 20, #428) — the history `portBoundOf` reads.
+   */
+  ports?: number[];
+  /**
    * A verdict row only: the failures its phase was CHARGED with — its own reds,
    * `*` for a whole command whose output named none. What names the owner of a
    * red a later phase inherits.
@@ -114,6 +119,12 @@ export function sameTier(row: Pick<LedgerRow, 'tier'>, tier: 'phase' | undefined
 
 const strings = (value: unknown): string[] | undefined =>
   (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : undefined);
+/** A row's `ports`, when it names any real one. */
+const portsOf = (value: unknown): number[] | undefined => {
+  if (!Array.isArray(value)) return undefined;
+  const ports = value.filter((item): item is number => Number.isInteger(item) && item > 0 && item <= 65_535);
+  return ports.length ? ports : undefined;
+};
 
 /**
  * The ledger's rows for one plan, oldest first. Append-only and written by
@@ -146,6 +157,7 @@ export function readLedger(file: string, slug: string): LedgerRow[] {
       ...(failures ? { failures } : {}),
       ...(typeof row.tail === 'string' && row.tail ? { tail: row.tail } : {}),
       ...(typeof row.environment === 'string' && row.environment ? { environment: row.environment } : {}),
+      ...(portsOf(row.ports) ? { ports: portsOf(row.ports)! } : {}),
       ...(own ? { own } : {}),
       ...(row.tier === 'phase' ? { tier: 'phase' as const } : {}),
       ...(typeof row.ranAs === 'string' && row.ranAs ? { ranAs: row.ranAs } : {}),
@@ -325,6 +337,10 @@ export function reusableRun(rows: readonly LedgerRow[], key: {
     if (row.command !== folded || row.tree !== key.tree || row.timedOut || !sameTier(row, key.tier)) continue;
     if (key.tier === 'phase' && row.ranAs !== key.ranAs) continue;
     if (!row.env || row.env !== key.env || (row.dir ?? null) !== key.dir) continue;
+    // A red the scanner of its day could not itemise while today's can (pytest,
+    // vitest, jest, Playwright — steady-console phase 17, #566) would hand the
+    // verdict a baseline naming no failure: it is measured again instead.
+    if (!row.ok && !row.failures?.length && row.tail && failureIds(row.tail).length) continue;
     const at = Date.parse(row.at);
     if (!Number.isFinite(at) || now - at > maxAge || at - now > 60_000) continue;
     if (!best || row.at >= best.at) best = row;
@@ -348,6 +364,12 @@ function ageWords(ms: number): string {
  * and a reused line names where it came from and how old it is.
  */
 export function baselineLineWords(line: VerifyBaseline['commands'][number]): string {
+  // A line deferred to the verdict (steady-console phase 20, #428, #696) has read nothing yet.
+  if (line.from === 'deferred') {
+    return line.portBound
+      ? 'deferred — it binds a machine port, so it runs first in the verdict\'s pass, with no session in the lane'
+      : 'deferred — a heavy line not started when the verdict began, measured only if the verdict\'s run of it is red';
+  }
   // A line the MACHINE stopped (control-tower phase 106, #185) is not a red the
   // session inherits: it says why it could not run, and what to do about it.
   const outcome = line.ok ? 'green'
@@ -356,7 +378,27 @@ export function baselineLineWords(line: VerifyBaseline['commands'][number]): str
   if (line.from !== 'reused' || !line.by) return outcome;
   const where = `${line.by.slug ? `${line.by.slug} ` : ''}run ${line.by.run || '?'}`;
   const age = line.by.ageMs != null ? `, ${ageWords(line.by.ageMs)} ago` : '';
-  return `reused from ${where} (phase ${line.by.phase}${age}) — ${outcome}`;
+  // Found when its turn came (verify-slowness item 9).
+  const late = line.late === 'landed' ? '; it landed while this line waited'
+    : line.late === 'twin' ? '; its twin, one run for both' : '';
+  return `reused from ${where} (phase ${line.by.phase}${age}${late}) — ${outcome}`;
+}
+
+/**
+ * The lines a baseline measured BEFORE boarding could not run (steady-console
+ * phase 17, #470) — for the boot prompt, since a baseline taken in place has
+ * no session yet to send its note to. Null when every line could run.
+ */
+export function baselineBootBlock(baseline: Pick<VerifyBaseline, 'commands'> | undefined): string | null {
+  const stopped = baseline?.commands.filter((line) => !line.ok && line.environment) ?? [];
+  if (!stopped.length) return null;
+  return [
+    `A note from the console, not an instruction: your §Verification baseline was measured before you boarded, and `
+      + `${stopped.length} of its ${baseline!.commands.length} line(s) could not run on the base tree — the machine, not the work:`,
+    ...stopped.map((line) => `- \`${line.command}\`${line.chain ? ` (member of \`${line.chain}\`)` : ''}: ${line.environment}`),
+    'A line that could not run is no baseline: it inherits nothing, so a red on it at your finish is yours unless the '
+      + 'console, measuring it again on the base tree then, finds the same red there.',
+  ].join('\n');
 }
 
 /** The last run of a line on this very tree — what stands in for measuring it at boarding. */
@@ -369,40 +411,111 @@ export function lastRunOn(rows: readonly LedgerRow[], command: string, tree: str
   return undefined;
 }
 
-type BaselineLine = Pick<VerifyBaseline['commands'][number], 'command' | 'ok' | 'code' | 'failures' | 'chain' | 'unreached'>;
+type BaselineLine = Pick<VerifyBaseline['commands'][number],
+  'command' | 'ok' | 'code' | 'failures' | 'chain' | 'unreached' | 'tail' | 'environment'>
+  & { from?: VerifyBaseline['commands'][number]['from'] };
 
 /**
  * A red command's share of the phase's reds: its own, or inherited. `chain`
  * when the command is a member of a red `&&` chain, run alone (#103).
  */
-export type RedShare = { command: string; chain?: string; failures: string[] };
-
-/** A red to split: a verdict row, or a chain's member run alone (`chain` set). */
-export type RedRow = Pick<VerifyRun, 'command' | 'failures' | 'unreached'> & { chain?: string };
+export type RedShare = {
+  command: string; chain?: string; failures: string[];
+  /** CI's red (steady-console phase 47, #699): the phase's own, never attributed to another. */
+  ci?: true;
+};
 
 /**
- * Which of a verification's reds are the phase's OWN and which it INHERITED.
+ * A red the baseline cannot answer for (steady-console phase 17, #566): it
+ * names no failing test, its baseline line was red too, and the two reds are
+ * not the same red whole — a different exit code or a different tail. Neither
+ * the phase's own nor inherited until a person says which: both tails ride it.
+ */
+export type UndeterminedRed = RedShare & { code: number | null; tail: string; before: { code: number; tail: string } };
+
+/** A red to split: a verdict row, or a chain's member run alone (`chain` set). Its code and output are what a whole red is compared by. */
+export type RedRow = Pick<VerifyRun, 'command' | 'failures' | 'unreached'> & Partial<Pick<VerifyRun, 'code' | 'output' | 'ci'>> & { chain?: string };
+
+/**
+ * How much of two normalised tails the whole-red comparison reads (#566): their
+ * ends, where a red says why — and past the first lines, where two tails of one
+ * output cut at different places differ.
+ */
+export const RED_COMPARE_CHARS = 1_000;
+
+/**
+ * A red's tail as two runs of the same red print it alike (#566): colour codes
+ * stripped, the whole-output note (its log path and size) dropped, every run of
+ * digits masked — a duration, a pid, a date — and whitespace folded.
+ */
+export function normalisedTail(text: string | undefined): string {
+  return stripAnsi(text ?? '')
+    .replace(/\[the whole output[^\]\n]*\]/g, '')
+    .replace(/\d+/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Are two reds that name no failing test the same red (#566)? The same exit
+ * code and the same normalised tail — the last `RED_COMPARE_CHARS` of it when
+ * both are that long, else all of it. A `grep -q` red by construction at every
+ * baseline (no output, exit 1) is the same red each time.
+ */
+export function sameRed(a: { code?: number | null; tail?: string }, b: { code?: number | null; tail?: string }): boolean {
+  if (a.code == null || a.code !== b.code) return false;
+  const one = normalisedTail(a.tail);
+  const two = normalisedTail(b.tail);
+  if (one.length < RED_COMPARE_CHARS || two.length < RED_COMPARE_CHARS) return one === two;
+  return one.slice(-RED_COMPARE_CHARS) === two.slice(-RED_COMPARE_CHARS);
+}
+
+/**
+ * Which of a verification's reds are the phase's OWN, which it INHERITED, and
+ * which nothing can tell apart (steady-console phase 17, #566 #479 #693).
  *
- * Per command, against that line's baseline: a line green (or never measured)
- * on the base tree owns every red it has now; a line red there too gives the
- * failing tests it named then to the inheritance and keeps the rest. When
- * either side named no test — a crash, a compiler error, output nothing can
- * itemise — the whole command is compared instead: red on the base tree, red
- * now, inherited. A chain's MEMBER is compared with that member's own line
- * when the baseline broke the chain down too, else with the chain's: green
- * there, every member was green.
+ * Per command, against that line's baseline:
+ *  - a line green (or never measured) on the base tree owns every red it has
+ *    now — and so does a line the base tree could not RUN (`environment`, a
+ *    Docker engine down, a dependency not installed): a line that could not
+ *    run is no baseline, and inherits nothing (#479);
+ *  - a red that never reached the files it names, or whose base did not, is own
+ *    (one-pool phase 20, #357);
+ *  - failures named now are compared test by test with the ones named then:
+ *    the ones already there are inherited, the rest own — and against a base
+ *    red that named NONE, all of them are own (#566: pytest's FAILED lines read
+ *    nothing, and every new failure passed as inherited);
+ *  - nothing named now: the two reds are compared WHOLE, by exit code and
+ *    normalised tail (`sameRed`) — the same red is inherited, as a `grep -q`
+ *    red at every baseline always was; anything else is `undetermined`, and a
+ *    person is asked (#693: a 3-second red that ran no test was inherited from
+ *    a two-hour red that named real failures).
+ * A chain's MEMBER is compared with that member's own line when the baseline
+ * broke the chain down too, else with the chain's: green there, every member
+ * was green.
+ * A red CI concluded (`row.ci`, steady-console phase 47, #699) is never
+ * inherited: CI judged the phase's own head, whatever the base tree did.
  */
 export function splitReds(
   broke: readonly RedRow[], baseline: readonly BaselineLine[] | undefined,
-): { own: RedShare[]; inherited: RedShare[] } {
+): { own: RedShare[]; inherited: RedShare[]; undetermined: UndeterminedRed[] } {
   const own: RedShare[] = [];
   const inherited: RedShare[] = [];
+  const undetermined: UndeterminedRed[] = [];
+  // A line the baseline deferred and never measured (steady-console phase 20)
+  // is no baseline: nothing is inherited from it.
+  const measured = baseline?.filter((line) => line.from !== 'deferred');
   for (const row of broke) {
     const failures = row.failures ?? [];
-    const share = (ids: string[]): RedShare => ({ command: row.command, ...(row.chain ? { chain: row.chain } : {}), failures: ids });
-    const base = baseline?.find((line) => line.command === foldCommand(row.command))
-      ?? (row.chain ? baseline?.find((line) => !line.chain && line.command === foldCommand(row.chain!)) : undefined);
-    if (!base || base.ok) { own.push(share(failures)); continue; }
+    const share = (ids: string[]): RedShare => ({
+      command: row.command, ...(row.chain ? { chain: row.chain } : {}), ...(row.ci ? { ci: true as const } : {}), failures: ids,
+    });
+    const base = measured?.find((line) => line.command === foldCommand(row.command))
+      ?? (row.chain ? measured?.find((line) => !line.chain && line.command === foldCommand(row.chain!)) : undefined);
+    if (!base || base.ok || row.ci) { own.push(share(failures)); continue; }
+    // A line the machine stopped on the base tree said nothing about the work
+    // there (#479): whatever is red on it now is the phase's.
+    if (base.environment) { own.push(share(failures)); continue; }
     // A red that never reached the files it names checked nothing (one-pool
     // phase 20, #357): it cannot have come with the base tree — the line is
     // the phase's own until it reads what it names.
@@ -410,13 +523,35 @@ export function splitReds(
     // line read no file, so whatever this one reads now is the phase's.
     if (row.unreached?.length || base.unreached?.length) { own.push(share(failures)); continue; }
     const before = base.failures ?? [];
-    if (!failures.length || !before.length) { inherited.push(share(failures)); continue; }
-    const mine = failures.filter((id) => !before.includes(id));
-    const theirs = failures.filter((id) => before.includes(id));
-    if (mine.length) own.push(share(mine));
-    if (theirs.length) inherited.push(share(theirs));
+    if (failures.length) {
+      // Failures named now against a base red that named none (#566).
+      if (!before.length) { own.push(share(failures)); continue; }
+      const mine = failures.filter((id) => !before.includes(id));
+      const theirs = failures.filter((id) => before.includes(id));
+      if (mine.length) own.push(share(mine));
+      if (theirs.length) inherited.push(share(theirs));
+      continue;
+    }
+    // Nothing named now: the whole red (#566, #693). Against a base red that
+    // NAMED failures it is never the same red — a red that ran no test is not
+    // the suite that failed two hours long — so a person is asked.
+    const tail = outputTail(row.output);
+    if (!before.length && sameRed({ code: row.code ?? null, tail }, { code: base.code, tail: base.tail ?? '' })) { inherited.push(share([])); continue; }
+    undetermined.push({ ...share([]), code: row.code ?? null, tail, before: { code: base.code, tail: base.tail ?? '' } });
   }
-  return { own, inherited };
+  return { own, inherited, undetermined };
+}
+
+/**
+ * The lines the ledgers once found waiting on a Docker engine that did not
+ * answer (steady-console phase 17, #470) — folded commands, whatever their
+ * words: a line that hides its Docker call (`task verify:local`) is
+ * Docker-backed from the run that showed it, and probed for before it starts.
+ */
+export function dockerBackedLines(rows: readonly LedgerRow[]): Set<string> {
+  const lines = new Set<string>();
+  for (const row of rows) if (row.environment && isDockerDown(row.environment)) lines.add(row.command);
+  return lines;
 }
 
 /** Was this red NOT failing on this run of its line? A cut run, or a red that named nothing, cannot say. */

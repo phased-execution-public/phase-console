@@ -138,6 +138,32 @@ pe_outer_checkout() {
   printf '%s' "$r"
 }
 
+# pe_submodule_paths <root> [prefix] [depth] → every submodule path the
+# `.gitmodules` files under <root> declare, one root-relative path per line,
+# recursively: each declared path whose checkout holds a `.gitmodules` of its
+# own brings its own paths, prefixed with it, to depth 5 (the console's
+# SUBMODULE_DEPTH_CAP, `submoduleDirs` in git-browse.ts). The first level is
+# declared paths initialised or not — a declaration is part of the estate
+# either way; deeper levels exist by having their `.gitmodules` on disk.
+# Absolute paths and paths holding a `..` are dropped: a root-relative path is
+# the only kind that can be a repository key (#484, #521).
+pe_submodule_paths() {  # pe_submodule_paths <root> [prefix] [depth]
+  local root="${1:-.}" prefix="${2:-}" depth="${3:-0}" path
+  [ -f "$root/.gitmodules" ] || return 0
+  [ "$depth" -lt 5 ] || return 0
+  git config --file "$root/.gitmodules" --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+    | while read -r _ path; do
+        case "$path" in
+          /*|*..*) continue ;;            # absolute, or not root-relative
+          '') continue ;;
+        esac
+        printf '%s\n' "${prefix}${path}"
+        if [ -f "$root/$path/.gitmodules" ]; then
+          pe_submodule_paths "$root/$path" "${prefix}${path}/" "$((depth + 1))"
+        fi
+      done
+}
+
 # pe_instance_root → the repository root this session is working in
 pe_instance_root() {
   pe_path_resolve "$(pe_docs_root)"
@@ -280,4 +306,50 @@ pe_instance_state_dir() {
   home="$(pe_state_home)"
   id="$(pe_instance_id "$1")"
   if [ -d "$home/instances/$id" ]; then printf '%s/instances/%s' "$home" "$id"; else printf '%s' "$home"; fi
+}
+
+# ---- Instants as integers (steady-console phase 26, #564) -------------------
+# A delegation's grant, expiry and revocation are UTC instants written
+# `YYYY-MM-DDTHH:MM:SSZ`. BSD and GNU `date` spell a conversion differently, so
+# the engine and gate-approve.sh convert with integer arithmetic alone (Howard
+# Hinnant's civil-day algorithms) and never ask `date` anything but the time.
+
+# pe_days_from_civil <y> <m> <d> → days since 1970-01-01 (proleptic Gregorian)
+pe_days_from_civil() {
+  local y=$((10#$1)) m=$((10#$2)) d=$((10#$3)) era yoe mp doy doe
+  if [ "$m" -le 2 ]; then y=$((y - 1)); fi
+  era=$(( (y >= 0 ? y : y - 399) / 400 ))
+  yoe=$(( y - era * 400 ))
+  if [ "$m" -gt 2 ]; then mp=$((m - 3)); else mp=$((m + 9)); fi
+  doy=$(( (153 * mp + 2) / 5 + d - 1 ))
+  doe=$(( yoe * 365 + yoe / 4 - yoe / 100 + doy ))
+  printf '%s' "$(( era * 146097 + doe - 719468 ))"
+}
+
+# pe_epoch_iso <seconds> → YYYY-MM-DDTHH:MM:SSZ, UTC (seconds ≥ 0)
+pe_epoch_iso() {
+  local t=$(( $1 )) z sod era doe yoe y doy mp d m
+  z=$(( t / 86400 + 719468 )); sod=$(( t % 86400 ))
+  era=$(( z / 146097 )); doe=$(( z - era * 146097 ))
+  yoe=$(( (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 ))
+  y=$(( yoe + era * 400 )); doy=$(( doe - (365 * yoe + yoe / 4 - yoe / 100) ))
+  mp=$(( (5 * doy + 2) / 153 )); d=$(( doy - (153 * mp + 2) / 5 + 1 ))
+  if [ "$mp" -lt 10 ]; then m=$((mp + 3)); else m=$((mp - 9)); fi
+  if [ "$m" -le 2 ]; then y=$((y + 1)); fi
+  printf '%04d-%02d-%02dT%02d:%02d:%02dZ' "$y" "$m" "$d" $((sod / 3600)) $((sod % 3600 / 60)) $((sod % 60))
+}
+
+# pe_iso_epoch <YYYY-MM-DDTHH:MM:SSZ> → seconds since the epoch; exit 1 for a
+# string of another shape or an instant that does not exist (2026-02-30).
+pe_iso_epoch() {
+  case "$1" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+    *) return 1 ;;
+  esac
+  local mo=$((10#${1:5:2})) d=$((10#${1:8:2})) h=$((10#${1:11:2})) mi=$((10#${1:14:2})) s=$((10#${1:17:2})) days
+  [ "$mo" -ge 1 ] && [ "$mo" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le 31 ] || return 1
+  [ "$h" -le 23 ] && [ "$mi" -le 59 ] && [ "$s" -le 59 ] || return 1
+  days="$(pe_days_from_civil "${1:0:4}" "$mo" "$d")"
+  [ "$(pe_epoch_iso $((days * 86400)))" = "${1:0:10}T00:00:00Z" ] || return 1
+  printf '%s' "$(( days * 86400 + h * 3600 + mi * 60 + s ))"
 }

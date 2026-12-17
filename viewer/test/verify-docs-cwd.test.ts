@@ -22,7 +22,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { docsOnlyLine, missingFiles, namedFiles, verifyPhase } from '../server/runner/verify.ts';
 import { splitReds } from '../server/runner/verify-ledger.ts';
@@ -81,8 +81,9 @@ test('VD-2 (#357): a red that never reached its file is the phase\'s own, whatev
   // (the body was not written yet): still the phase's own.
   const reached = splitReds([{ command: LINE, failures: [] }], [{ ...baseline[0]!, unreached: [row.unreached![0]!] }]);
   assert.equal(reached.inherited.length, 0, JSON.stringify(reached));
-  // And a red both sides really read is still inherited, as #103 decided.
-  const both = splitReds([{ command: LINE, failures: [] }], baseline);
+  // And a red both sides really read is still inherited, as #103 decided —
+  // the same red whole: its exit code and its (empty) tail (#566).
+  const both = splitReds([{ command: LINE, failures: [], code: 2, output: '' }], baseline);
   assert.equal(both.inherited.length, 1);
 });
 
@@ -115,4 +116,61 @@ test('VD-3: a docs-only line names only docs/ paths and does not cd; the readers
   assert.deepEqual(namedFiles('gh issue list -R org/repo'), [], 'a word another command takes is never a path');
   const { docsRoot } = layout('x\n');
   assert.deepEqual(missingFiles('cd docs && grep -q x nope.md', docsRoot), ['docs/nope.md'], 'its own cd honoured, named from where the line starts');
+});
+
+/**
+ * A mirror whose ROOT is mounted (a hub's superproject mirror): its `docs/` is
+ * the run branch's copy, which stops where the run forked, with a mount under
+ * `trade/backend` — and the docs root the session writes in beside it.
+ */
+function rootedMirror(release: boolean): { mirror: string; docsRoot: string; mount: string } {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'pc-vdocs-rooted-')));
+  TRASH.push(base);
+  const mirror = join(base, 'integration');
+  const docsRoot = join(base, 'hub');
+  for (const root of [mirror, docsRoot]) {
+    mkdirSync(join(root, 'docs', 'handoffs', 'p', 'releases'), { recursive: true });
+    writeFileSync(join(root, 'docs', 'handoffs', 'p', 'releases', 'release-c.md'), 'C\n');
+    mkdirSync(join(root, 'trade', 'backend', 'docs'), { recursive: true });
+  }
+  if (release) writeFileSync(join(docsRoot, 'docs', 'handoffs', 'p', 'releases', 'release-d.md'), 'D\n');
+  // The mount's own docs/ is the run branch's code: only the mirror has this one.
+  writeFileSync(join(mirror, 'trade', 'backend', 'docs', 'api.md'), 'api\n');
+  return { mirror, docsRoot, mount: join(mirror, 'trade', 'backend') };
+}
+
+test('VD-4 (#515, #516): in a mirror whose root is mounted, and from a mounted Verify in, a docs line reads the docs root', async () => {
+  const LINE_D = '- `test -s docs/handoffs/p/releases/release-d.md`';
+  // The issue's own test: the mirror's root carries a stale docs/ without release-d.md.
+  const held = rootedMirror(true);
+  const green = await verifyPhase(LINE_D, { cwd: held.mirror, docsRoot: held.docsRoot, mirrorRoot: held.mirror });
+  assert.equal(green.ok, true, green.reason);
+  assert.equal(green.ran[0]!.ranIn, held.docsRoot, 'it ran where the docs are');
+  const lacking = rootedMirror(false);
+  const red = await verifyPhase(LINE_D, { cwd: lacking.mirror, docsRoot: lacking.docsRoot, mirrorRoot: lacking.mirror });
+  assert.equal(red.ok, false, 'and fails when the docs root does not have it');
+
+  // From a mounted `Verify in: trade/backend`, `../../docs/…` climbs to the root's docs/.
+  const CLIMB = '- `test -s ../../docs/handoffs/p/releases/release-d.md`';
+  const climbed = await verifyPhase(CLIMB, { cwd: held.mount, docsRoot: held.docsRoot, mirrorRoot: held.mirror });
+  assert.equal(climbed.ok, true, climbed.reason);
+  assert.equal(climbed.ran[0]!.ranIn, join(held.docsRoot, 'trade', 'backend'), 'at the docs root\'s counterpart of its directory');
+  // …and from a clean export of that mount, carried over from where it stands in place.
+  const exportDir = join(realpathSync(mkdtempSync(join(tmpdir(), 'pc-vdocs-export-'))), 'trade', 'backend');
+  TRASH.push(dirname(dirname(exportDir)));
+  mkdirSync(exportDir, { recursive: true });
+  const exported = await verifyPhase(CLIMB, { cwd: exportDir, inPlace: held.mount, docsRoot: held.docsRoot, mirrorRoot: held.mirror });
+  assert.equal(exported.ok, true, exported.reason);
+  assert.equal(exported.ran[0]!.ranIn, join(held.docsRoot, 'trade', 'backend'));
+
+  // A mount's OWN docs/ is the run branch's code, read where it stands.
+  const own = await verifyPhase('- `test -s docs/api.md`', { cwd: held.mount, docsRoot: held.docsRoot, mirrorRoot: held.mirror });
+  assert.equal(own.ok, true, own.reason);
+  assert.equal(own.ran[0]!.ranIn, undefined, 'never moved');
+
+  // Which lines qualify, from where they stand.
+  assert.equal(docsOnlyLine('test -s ../../docs/x.md', 'trade/backend'), true);
+  assert.equal(docsOnlyLine('test -s docs/x.md', 'trade/backend'), false, 'the mount\'s own docs/');
+  assert.equal(docsOnlyLine('test -s ../../../docs/x.md', 'trade/backend'), false, 'a path that leaves the root');
+  assert.equal(docsOnlyLine('test -s docs/../../x.md'), false, 'nor one that climbs out through docs/');
 });

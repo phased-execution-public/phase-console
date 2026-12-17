@@ -46,6 +46,8 @@ process.env.XDG_STATE_HOME = STATE_HOME;
 process.env.XDG_CONFIG_HOME = join(STATE_HOME, 'config');
 process.env.PHASE_CONSOLE_LOG = '';
 
+// The vetted bash (#509) — after the redirect above, as every server module here is.
+const { vettedBash } = await import('../server/vetted-bash.ts');
 const { SKILL_DIR } = await import('../server/config.ts');
 const { Service } = await import('../server/service.ts');
 const { planWrite, GATE_DOOR_CONSOLE_ENV } = await import('../server/writes.ts');
@@ -113,7 +115,7 @@ const UNATTENDED = {
 
 /** Run one of the skill's scripts the way a session's Bash call would: no terminal on stdin. */
 function script(name: string, args: string[], root: string, env: Record<string, string> = {}) {
-  const run = spawnSync('bash', [join(SCRIPTS, name), ...args], {
+  const run = spawnSync(vettedBash(), [join(SCRIPTS, name), ...args], {
     env: { ...process.env, PE_OWNER: '', PE_OUTCOME_FILE: '', PE_SESSION_KIND: '', CLAUDECODE: '', PE_GATE_DOOR: '', ...env, DOCS_ROOT: root },
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',

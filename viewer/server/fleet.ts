@@ -28,7 +28,7 @@ import {
   markInstanceStopped,
   releaseLaneToken,
 } from '../shared/instances.mjs';
-import { SKILL_DIR } from './config.ts';
+import { SKILL_DIR, refreshServerStale } from './config.ts';
 import { requestShutdown } from './lifecycle.ts';
 import { log } from './log.ts';
 
@@ -76,7 +76,21 @@ export type HeartbeatFacts = {
   lanes: { live: number; max: number };
   needsYou: number | null;
   lastRemoteAt: string | null;
+  /** The client this console serves — `distRev()`, which a build moves under a running process. */
   build: { version: string | null; rev: string | null };
+  /**
+   * The console copy this process runs from (`SKILL_DIR`) and the commit it
+   * BOOTED (`bootRev()`) — steady-console phase 11, N-42/N-43: what an update
+   * of the copy reads to find every other console running old code from it.
+   */
+  copy: string;
+  bootRev: string | null;
+  /**
+   * The flags it runs with, as a restart hands them back (`replayableArgs` of its
+   * argv — steady-console phase 12, N-46): what the fleet's unit-less start, a
+   * foreground `start <name>` and `install --adopt` replay. Absent: not written.
+   */
+  flags?: string[];
 };
 
 /** `Heartbeat`'s constructor options — the real filesystem/clock by default, injectable for a test (#155 PS-2). */
@@ -139,6 +153,9 @@ export class Heartbeat {
   }
 
   beat(): void {
+    // `serverStale`'s verdict is renewed here, off every request's path (N-44):
+    // at most once per SERVER_STALE_REFRESH_MS, and never thrown into the beat.
+    void refreshServerStale().catch(() => undefined);
     // #155: a console running from a temporary prefix never joins the census
     // — its identity will not outlive the prefix, and a sibling reading it as
     // a live peer meanwhile is exactly the leak this guards against.
@@ -166,6 +183,9 @@ export class Heartbeat {
           needsYou: facts.needsYou,
           lastRemoteAt: facts.lastRemoteAt,
           build: facts.build,
+          copy: facts.copy,
+          bootRev: facts.bootRev,
+          flags: facts.flags,
         },
         this.opts.env,
       );

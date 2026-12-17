@@ -97,7 +97,7 @@ import {
 import { formatAccounts, runSetupSchema, type RunSetupField, type RunSetupValues } from './model/schema';
 import type { CategoryId } from './model/categories';
 import { FlatForm, accountWho } from './sections';
-import { BASELINE, seedFor, type Origins } from './model/seed';
+import { BASELINE, machineRefusal, seedFor, type Origins } from './model/seed';
 import { preludeDraft } from './model/facts';
 import {
   matchingPreset,
@@ -251,10 +251,22 @@ export function RunSetup({
   const rawPrefsKey = JSON.stringify(rawPrefs);
   const contextKey = JSON.stringify(context);
   const skillsKey = defaultSkills.join(',');
+  // The machine login's refusal, when it refuses a start — a new run then opens on auto (#545).
+  const refusal = machineRefusal(accounts);
   const [seedBase, originsBase] = useMemo(
-    () => seedFor(mode, { run, prefs, rawPrefs, qaMode, context, defaultSkills, memory }),
+    () =>
+      seedFor(mode, {
+        run,
+        prefs,
+        rawPrefs,
+        qaMode,
+        context,
+        defaultSkills,
+        memory,
+        machineRefusal: refusal,
+      }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [mode, run, prefsKey, rawPrefsKey, qaMode, contextKey, skillsKey, memory],
+    [mode, run, prefsKey, rawPrefsKey, qaMode, contextKey, skillsKey, memory, refusal],
   );
 
   // `null` per field means "the operator has not said" — the seed keeps

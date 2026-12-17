@@ -274,7 +274,9 @@ test('MP-4: a dated id and an alias that resolves to its canonical id are the SA
     [PINNED, PINNED],
     // Measured: the CLI reports Fable's 1M session without the suffix.
     ['claude-fable-5-1[1m]', 'claude-fable-5-1'],
-    ['fable[1m]', 'claude-fable-5-1'],
+    // `fable`'s canonical id is 5-2 since steady-console phase 33's model-table
+    // read (2026-12-17); 5-1 is its own dated id, no longer the alias's target.
+    ['fable[1m]', 'claude-fable-5-2'],
   ] as const) {
     const r = stubbedPlan();
     const seen: SpawnRequest[] = [];

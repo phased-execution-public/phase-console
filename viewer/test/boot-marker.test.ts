@@ -53,7 +53,7 @@ import {
   writeBootMarker,
 } from '../server/crash-ledger.ts';
 import type { Entry } from '../server/log.ts';
-import { sandbox, spawnConsole } from './spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole } from './spawn-console.ts';
 
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
@@ -111,15 +111,12 @@ test('BM-1: a console killed after 10,000 log lines is on the ledger at the next
   const markers = bootMarkerDir(instanceDir);
   const port = await freePort();
   const consoles: ChildProcess[] = [];
-  const launch = (stdio: 'ignore' | 'pipe' = 'ignore'): ChildProcess => {
-    const { child } = spawnConsole(VIEWER_DIR, port, ['--log-file', logFile], { sandbox: box, withRoot: true, stdio });
+  const launch = (stdio: 'ignore' | 'pipe' = 'ignore', portHeld = false): ChildProcess => {
+    const { child } = spawnConsole(VIEWER_DIR, port, ['--log-file', logFile], { sandbox: box, withRoot: true, stdio, portHeld });
     consoles.push(child);
     return child;
   };
-  t.after(() => {
-    for (const child of consoles) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    box.cleanup();
-  });
+  t.after(async () => { await endConsoles(box, consoles); });
 
   const first = launch();
   assert.ok(await up(port), 'the first console never answered');
@@ -134,7 +131,7 @@ test('BM-1: a console killed after 10,000 log lines is on the ledger at the next
   // A duplicate the port refuses. It writes its own start and exit into the
   // same log — the pair that read as a clean ending — and nothing else.
   const before = readFileSync(join(markers, `${first.pid}.json`), 'utf8');
-  const duplicate = launch('pipe');
+  const duplicate = launch('pipe', true);
   let said = '';
   duplicate.stdout?.resume();
   duplicate.stderr?.setEncoding('utf8');

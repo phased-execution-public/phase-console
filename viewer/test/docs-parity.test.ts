@@ -192,7 +192,7 @@ const CATEGORY_COUNT_WORDS: Record<string, number> = {
   'twenty-eight': 28,
   'twenty-nine': 29,
   thirty: 30,
-  'thirty-one': 31, 'thirty-two': 32,
+  'thirty-one': 31, 'thirty-two': 32, 'thirty-three': 33,
 };
 
 test('docs/phone.md documents every push category, and the right number of them', () => {
@@ -976,9 +976,14 @@ test('the skill\'s flag documents never name a flag no script implements', () =>
   // file also happened to carry, and it read as invented for that reason alone.
   // Only THIS direction widens: whether every `.mjs` flag is also documented is
   // a separate editorial question, and the test below deliberately still asks it
-  // of the helper `.sh` scripts alone.
+  // of the helper `.sh` scripts alone. `viewer/scripts/*.mjs` joins for the same
+  // reason: a maintainer types them the same way (`stress-files.mjs --copies`
+  // was the first flag no root helper happened to carry).
   for (const file of readdirSync(`${root}scripts/`).filter((f) => f.endsWith('.mjs'))) {
     for (const m of read(`scripts/${file}`).matchAll(/'(--[a-z][a-z0-9-]*)'/g)) universe.add(m[1]);
+  }
+  for (const file of readdirSync(`${root}viewer/scripts/`).filter((f) => f.endsWith('.mjs'))) {
+    for (const m of read(`viewer/scripts/${file}`).matchAll(/'(--[a-z][a-z0-9-]*)'/g)) universe.add(m[1]);
   }
 
   const invented = [...new Set(skill.match(/--[a-z][a-z0-9-]*/g) ?? [])]

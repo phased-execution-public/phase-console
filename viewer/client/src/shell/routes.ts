@@ -37,7 +37,7 @@
  *    is ignored, never guessed at.
  */
 
-import { DEFAULT_HEAD, DESTINATIONS, ROUTE_HEADS } from '@shared/route-meta.js';
+import { ACCOUNT_BAYS, DEFAULT_HEAD, DESTINATIONS, ROUTE_HEADS } from '@shared/route-meta.js';
 import {
   handoffHref,
   laneHref,
@@ -286,6 +286,9 @@ export const insightsHref = (plan?: string): string => (plan ? `#/insights?plan=
 /** Settings, a section of it, or either with the search (`?q=`) the place answers. */
 export const settingsHref = (section?: string, query?: Query): string =>
   hrefOf(section ? `settings/${enc(section)}` : 'settings', query);
+/** Settings ▸ Accounts on one of its bays (`ACCOUNT_BAYS`) — the first bay's address carries none. */
+export const accountsHref = (bay?: string, query?: Query): string =>
+  settingsHref('accounts', { ...query, ...(bay && bay !== ACCOUNT_BAYS[0] ? { bay } : {}) });
 export const runHref = (slug: string): string => planHref(slug, 'run');
 /**
  * A reading of the plan's Run view (quiet-console phase 11): the live run

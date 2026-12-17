@@ -21,7 +21,7 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +31,7 @@ import {
   type Note, type NoteHandoff, type NoteMessage, type NoteRuling,
 } from '../server/parse/notes.ts';
 import { parseHandoff } from '../server/parse/handoff.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SKILL = fileURLToPath(new URL('../../', import.meta.url));
 const ENGINE = join(SKILL, 'scripts', 'phase-graph.sh');
@@ -50,6 +51,7 @@ type Corpus = {
 
 function handoff(
   root: string, phase: number, title: string, status: string, completed: string, section: string,
+  writtenAt = `${completed}T00:00:00Z`,
 ): NoteHandoff {
   const source = `phase-${String(phase).padStart(2, '0')}-${title}`;
   const body = [
@@ -72,8 +74,13 @@ function handoff(
     'none',
     '',
   ].join('\n');
-  writeFileSync(join(root, 'docs', 'handoffs', 'diamond', `${source}.md`), body);
-  return { phase, source, done: status === 'complete', completed, body };
+  const file = join(root, 'docs', 'handoffs', 'diamond', `${source}.md`);
+  writeFileSync(file, body);
+  // The engine orders a handoff's notes by when the file was last written — its
+  // last commit, else its mtime (#661) — and this fixture is no repository, so
+  // the file's mtime is pinned to the time the twin is told: one clock for both.
+  utimesSync(file, new Date(writtenAt), new Date(writtenAt));
+  return { phase, source, done: status === 'complete', completed, writtenAt, body };
 }
 
 function corpus(): Corpus {
@@ -161,7 +168,7 @@ function corpus(): Corpus {
 }
 
 function bash(box: Corpus, args: string[], extra: Record<string, string> = {}): string {
-  return execFileSync('/bin/bash', [ENGINE, 'diamond', ...args], {
+  return execFileSync(vettedBash(), [ENGINE, 'diamond', ...args], {
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -291,6 +298,29 @@ test('the bound keeps the newest and both readers append the same trailer', () =
   assert.equal(fromBash[0].text, 'note number 10');
   assert.equal(fromBash[10].text, 'note number 20');
   assert.equal(fromBash[NOTES_MAX - 1].text, 'the left half owns the parser: - #106: read the columns by header, never by index; - #107: the fixture stays frozen.');
+});
+
+test('past the bound, two same-day handoffs are ordered by when each was written, not by phase number (#661)', () => {
+  const box = corpus();
+  // Phases 2 and 3 finished on the same day; 3 was written in the morning, 2
+  // in the afternoon. A day cannot order them, so the bound used to keep the
+  // higher NUMBER (3) and drop the later note (2).
+  box.handoffs = [
+    box.handoffs[0],
+    handoff(box.root, 2, 'left', 'complete', '2026-01-04', '- **Phase 4:** written in the afternoon.', '2026-01-04T15:00:00Z'),
+    handoff(box.root, 3, 'right', 'complete', '2026-01-04', '- **Phase 4:** written in the morning.', '2026-01-04T09:00:00Z'),
+    box.handoffs[3],
+  ];
+  box.rulings = [];
+  box.messages = [];
+  writeFileSync(box.rulingsFile, '');
+  writeFileSync(box.messagesFile, '');
+
+  const fromBash = bashNotes(box, 4, { NOTES_MAX: '1' });
+  assert.deepEqual(twinNotes(box, 4, { max: 1 }), fromBash);
+  assert.deepEqual(fromBash.map((n) => n.text), ['written in the afternoon.', '… and 3 older notes, not shown']);
+  // What a note prints as `at` is still what its handoff says.
+  assert.equal(fromBash[0].at, '2026-01-04');
 });
 
 test('a note is clipped to the same length by both readers', () => {

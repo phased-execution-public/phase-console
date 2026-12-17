@@ -16,6 +16,9 @@
  *       `**Verify timeout:**` for the plan — read by bash and by its JS twin
  * VT-4  otherwise the limit scales with the line's own measured history
  * (VT-5, the restart drain reading the same limit, is in `restart-drain.test.ts`.)
+ * VT-6  (steady-console phase 18, #480) a line cut ONCE and not run again,
+ *       because what it left alive holds a port, parks `verify-timeout` naming
+ *       the survivor — and never says "twice"
  */
 
 // Redirects XDG_STATE_HOME/XDG_CONFIG_HOME before anything resolves them.
@@ -37,7 +40,7 @@ import {
   type LedgerRow,
 } from '../server/runner/verify-ledger.ts';
 import { parsePlan, verifyTimeoutFor } from '../server/parse/plan.ts';
-import { readVerifyTimeout } from '../server/engine.ts';
+import { ENGINE_RETRY_BACKOFF_MS, readVerifyTimeout, setEngineRetryBackoff } from '../server/engine.ts';
 
 const { SKILL_DIR } = await import('../server/config.ts');
 
@@ -64,7 +67,7 @@ type Harness = { root: string; scriptsDir: string; done: (phase: number) => void
  * `.done-<N>` marker exists; `--verify-timeout` answers `verifyTimeout` (the
  * engine's own `minutes<TAB>source`, or silence).
  */
-function harness(phases: number[], opts: { verifyTimeout?: string } = {}): Harness {
+function harness(phases: number[], opts: { verifyTimeout?: string; verifyTimeoutDies?: boolean } = {}): Harness {
   const root = scratch('pc-vt-');
   const scriptsDir = join(root, 'scripts');
   mkdirSync(scriptsDir, { recursive: true });
@@ -80,7 +83,7 @@ case "$2" in
   --gate-status) echo "clear (no gate)" ;;
   --boot-prompt) echo "BOOT phase $3 of $1" ;;
   --size) echo M ;;
-  --verify-timeout) printf ${JSON.stringify(opts.verifyTimeout ?? '')} ;;
+  --verify-timeout) ${opts.verifyTimeoutDies ? 'exit 139' : `printf ${JSON.stringify(opts.verifyTimeout ?? '')}`} ;;
 esac
 exit 0
 `, { mode: 0o755 });
@@ -274,6 +277,61 @@ test('VT-3: the runner gives every command the plan\'s limit and records which l
   assert.deepEqual(state.phases['1'].verifyLimit, { ms: 90 * MIN, source: 'phase', commands: [{ command: SUITE, ms: 90 * MIN, source: 'phase' }] });
 });
 
+test('VT-3: a `--verify-timeout` read the engine could not answer falls back to the plan as the console parses it — 60m stays 60m, and the fallback is journalled (#485)', async () => {
+  // Measured on hub, 2026-10-31: a plan whose §Session budget said 60m had all
+  // six lines cut at the 30-minute default, because the failed engine call was
+  // caught and read as a plan that names no limit.
+  setEngineRetryBackoff(10);
+  try {
+    const h = harness([1], { verifyTimeoutDies: true });
+    const plan = parsePlan('# demo\n\n## Session budget\n\n> **Budget:** ~200K\n> **Verify timeout:** 60m\n', 'demo', 'docs/plans/demo.md');
+    const seen: VerifyOptions[] = [];
+    const runner = new Runner({
+      scriptsDir: h.scriptsDir,
+      spawn: async (req: SpawnReq) => { h.done(phaseOf(req)); return success('sid-1'); },
+      verify: async (_text: string, opts: VerifyOptions) => {
+        seen.push(opts);
+        return { ok: true, reason: '1 command green', notRun: [], ran: [{ command: SUITE, ok: true, code: 0, ms: 5, output: '' }] };
+      },
+      verificationText: () => `\`${SUITE}\``,
+      verifyTimeout: (_slug: string, phase: number) => verifyTimeoutFor(plan, phase),
+    } as never);
+    const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+    await runner.wait();
+    assert.equal(state.phases['1'].status, 'done');
+    assert.equal(seen[0].timeoutFor?.(SUITE), 60 * MIN, 'the plan\'s 60 minutes, not the 30-minute default');
+    assert.deepEqual(state.phases['1'].verifyLimit, { ms: 60 * MIN, source: 'plan', commands: [{ command: SUITE, ms: 60 * MIN, source: 'plan' }] });
+    const fallback = journal(h.root, state).filter((line) => line.event === 'phase.verify-limit-fallback');
+    assert.equal(fallback.length, 1);
+    assert.equal(fallback[0].phase, 1);
+    assert.equal(fallback[0].data.minutes, 60);
+    assert.equal(fallback[0].data.source, 'plan');
+    assert.match(String(fallback[0].data.error), /--verify-timeout died with exit 139, twice/);
+  } finally {
+    setEngineRetryBackoff(ENGINE_RETRY_BACKOFF_MS);
+  }
+});
+
+test('VT-3: a `--verify-timeout` read that ANSWERED is the engine\'s word — no fallback, even when the console\'s parser would say otherwise', async () => {
+  const h = harness([1], { verifyTimeout: '' });
+  const plan = parsePlan('# demo\n\n## Session budget\n\n> **Budget:** ~200K\n> **Verify timeout:** 60m\n', 'demo', 'docs/plans/demo.md');
+  const seen: VerifyOptions[] = [];
+  const runner = new Runner({
+    scriptsDir: h.scriptsDir,
+    spawn: async (req: SpawnReq) => { h.done(phaseOf(req)); return success('sid-1'); },
+    verify: async (_text: string, opts: VerifyOptions) => {
+      seen.push(opts);
+      return { ok: true, reason: '1 command green', notRun: [], ran: [{ command: SUITE, ok: true, code: 0, ms: 5, output: '' }] };
+    },
+    verificationText: () => `\`${SUITE}\``,
+    verifyTimeout: (_slug: string, phase: number) => verifyTimeoutFor(plan, phase),
+  } as never);
+  const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+  await runner.wait();
+  assert.equal(seen[0].timeoutFor?.(SUITE), VERIFY_TIMEOUT_MS, 'an engine that answered "no limit" is not second-guessed');
+  assert.equal(journal(h.root, state).filter((line) => line.event === 'phase.verify-limit-fallback').length, 0);
+});
+
 /* ------------------------------------------------------------------ *
  * VT-4 — otherwise the line's own measured history scales it
  * ------------------------------------------------------------------ */
@@ -339,4 +397,30 @@ test('VT-4: the ledger is append-only NDJSON that skips what it cannot read and 
   appendLedger(file, [row('npm test', 9)]);
   assert.deepEqual(readLedger(file, 'demo').map((entry) => [entry.command, entry.ms]), [[SUITE, 5], ['npm test', 9]]);
   assert.deepEqual(readLedger(join(dir, 'missing.ndjson'), 'demo'), []);
+});
+
+test('VT-6 (#480): a line cut ONCE and not retried because its survivor holds a port parks verify-timeout naming the survivor — never "twice"', async () => {
+  const h = harness([1]);
+  const survivor = { pid: 4242, command: 'node ./dev-server.mjs --port 3101', ports: [3101] };
+  const runner = new Runner({
+    scriptsDir: h.scriptsDir,
+    spawn: async (req: SpawnReq) => { h.done(phaseOf(req)); return success('sid-1'); },
+    verify: async (): Promise<VerifySummary> => ({
+      ok: false, reason: `\`${SUITE}\` timed out`, notRun: [], timedOut: [SUITE],
+      ran: [{ command: SUITE, ok: false, code: 124, ms: 30 * MIN, output: '[timed out or cancelled]', timedOut: true, limitMs: 30 * MIN, survivors: [survivor] }],
+    }),
+    verificationText: () => `\`${SUITE}\``,
+  } as never);
+  const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+  await runner.wait();
+  const record = state.phases['1'];
+  assert.equal(record.status, 'parked');
+  assert.equal(state.halt?.kind, 'verify-timeout');
+  assert.match(record.note ?? '', /ran past its clock and was not run again \(cut at 30 min\)/);
+  assert.match(record.note ?? '', /It left 4242 node \.\/dev-server\.mjs --port 3101 on port 3101 alive — stop it before the Re-check\./);
+  assert.doesNotMatch(record.note ?? '', /twice/);
+  assert.doesNotMatch(state.halt?.reason ?? '', /twice/);
+  const timeout = journal(h.root, state).find((line) => line.event === 'phase.verify-timeout');
+  assert.equal(timeout?.data.retried, false);
+  assert.deepEqual(timeout?.data.survivors, [survivor]);
 });

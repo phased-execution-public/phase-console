@@ -22,6 +22,7 @@ import {
   BUDGET_FREE_SCHEMES, DEFAULT_WAIT_BUDGET_MS, evaluateWait, openWaitEntry, parkedMsOf, spendsWaitBudget, waitBudgetEndOf,
 } from '../server/runner/wait-budget.ts';
 import type { PhaseRecord } from '../server/runner/state.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 test('the gh shapes parse, and a malformed one stays unpollable rather than guessed at', () => {
   assert.deepEqual(parseWatchRef('gh:acme/app#run/33123610977'), {
@@ -392,7 +393,7 @@ test('cmd-ref parity — scripts/cmd-ref.sh reads every ref as shared/proof-word
     'echo api marketplace_listing/plans/x',
   ];
   const program = `. "${script}"\nwhile IFS= read -r line; do b="$(_cmd_body "cmd:$line")"; printf '%s\\t%s\\t%s\\n' "$b" "$(_relative_path_in "$b")" "$(_cmd_script "$b")"; done`;
-  const out = execFileSync('/bin/bash', ['-c', program], { input: `${bodies.join('\n')}\n`, encoding: 'utf8' });
+  const out = execFileSync(vettedBash(), ['-c', program], { input: `${bodies.join('\n')}\n`, encoding: 'utf8' });
   const rows = out.split('\n').filter((line, i, all) => i < all.length - 1);
   assert.equal(rows.length, bodies.length);
   bodies.forEach((body, i) => {

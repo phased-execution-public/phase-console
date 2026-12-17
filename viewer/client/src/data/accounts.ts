@@ -1,7 +1,7 @@
 /** The Claude accounts this console may spend, with their meters. */
 
 import { useCallback, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { SwitchWhen } from '@shared/run-lifecycle.js';
 import { toast } from '@/ui/toast';
 import { api, type AccountView, type AccountsState } from './api';
@@ -65,6 +65,34 @@ export function clearRetired(id: string) {
  */
 export function probeEntitlement(id: string) {
   return api.accountProbeEntitlement(id);
+}
+
+/**
+ * The same check as a mutation every button of one account shares — a strip's
+ * door and its Entitlement fold press one act, so while it runs both are held.
+ * The list is patched with the answer; the caller says what it reads back.
+ */
+export function useProbeCheck(
+  id: string,
+  answered: {
+    onChecked: (out: Awaited<ReturnType<typeof probeEntitlement>>) => void;
+    onFail: (error: unknown) => void;
+  },
+) {
+  const cache = useAccountsCache();
+  const mutationKey = ['accounts', 'probe', id];
+  const check = useMutation({
+    mutationKey,
+    mutationFn: () => probeEntitlement(id),
+    onSuccess: (out) => {
+      cache.put(out.account);
+      answered.onChecked(out);
+    },
+    onError: answered.onFail,
+    onSettled: () => void cache.reread(),
+  });
+  const running = useIsMutating({ mutationKey }) > 0;
+  return { probe: () => check.mutate(), checking: running };
 }
 
 /**

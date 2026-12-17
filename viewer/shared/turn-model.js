@@ -877,16 +877,23 @@ export const READINESS_LABEL = Object.freeze({ now: 'Now', 'not-yet': 'Not yet' 
 
 /**
  * The readiness, derived once — always one word: an `upcoming` step is not
- * yet due, so is a stateless item still waiting on its due-when ref, and so is
- * one whose start is ahead of `now`; everything else is due now.
- * @param {{state?: string|null, dueWhen?: string|null, startAt?: string|null, now?: number}} item
+ * yet due, so is a stateless item still waiting on its due-when ref, so is one
+ * whose start is ahead of `now`, and — read here, so the card, the row, the
+ * bell and the fleet agree (steady-console phase 25) — so is one a person
+ * snoozed until a moment still ahead (#561) or held until a watch ref lands
+ * (N-27); everything else is due now.
+ * @param {{state?: string|null, dueWhen?: string|null, startAt?: string|null, snoozeUntil?: string|null, heldUntil?: string|null, now?: number}} item
  * @returns {Readiness}
  */
 export function readinessOf(item) {
   if (item.state === 'upcoming') return 'not-yet';
   if (!item.state && typeof item.dueWhen === 'string' && item.dueWhen) return 'not-yet';
-  const start = typeof item.startAt === 'string' ? Date.parse(item.startAt) : NaN;
-  if (Number.isFinite(start) && start > (item.now ?? Date.now())) return 'not-yet';
+  if (typeof item.heldUntil === 'string' && item.heldUntil) return 'not-yet';
+  const now = item.now ?? Date.now();
+  for (const at of [item.startAt, item.snoozeUntil]) {
+    const start = typeof at === 'string' ? Date.parse(at) : NaN;
+    if (Number.isFinite(start) && start > now) return 'not-yet';
+  }
   return 'now';
 }
 

@@ -44,7 +44,9 @@ plugins a person switched on for autopilot — named as `enabledPlugins` in the 
 `--setting-sources project,local`: the repository's settings and the run's own load, the operator's
 user-level hooks, plugins and skills do not. A skill your plan names arrives as ONE line, `Before you
 start: Call the Skill tool with "<plugin>:<name>".` — make each call; the journal records named against
-invoked (`phase.skill-invoked`). A seeded mattpocock skill brings the six-line unattended adapter, which
+invoked (`phase.skill-invoked`). A QUALIFIED `plugin:skill` the plan's Skills line names also loads that
+plugin for the phase's session (N-17): installed in the console's config dir, it is switched on in the
+phase's own settings variant with nobody pressing anything. A seeded mattpocock skill brings the six-line unattended adapter, which
 rules where its words assume a person. Under `operator-config` your config dir decides, as in 8.0.
 
 **Say how far a long operation has got** (a sweep, a migration, a batch of N files) with
@@ -201,7 +203,15 @@ continuing for a Stop hook (`stop_hook_active`), never twice for one session, ne
 has measured yet, and never on a phase whose section says `- **Fast gate:** off`. The console still
 re-runs every line itself at phase-finish.
 
-- **It refuses at most twice per session** (the fast gate once more), then allows the stop.
+**It lints your own handoff once as you leave it.** On every exit that leaves a handoff — the board
+done with no QA owed, or a declared `complete`, `partial`, `waiting-external`, `blocked` or
+`needs-human` — the console runs `validate.sh <slug> --phase N` over your phase's handoff alone, after
+the two holds above. A failing line holds the exit ONCE, naming each line with the one edit that clears
+it (`phase.handoff-lint`): fix the handoff, save it, and stop again. Another phase's broken handoff
+never holds you, it never runs under `stop_hook_active`, and a check that could not run lets you go.
+
+- **It refuses at most twice per session** (the fast gate once more, and the handoff lint once more),
+  then allows the stop.
 - **It fails open** on an unreadable board, unknown phase or unreachable console; the runner's
   exit-time check is the load-bearing layer. The CLI applies no `onFailure` to `Stop`, so a Stop hook
   that cannot run lets the session stop.
@@ -250,7 +260,10 @@ naming no rule, and the `in-turn-wait` and `poll-loop` guards offer nothing to w
 before it runs, any call that would press a route or CLI verb in `shared/door-model.js`'s
 `AUTHORITY_ROUTES`: answering a permission card (`POST /api/approvals/:id`, `phase-console run
 approve|deny`), editing the policy, changing a run's settings (profile, carve-out, auto-grant), approving
-a gate (the gate route and `/api/write`), and checking or dismissing a person's step.
+a gate (the gate route and `/api/write`), granting or revoking a gate delegation
+(`/api/plans/:slug/delegations`), turning a plan's evaluator off, waiving a §Verification line, and
+checking or dismissing a person's step. `gate-forge` denies a file-tool write of `gate-status.md`,
+`gate-delegations.md` or a file under `gate-notes/`, which `gate-approve.sh` alone writes.
 It reads an HTTP client (`curl`, `wget`, `http`, `xh`) against a console's address, the CLI however
 reached, and — where an opaque payload runs (`python3 -c`, `node -e`, `eval`, a script piped into a
 shell, a URL in a variable) — text carrying a console address and a fenced path. A write into the
@@ -327,8 +340,17 @@ blocking `TaskOutput` and a foreground `Agent` do not count. A `Monitor` reaches
   **parks** the phase and releases its lock, in its own name (`by: 'watchdog'`), on its own allowance of
   4 parks per phase (`WATCHDOG_PARKS_MAX_PER_PHASE`), never your declared waits or wait budget. You are
   resumed on your own session id (or boarded fresh with the resume brief).
-- **Local** (a `/tmp` log, a `tasks/*.output`, a `pgrep`, a `[ -f … ]`): **one nudge** into your stdin,
-  and the park only after `stallLocalJobMs` (45 min).
+- **Local** (a `/tmp` log, a `tasks/*.output`, a `pgrep`, a `[ -f … ]`): **one nudge per wait** into your
+  stdin, and the park only after `stallLocalJobMs` (45 min) — and not even then while work of your own is
+  alive: a subagent of yours still running, a background job that is not itself a wait, or a pid you
+  announced (`$!`). The console journals `phase.own-work-kept` once and leaves the card for a person
+  (`liveness.ts` `ownLiveWork`).
+
+A wait you have **moved on from** — your next call is not part of it — stops counting. A wait whose
+condition is one file sentinel (`until [ -f x.exit ]`) or one literal pid (`while kill -0 4242`) clears
+by itself the tick its condition comes true (`phase.liveness {reason: 'landed'}`; `landingOf` reads the
+file or the pid, and runs nothing). A card a person must answer (a tool approval, a relayed question, a
+verification card) is not silence: the lane reads *awaiting a person* until the card comes down.
 
 Either park mints a watch ref from the command (`until test -f /tmp/done; do …` →
 `cmd:"test -f /tmp/done"`); a minted `cmd:` ref is **NOT run** unless `watchMintedCmdRefs` is on (it
@@ -475,8 +497,9 @@ settled rung landed commits (`phase.ladder-extended`). Neither moves the deny wa
   Run it bare to see; `--apply` changes.
 - **Worktrees and branches a session makes are registered** (`run.agent-artefacts`), never deleted.
   When another live session shares your repository, work in the checkout you have, or declare `blocked
-  --needs lock --watch lock:<holder-slug>/<holder-phase>` — the holder's lock — and let admission queue
-  you.
+  --needs lock --watch lock:<holder-slug>/<holder-phase>` — the holder's lock — and stop: the console
+  parks the phase on that watch (`poll-park`) and resumes this same session when the lock frees, never a
+  fresh one onto the same block; a `--wait-minutes` bounds the park.
 
 ## When a run stops itself — halts, the fence, the connectivity wait
 
@@ -508,13 +531,26 @@ the plan lints clean. Each reaches the operator as ONE card with **Recover & con
   configuration in a way the console will not run.", `phase.run-tree-config`); an `index.lock` older
   than two minutes that nothing writes halts it `run-tree-locked` ("A git lock file nothing is writing
   blocks the run's tree."). Both are phase-level. Never `git config` a hook or helper into a run tree,
-  and never leave a `git` running in the background past your turn.
+  and never leave a `git` running in the background past your turn. A lock that is **movable** — nothing
+  holds it, and it is older than this console's boot — lets the card do the whole repair: the sentence
+  adds *Move it aside does both*, and the press renames the lock (`<lock>.moved-<iso>`) and retries the
+  phase; a lock that is not movable keeps the older road, *remove the lock, then Retry*.
+- **The channel row says what a halt reaches.** While no device, notifier or webhook is subscribed the
+  notification row reads *No device or webhook — an unattended halt reaches nobody*: an operator errand,
+  not a fault.
+- **A lane row while a person's card waits** reads *awaiting a person «elapsed»* — silence kind
+  `awaiting-person`, which the stuck detector never reads as stuck.
+- **A phase verifying after its session ended holds a place, not a seat** (`PLACE_WORDS`: *verifying,
+  no session*): the Pulse draws it apart, `maxSessions` counts only seated sessions, and the place keeps
+  the grant and its order — a red verification's own session goes first when the place is seated again.
 - **A loaded machine holds new work, never yours.** No NEW lane is admitted while CPU busy over the last
   30 s is at or above 85 % (at the default `loadGuardFactor` 1.5, scaled by the factor, held to 5–98 %)
   or the 5-minute load average exceeds factor × cores × 2; `0` disables it. A HEAVY §Verification or
   baseline line (a suite, a build, a gate) takes a seat in one machine-wide budget (cores / 7, at least
   1): `phase.verify-queued` while waiting ("verification queued — …"), `phase.verify-dequeued` when it
-  runs. A queue, not a hang. When the session ends, whoever ended it, your orphaned test runners — and
+  runs. A queue, not a hang. A session's own long job takes a seat too, through `scripts/phase-job.sh
+  run --heavy` (`session-job` on the Queue page); a light line takes none, and the guard counts this
+  console's own load. When the session ends, whoever ended it, your orphaned test runners — and
   every process one of them started, a Playwright `webServer`, a dev server — are reaped, except a job
   your park's watch names: its sentinel's path (or a sibling of its stem, its log) or the pid it
   probes. That job is spared for 12 hours, the console's own in-turn wait checkpoint included; a
@@ -560,7 +596,11 @@ before a long unattended stretch.
 
 A supervised phase keeps its stdin open until its first completed turn (the runner closes it at the
 first result, `server/runner/spawn.ts`); after that the lane is unreachable and the verbs refuse by
-name. Two verbs (`server/runner/runner-control.ts`):
+name. **A recorded outcome ends the session at its result** (#452): once `phase-outcome.sh` has
+written, nothing is queued and no background task of yours holds the turn, stdin closes at that
+turn's end instead of idling out. A session whose process outlives its word — a job still holding its
+pipe — is let go 15 s later (`phase.session-lingered`) and ended when the phase next boards or
+verifies, or at the background ceiling. Two verbs (`server/runner/runner-control.ts`):
 
 - **ask** — a question, framed so the model answers and **carries on where it left off**.
 - **steer** — an instruction: do this differently from here.
@@ -602,6 +642,12 @@ you need rather than waiting on it. What the plan's `permission.destructive` row
 still executes. `/api/owner/…` and `phase-console owner enroll|lock` are in `AUTHORITY_ROUTES` (your hook
 denies them); `owner status` reads. A console with no key says `ownerDoor: unenrolled`.
 
+**A check** never answers a permission item that records a wall — `check` on one answers 409 naming
+only the presses that item offers. A permission errand a plan bullet raised (no `permission` block,
+its proof a ref the console reads, e.g. `cmd:"test -s errands/E-8.md"`) is the exception: its
+*I've done this — check* runs that proof, settles the item proven (`phase.human-step-proven`) and
+resumes what waits on it, or sends it back quoting what the proof read.
+
 **A grant** answers your permission item at a scope (this call, this phase, this plan, this repository
 or always); you are resumed with "The operator granted `<rule>` for <scope> until <end> — run it again"
 — run the call again rather than declaring blocked a second time. Below plan scope it covers exactly
@@ -620,6 +666,8 @@ console pushes your lane and spawns a landing session for the PR. A lane that wi
 plan's `Conflicts:` word; you may be resumed with an instruction to merge the run branch *into* your
 lane — merge, resolve, re-verify, commit, stop; never rebase, never force, never touch another branch.
 Write to the landing ledger only through `scripts/phase-landing.sh`, and only when told to.
+
+**The console commits the files it writes in the docs root** (steady-console phase 22, N-52): your lock under `docs/handoffs/<slug>/.locks/` (`phase-lock.sh mirror`; a modified lock file is the console's lease refresh), `gate-status.md` (a Gate press) and `landing.md` (a landing record) — the last two through `phase-lock.sh <slug> mirror-file <file>`. Each is a commit of that one file alone, inside the docs root's critical section, on the branch the docs root stands on, never pulled and never pushed: the next push of the docs root carries it. None of them is another session's — leave them, and never commit, revert or delete them yourself.
 
 **Notes from earlier phases arrive in your boot prompt** under *"Notes from earlier phases"* (handoff
 bullets addressed to you, deferral rulings, mail queued for your boot). Say in your handoff what became
@@ -660,7 +708,12 @@ check* (and "Done — continue") checks the item, so a done step ends `proven`.
 reminder, moves); `POST /api/human-steps/:id/open` — the link for the caller's browser (`where: here`),
 on the machine (`host`, behind `--allow-terminal` or `--allow-agent`, only once the caller sent back the
 FULL URL it was shown), or for a command an embedded terminal that runs it on the person's Enter (any
-number of times short of settled, each open journalled); `…/check` runs the proof NOW; `…/snooze`,
+number of times short of settled, each open journalled); `…/check` runs the proof NOW; `…/snooze` in
+two forms — `{minutes}` moves the item to Coming up until then (a day at most; the answer's `snoozed`
+says `askedMinutes`, `minutes` and `capped`, with a `sentence`), `{until: <ref>}` HOLDS it, unreminded,
+until a `date:`, `phase:`, `lock:`, `verify:` or `gh:` ref lands (a GitHub pull-request or run link is
+taken as its `gh:` ref; `cmd:` and `unit:` are refused, as is anything else, with a 400 that changes
+nothing) and the due pass releases it with ONE push, and `{until: null}` takes it back at once;
 `…/cannot {reason}`, `…/dismiss`. Only `http(s)` links; nothing typed in the terminal reaches the
 ledger, a journal or the ticket.
 

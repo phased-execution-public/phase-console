@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 
 import { formatScope, rootScopeToken, scopesIntersect, tokensIntersect } from '../shared/scope.js';
 import { declaredScope } from '../server/runner/scope-drift.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SCRIPTS = fileURLToPath(new URL('../../scripts/', import.meta.url));
 const FIXTURES = fileURLToPath(new URL('../../tests/fixtures/plans/', import.meta.url));
@@ -45,7 +46,7 @@ function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 }
 
 function bash(script: string, args: string[], env: NodeJS.ProcessEnv): { code: number; out: string } {
-  const run = spawnSync('/bin/bash', [join(SCRIPTS, script), ...args], { env, encoding: 'utf8' });
+  const run = spawnSync(vettedBash(), [join(SCRIPTS, script), ...args], { env, encoding: 'utf8' });
   return { code: run.status ?? -1, out: `${run.stdout}${run.stderr}` };
 }
 
@@ -88,7 +89,7 @@ test('RS-1: rootScopeToken names the plan\'s own handoff folder, folded — and 
 test('RS-1: the bash twin answers exactly what the JS one does, slug for slug', () => {
   const slugs = ['control-tower', 'Control-Tower', 'phase-console-commerce', 'zero-touch-console', 'a', 'two words', '', 'x.y'];
   const script = `. "${join(SCRIPTS, 'scope.sh')}"; for s in "$@"; do printf '%s\\n' "$(scope_root_token "$s")"; done`;
-  const run = spawnSync('/bin/bash', ['-c', script, 'bash', ...slugs], { env: cleanEnv(), encoding: 'utf8' });
+  const run = spawnSync(vettedBash(), ['-c', script, 'bash', ...slugs], { env: cleanEnv(), encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   const bashSays = run.stdout.split('\n').slice(0, slugs.length);
   assert.deepEqual(bashSays, slugs.map((slug) => rootScopeToken(slug)));
@@ -166,7 +167,7 @@ test('RS-2: a lock claimed under the console carries no root token, and a plan\'
 
 function runAsync(script: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
-    const child = spawn('/bin/bash', [join(SCRIPTS, script), ...args], { env });
+    const child = spawn(vettedBash(), [join(SCRIPTS, script), ...args], { env });
     let out = '';
     child.stdout.on('data', (chunk) => { out += chunk; });
     child.stderr.on('data', (chunk) => { out += chunk; });

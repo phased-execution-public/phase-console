@@ -356,3 +356,38 @@ test('#97 beside FS-10: a stop that is not about the plan is not held to the lin
     } finally { svc.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('an unlanded park is answered by the landing proof before 1b — never by the converge pass (#519)', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { readFileSync, existsSync } = await import('node:fs');
+  const { journalFile } = await import('../server/runner/run-paths.ts');
+  const root = scratch();
+  try {
+    // The run's branch exists and the repository names no trunk: the proof reads `unknown`, so nothing is started.
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd: root, encoding: 'utf8' });
+    git('init', '-q', '-b', 'pe/alpha');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'the run');
+    handoff(root, 1, 'schema', 'complete');
+    handoff(root, 2, 'cart-api', 'complete');
+    const svc = service(root);
+    const state = haltedRun(root, {
+      gitMode: 'new-branch',
+      halt: { at: new Date().toISOString(), kind: 'unlanded', reason: 'every phase of alpha is done, but its work is not on its trunk.' },
+    });
+    state.phases['2']!.status = 'done';
+    saveRun(state);
+    (svc as never as Record<string, unknown>).startRun = async () => { throw new Error('an unlanded run is not started on an unproved landing'); };
+    try {
+      const report = await svc.recoverPlan('alpha', { by: 'operator', via: 'api', origin: 'local', remoteUser: null } as never);
+      assert.equal(report.outcome, 'errand', report.detail);
+      assert.match(report.detail, /the root repository reads unknown — the repository names no trunk to land on/);
+      const file = journalFile(root, 'alpha', state.id);
+      const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+      const steps = lines.filter((line) => line.event === 'run.plan-recover').map((line) => line.data.step);
+      assert.ok(steps.includes('unlanded'), JSON.stringify(steps));
+      assert.ok(!steps.includes('armed') && !steps.includes('superseded'), `neither 1b nor the converge pass answered: ${JSON.stringify(steps)}`);
+      assert.equal(listRuns(root, 'alpha', null)[0]!.halt?.kind, 'unlanded');
+    } finally { svc.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

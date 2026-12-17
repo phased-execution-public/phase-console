@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 import { readTaskEvents } from '../server/runner/tasks.ts';
 import { boardHarness, journalled } from './lane-harness.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '..', '..');
@@ -30,7 +31,7 @@ const tasks = join(repoRoot, 'scripts', 'phase-tasks.sh');
 
 function run(script: string, args: string[], env: Record<string, string | undefined>) {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('PE_')));
-  return spawnSync('/bin/bash', [script, ...args], { encoding: 'utf8', env: { ...clean, ...env } as NodeJS.ProcessEnv });
+  return spawnSync(vettedBash(), [script, ...args], { encoding: 'utf8', env: { ...clean, ...env } as NodeJS.ProcessEnv });
 }
 
 test('PR-1: `progress` appends ONE line to the task channel — label, done, of, the time', () => {

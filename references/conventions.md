@@ -1,8 +1,8 @@
 # Conventions
 
 Contents: Slug · Task list · Commits · Branches · Memory · Status source of truth ·
-Phase dependencies (the DAG) · Session sizing & hygiene · Helper scripts · Locking ·
-Scoped concurrency · QA gating (opt-in) · Gates (human vs ai) · Rulings · A person's turn · Issues ·
+Phase dependencies (the DAG) · Session sizing & hygiene · Helper scripts · The nine rules ·
+Locking · Scoped concurrency · QA gating (opt-in) · Gates (human vs ai) · Rulings · A person's turn · Issues ·
 Docs layout & repo split · Multi-repo commit atomicity
 
 ## Slug
@@ -63,6 +63,12 @@ bash <skill-root>/scripts/phase-tasks.sh <slug> 1 update --id p1.task1 --status 
   then a cwd-upward git walk — which inside a linked worktree answers the worktree, so overriding it puts
   the handoff, `.locks/` and QA row where the board never looks. Set it only when you mean a different
   repo (`DOCS_ROOT=<hub-root> bash <skill-root>/scripts/…` from inside a submodule).
+- **`Landing:` names what happens to the branch at the end, and your boot prompt quotes it.** `hold` —
+  nothing lands by itself: push `pe/<slug>` (that one command, alone, after each commit) and open no
+  pull request; the run finishes only once origin's trunk holds the branch, proven with `git
+  merge-tree`. `pr` or `trunk` — the console pushes the lane and opens or fast-forwards the landing
+  itself; you still never push by hand. Under `hold`, say in your handoff what is not on the trunk yet —
+  never tell a reader somebody will land it.
 
 ## Memory (the `remember` replacement)
 At each phase boundary, update the durable memory:
@@ -167,6 +173,28 @@ What runs a phase when nobody is watching — the convergence loop, the Stop hoo
 settings, the remediation ladder, freeze/thaw, ask/steer and the `?include=` projections — is
 `references/console-surface.md`.
 
+## The nine rules, in the words a session meets
+
+Every plan this skill ships for is bound by the same nine rules (`docs/plans/<slug>.md` §Architecture,
+`docs/invariants.md` in the console's tree). The words a session meets, once each:
+
+- **`unreadable`** — one result type for every engine read: `ok`, or `unreadable {code, signal,
+  timedOut, stderrTail}`. No caller turns it into a domain value; it is retried once, never cached, and
+  still unreadable the state stays as it was and the surface says "could not be read" — never a halt,
+  never a lane given away.
+- **The heavy seat** — heavy §Verification lines (a `# heavy` marker, a full-suite verb, or history)
+  share one seat per seven cores, machine-wide (`scripts/phase-job.sh run --heavy` acquires it for a
+  job). A line waiting for a seat is queued, never hung; a person's watch re-run takes a seat too.
+- **The lints** — `validate.sh` is the one lint; a red post-finish lint is re-read once and charged
+  only for what is yours (`own` and `structure`); the advisory family F1…F58 (F53 `repos-root-path`,
+  F54 `errand-due-missing`, F55 `yarn-cwd-global`, F56 `shared-phase-too-wide`, F57 `amended-orphan`,
+  F58 `mirror-in-build-phase` included) is in `scripts/lints.env`, each with `--explain <F-code>`.
+- **The delegated door** — a gate or card a person delegated answers through `Door: delegated:<id>`:
+  Allow once or Deny, never a remembered rule, never another plan's card. The grant lives in
+  `docs/handoffs/<slug>/gate-delegations.md`.
+- **The landing words** — §Branches above: `Landing: hold` means no PR, one push command or neither,
+  and the trunk-holds-the-branch proof is `git merge-tree`.
+
 ## Locking (concurrency guard)
 Verbs: `phase-lock.sh <slug> <claim|release|status|list|conflicts|mirror> [N] [opts]`.
 - **Claim the phase you start**: `scripts/phase-lock.sh <slug> claim <N> --owner "<account>/<session>"
@@ -190,7 +218,9 @@ Verbs: `phase-lock.sh <slug> <claim|release|status|list|conflicts|mirror> [N] [o
   `conflicts` answer (§Scoped concurrency). **Absent in EITHER dimension means UNQUALIFIED, which
   collides with everything.** A tree alone carves nothing. `status` and `list` print both.
 - **Leases expire after 2 h** (`lease=7200`); refresh by re-claiming; the console keepalives its own
-  lanes every lease/3. Release at phase-finish (`phase-lock.sh <slug> release <N> --owner … --git`).
+  lanes every lease/3. Its keepalive claims what the lane HOLDS — the admitted scope plus any
+  repository your own `claim --scope` added — so a claim you widen stays wide, and the console holds
+  it against your run's other lanes and other runs. Release at phase-finish (`phase-lock.sh <slug> release <N> --owner … --git`).
   The lock is cooperative: an operator (the Locks view) or the convergence loop (for a provably dead
   session) can release it.
 - **Under an autopilot (`PE_LOCK_MIRROR=console`) the console mirrors the lock in git, not you.** Run
@@ -374,7 +404,12 @@ vocabulary in `scripts/gates.env`):
     A manual gate is approved only through `console` or `terminal`, never by an `ai-*`, `autopilot*` or
     `console/*` approver; a revoke is taken from any door;
   - the door is recorded in `gate-status.md`'s `Door` column, and `--gate-status` honours a manual row
-    only when a person's door wrote it.
+    only when a person's door wrote it — or a delegate's (`delegated:<id>`) while the grant reaches it;
+  - a person may DELEGATE one plan's manual gates (and, with `--covers`, the answering of its approval
+    cards) to a named delegate for at most 30 days: Settings ▸ Permissions ▸ Delegations, or
+    `gate-approve.sh <slug> --delegate <who> --expires <when>` in their own terminal. A session never
+    grants, widens or extends one; a lane of a run never acts as a delegate, whatever it calls itself;
+    with no live grant that reaches the gate, every refusal above stands (plan-format §Gated phases).
   The `gates` decision answers the rest of the human family — an overdue `deadline`/`by` gate
   (`OVERDUE`): the plan's `## Decisions` row, then the console's `policy.gates` (on by default), then
   `delegated`. A delegated gate still needs evidence you can cite for each condition; STOP the moment one

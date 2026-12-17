@@ -222,7 +222,7 @@ test('SW-1: the on-limit switch re-keys what is queued too — a phase held by t
     const untilIso = (leaving.resetsAt ?? new Date(Date.now() + HOUR)).toISOString();
     return { accountId: accountId ?? 'default', credential: 'stub', state: 'cooling', until: untilIso, throttleUntilMs: Date.parse(untilIso) };
   };
-  const { instance } = runner(r, spawn, scheduler, {
+  const { instance, events } = runner(r, spawn, scheduler, {
     maxParallel: 2,
     // Disjoint scopes, so the two lanes may run side by side.
     phaseScope: (_slug, phase) => [`repo-${phase}`],
@@ -241,6 +241,21 @@ test('SW-1: the on-limit switch re-keys what is queued too — a phase held by t
     assert.equal(second.grant, 'spare', 'its lane is counted against the account that pays for it');
     assert.equal(resumed, 'boarded', 'phase 2 boarded while phase 1 was still working — at the switch, not after it');
     assert.equal(instance.current()!.accountId, 'spare');
+    // The order, read from the journal rather than from a clock (#662). The two
+    // lanes of one fill ask the scheduler in boarding order, so phase 1 takes
+    // the braked account's one seat before phase 2 asks for it — under load
+    // phase 2's own gate read used to answer first and board it on acct-old —
+    // and the switch moves phase 2's entry before anything admits it.
+    const order = events.filter((e) => e.event === 'run:journal').map((e) => `${String(e.data.event)} p${String(e.data.phase ?? '')}`);
+    const at = (line: string) => order.indexOf(line);
+    assert.ok(at('phase.admitted p1') >= 0 && at('phase.admitted p1') < at('phase.queued p2'),
+      `phase 1 is admitted before phase 2 queues behind the brake: ${order.join(', ')}`);
+    const switched = journalled(events, 'phase.account-switch');
+    assert.equal(switched.length, 1, 'one switch, at the wall');
+    assert.equal(switched[0].to, 'spare');
+    assert.equal(switched[0].rekeyed, 1, 'the switch re-keyed the queued phase');
+    assert.ok(at('phase.account-switch p1') < at('phase.admitted p2'),
+      `the re-key is journalled before phase 2 is admitted on the new account: ${order.join(', ')}`);
   } finally {
     if (instance.busy()) await instance.stop();
     scheduler.close();

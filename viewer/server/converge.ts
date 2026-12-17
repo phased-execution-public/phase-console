@@ -48,7 +48,7 @@ import {
   CONSOLE_STOPPED_NOTE, IN_FLIGHT, childrenOf, resetForRetry, pidAlive as realPidAlive,
   processState as realProcessState, waitClockOf, waitReasonOf, type ProcessState,
   type Errand, type PhaseRecord, type RunState,
-  setRunState, dismissedByPerson, readySinceDismissal,
+  setRunState, dismissedByPerson, readySinceDismissal, streakSpent,
 } from './runner/state.ts';
 import { log } from './log.ts';
 import { holdBinds } from './fleet-hold.ts';
@@ -96,9 +96,11 @@ export const MAX_BOOT_RESUMES = 3;
  * loop's own relaunch used to answer it — and zero the counter on the way in
  * (RCV-3: 25 resets against 3 such halts). `credential-refused` opens only
  * when a person clears the account in the breaker, so a relaunch by clock
- * meets the same wall at the preflight and parks again (RCV-1). The heal
- * pass still classifies their phases and climbs, bounded by RCV-9's
- * fingerprint; only the run-level relaunch is a person's.
+ * meets the same wall at the preflight and parks again (RCV-1). Since
+ * steady-console phase 5 (N-1) nothing automatic answers them at all: the
+ * planner skips the run, the healer refuses before it classifies
+ * (`run.heal-refused`, once per halt), `retryPhase` refuses an automatic
+ * actor and `Runner.start` refuses every automatic door.
  *
  * `identity-changed` (control-tower phase 91, #131): the run's account now
  * answers somebody else's login, and whether to spend it is a person's choice
@@ -299,6 +301,12 @@ export type ConvergeAction =
     wait?: { until: string; lateByMs: number; phases: number[] };
     /** Launched on the operator's `continue` — spent by this launch, so the next restart asks again. */
     decided?: true;
+    /**
+     * The evidence this relaunch was proposed on (`evidenceFingerprint`). A
+     * relaunch the runner refuses is the pass's no-op latch on it, exactly as
+     * a heal that found nothing is (steady-console phase 5, N-36).
+     */
+    fingerprint?: string;
   }
   /** A person is asked, once, with what is needed and how to give it. `phase` null = run level. */
   | { kind: 'errand'; runId: string; phase: number | null; errand: Errand; why: string }
@@ -328,7 +336,15 @@ export type ConvergeAction =
    */
   | { kind: 'await-decision'; runId: string; phases: number[]; sessions: string[]; why: string }
   /** Looked, and left it alone — with the reason. */
-  | { kind: 'skip'; runId: string | null; why: string };
+  | {
+    kind: 'skip'; runId: string | null; why: string;
+    /**
+     * A halt only a person lifts (`PRESS_ONLY_HALT_KINDS`): the loop says ONCE
+     * per halt, keyed on its `at`, that it will not heal it — the executor hands
+     * this to `ConvergeDeps.healRefused` (steady-console phase 5, N-1).
+     */
+    pressOnly?: { kind: string; haltAt: string };
+  };
 
 export type ConvergePlan = {
   slug: string;
@@ -349,6 +365,12 @@ export type ConvergePlan = {
  * a park the loop wrote itself is the system's.
  */
 export function stoppedByOperator(run: RunState): boolean {
+  // A person's pause is read FIRST (steady-console phase 45, #646): a pause
+  // pressed on a run no loop drove is stored on it (`pause.requestedAt`), and
+  // no stop written before it — a park's `stoppedBy: 'system'` — may read the
+  // run as the system's to relaunch. A pause is only ever a person's word; the
+  // loop that lands it, a resume and the reconcile of a dead loop clear it.
+  if (run.pause) return true;
   if (run.stoppedBy) return run.stoppedBy === 'operator';
   if (run.status === 'paused' || run.status === 'pausing' || run.status === 'stopping') return true;
   if (run.pause) return true;
@@ -760,6 +782,18 @@ export function waitHoldWhy(run: RunState): string | null {
   }
   if (stoppedByOperator(run)) return 'the operator stopped it — its own clock stays pinned until they continue it';
   if (run.resolved) return 'the stop is resolved — its own clock stays pinned';
+  // A halt only a person lifts, and the streak only a person resets, pin the
+  // clock too (steady-console phase 5, N-36): deal-stage-v2's spent streak
+  // read `waiting` once the healer's timed park had cleared its halt, and the
+  // clock proposed a relaunch the runner refused every five minutes for 30 h.
+  const kind = run.halt?.kind;
+  if (kind && PRESS_ONLY_HALT_KINDS.includes(kind)) {
+    return `its ${kind} halt is lifted by a person's press — its own clock stays pinned`;
+  }
+  if (streakSpent(run)) {
+    return `its failure streak is spent (${run.consecutiveFailures} of ${run.maxConsecutiveFailures}) — `
+      + 'a person\'s press relaunches it; its own clock stays pinned';
+  }
   return null;
 }
 
@@ -849,6 +883,39 @@ export function waitClockVerdict(
  * ------------------------------------------------------------------ */
 
 export function planConvergence(facts: ConvergeFacts): ConvergePlan {
+  return latchRelaunch(planRun(facts), facts);
+}
+
+/**
+ * A relaunch carries the evidence it was proposed on, and is not proposed
+ * again on evidence the runner already refused a relaunch on (N-36). The
+ * runner's belt refuses an automatic start of a run whose halt only a person
+ * lifts or whose streak is spent; deal-stage-v2's loop met that belt 359 times
+ * in 30 h, one proposal every pass, on a run nothing about had changed. The
+ * executor writes the refused relaunch's fingerprint as the latch (`noop`),
+ * the heal hand-off's own rule, under its own prefix so a heal that found
+ * nothing never silences a relaunch nor a refused relaunch a heal; a
+ * person's press is never latched.
+ */
+export const REFUSED_RELAUNCH_LATCH = 'relaunch-refused:';
+
+function latchRelaunch(plan: ConvergePlan, facts: ConvergeFacts): ConvergePlan {
+  const index = plan.actions.findIndex((action) => action.kind === 'relaunch');
+  if (index < 0) return plan;
+  const action = plan.actions[index] as Extract<ConvergeAction, { kind: 'relaunch' }>;
+  const run = facts.runs.find((candidate) => candidate.id === action.runId);
+  if (!run) return plan;
+  const fingerprint = evidenceFingerprint(run, facts.board ?? {}, facts.locks, facts.gateStamp, facts.qa, undefined, facts.accountsStamp, facts.gates);
+  const latch = facts.lastNoop ?? run.converge?.lastNoop ?? null;
+  if (facts.trigger !== 'button' && !action.decided && latch === `${REFUSED_RELAUNCH_LATCH}${fingerprint}`) {
+    plan.actions[index] = { kind: 'skip', runId: run.id, why: 'the runner refused a relaunch on this same evidence — nothing has changed since' };
+    return plan;
+  }
+  action.fingerprint = fingerprint;
+  return plan;
+}
+
+function planRun(facts: ConvergeFacts): ConvergePlan {
   const actions: ConvergeAction[] = [];
   const at = new Date(facts.now).toISOString();
   const plan: ConvergePlan = { slug: facts.slug, trigger: facts.trigger, at, actions };
@@ -961,6 +1028,13 @@ export function planConvergence(facts: ConvergeFacts): ConvergePlan {
       return skip(run.id, `the plan still fails validate.sh: ${lint.summary.slice(0, 200)} — `
         + `the ${planHalt.kind} stop stands until it lints clean`);
     }
+    // A clean lint answers the plan's stop, never the streak (N-36): a run
+    // whose failures spent its streak waits for a person's press however
+    // its last halt was worded.
+    if (!pressed && streakSpent(run)) {
+      return skip(run.id, `the plan lints clean, but the run's failure streak is spent `
+        + `(${run.consecutiveFailures} of ${run.maxConsecutiveFailures}) — a person's press relaunches it`);
+    }
     if (!facts.board) return skip(run.id, 'the board could not be read — nothing is decided on an empty board');
     const asked = run.onlyPhases?.length ? new Set(run.onlyPhases) : null;
     const open = Object.entries(facts.board)
@@ -999,10 +1073,12 @@ export function planConvergence(facts: ConvergeFacts): ConvergePlan {
   // streak is the run's one "this plan is broken" bound, and relaunching it
   // by clock was the very act that reset it (25 resets against 3 such halts);
   // a refused credential opens again only when a person clears the account
-  // in the breaker, so a relaunch meets the same wall at the preflight. Both
-  // still reach the HEALER below — the phases' own situations are classified
-  // and their ladders climb, once per evidence — only the run-level relaunch
-  // branches are closed to everything but `button`.
+  // in the breaker, so a relaunch meets the same wall at the preflight; an
+  // identity park waits for a person's choice of login. None of them reaches
+  // the healer either (steady-console phase 5, N-1): its rungs relaunch the
+  // run as surely as a relaunch does, and handing it an identity park is how
+  // the hub's P14 halted 151 times in four hours. The one exception is the
+  // lapsed login that works again, below.
   const lapseAnswered = !pressed && run.status === 'halted' && loginLapseAnswered(run, facts);
   const pressOnly = !pressed && run.status === 'halted'
     && PRESS_ONLY_HALT_KINDS.includes(run.halt?.kind ?? '') && !lapseAnswered;
@@ -1015,6 +1091,13 @@ export function planConvergence(facts: ConvergeFacts): ConvergePlan {
     actions.push({
       kind: 'relaunch', runId: run.id, reboard: [], rearm: [],
       why: ['the login it stopped on works again — `claude auth status` and a usage read both succeeded since, on the identity the run started on'],
+    });
+    return plan;
+  }
+  if (pressOnly) {
+    actions.push({
+      kind: 'skip', runId: run.id, why: `${run.halt!.kind} — a person's press relaunches it`,
+      pressOnly: { kind: run.halt!.kind!, haltAt: run.halt!.at },
     });
     return plan;
   }
@@ -1127,7 +1210,7 @@ export function planConvergence(facts: ConvergeFacts): ConvergePlan {
   // The orphan is exempt from the restart gate exactly when it finished (#23);
   // a lane whose phase is still open is what the gate was written for.
   const orphanGated = orphan && !orphanClosed.length;
-  if ((!pressOnly && killed.length) || orphanGated || (!pressOnly && systemStop && remaining.length)) {
+  if (killed.length || orphanGated || (systemStop && remaining.length)) {
     // Three answers, and the middle one is the default. `ask` neither launches
     // nor writes an errand — an errand is a job for a person, and "shall I
     // carry on?" is a question. It is asked once per console boot, in the app,
@@ -1249,7 +1332,7 @@ export function planConvergence(facts: ConvergeFacts): ConvergePlan {
     }
     why.push(`the lock phase ${rearm.join(', ')} waited out is gone`);
   }
-  if (!pressOnly && (reboard.length || rearm.length || (systemStop && remaining.length)) || orphan) {
+  if (reboard.length || rearm.length || (systemStop && remaining.length) || orphan) {
     if (!remaining.length && !reboard.length && !rearm.length) return skip(run.id, 'nothing remains on the board for this run');
     actions.push({
       kind: 'relaunch', runId: run.id, reboard, rearm, why,
@@ -1275,7 +1358,7 @@ export function planConvergence(facts: ConvergeFacts): ConvergePlan {
    * touched, and a run with nothing ready is left alone — relaunching that
    * would only re-park it, which is the oscillation this loop must not become. */
   if ((run.status === 'parked' || run.status === 'halted')
-    && !stoppedByOperator(run) && !run.resolved && !pressOnly) {
+    && !stoppedByOperator(run) && !run.resolved) {
     const readyNow = remaining.filter((p) => board[p] === 'ready');
     const boarded = new Set(Object.keys(run.phases).map(Number));
     const neverBoarded = readyNow.some((p) => !boarded.has(p));
@@ -1431,9 +1514,21 @@ export type ConvergeDeps = {
    * line for a phase whose situation the same fingerprint already produced.
    */
   heal: (slug: string, pass?: { trigger: ConvergeTrigger; fingerprint: string; gates?: Record<number, string> }) => Promise<HealResult>;
+  /**
+   * Start (resume) the run. Answers `{ refused: true }` when the runner's
+   * belt started nothing — a press-only halt or a spent streak met by an
+   * automatic door (N-36) — which the executor latches; anything else is a
+   * launch.
+   */
   startRun: (slug: string, options: {
     actor: StartActor; resumeRunId: string; reboard?: ReboardRequest[]; onlyPhases?: number[]; skills?: string[];
   }) => Promise<unknown>;
+  /**
+   * A press-only halt the loop will not heal (N-1): journal `run.heal-refused`
+   * once per halt, keyed on its `at` — the service's `noteHealRefused`, which
+   * the healer's own refusal shares.
+   */
+  healRefused?: (slug: string, runId: string, refusal: { kind: string; haltAt: string; trigger: ConvergeTrigger }) => void;
   /** Edit a stored (not live) run and write it back. */
   editRun: (slug: string, runId: string, apply: (state: RunState) => void) => RunState | null;
   /** Release a lock as its recorded owner — the runner's own release, `--git` never passed. */
@@ -1501,7 +1596,13 @@ export async function executeConvergence(plan: ConvergePlan, deps: ConvergeDeps)
 
   for (const action of plan.actions) {
     switch (action.kind) {
-      case 'release-debris': case 'skip': break;
+      case 'release-debris': break;
+      case 'skip':
+        // Said once per halt by the deps (`healRefused`), never once per pass.
+        if (action.pressOnly && action.runId) {
+          try { deps.healRefused?.(slug, action.runId, { ...action.pressOnly, trigger }); } catch { /* a refusal's line never breaks the pass */ }
+        }
+        break;
 
       case 'await-decision': {
         // Nothing is written to the run: the question is about this console
@@ -1621,7 +1722,7 @@ export async function executeConvergence(plan: ConvergePlan, deps: ConvergeDeps)
             // decide not to launch at all.
             if (await deps.resumeWait(slug, action.runId, trigger)) launched = true;
           } else {
-            await deps.startRun(slug, {
+            const started = await deps.startRun(slug, {
               // The loop's own word on the run it relaunches: which trigger
               // woke it, what the planner saw, and the per-phase bound spent.
               actor: doorActor('converge-relaunch', {
@@ -1635,6 +1736,22 @@ export async function executeConvergence(plan: ConvergePlan, deps: ConvergeDeps)
               ...(edited.onlyPhases?.length ? { onlyPhases: edited.onlyPhases } : {}),
               skills: edited.skills ?? [],
             });
+            if ((started as { refused?: boolean } | null | undefined)?.refused === true) {
+              // The runner's belt started nothing (`run.relaunch-refused` is on
+              // the journal): the pass's evidence becomes the latch, so the
+              // same reading does not propose it again (N-36).
+              if (action.fingerprint) {
+                noop = `${REFUSED_RELAUNCH_LATCH}${action.fingerprint}`;
+                const latched = noop;
+                try {
+                  deps.editRun(slug, action.runId, (state) => {
+                    state.converge = { lastNoop: latched, at: new Date(deps.now?.() ?? Date.now()).toISOString() };
+                  });
+                } catch { /* the in-memory latch still holds for this process */ }
+              }
+              outcomes.push({ action, ok: false, detail: 'the runner refused the relaunch — a person\'s press relaunches it' });
+              break;
+            }
             launched = true;
           }
           // The operator's `continue` answered THIS restart; spent, so the next
@@ -1809,6 +1926,8 @@ export type ConvergeSchedulerDeps = {
    * console lying to the person holding it. It journals why instead.
    */
   fleetHold?: () => { at: string; by?: string; plans?: readonly string[] } | null | undefined;
+  /** The service's `fleetHoldFor(slug)`: a release gate's hold past its ceiling binds only a plan reaching its repository (#434). */
+  holdFor?: (slug: string) => unknown;
 };
 
 type Pending = { handle: unknown; dueAt: number; trigger: ConvergeTrigger };
@@ -1832,6 +1951,8 @@ export class ConvergeScheduler {
   readonly reports = new Map<string, ConvergeReport>();
   /** Per plan: the evidence fingerprint at the last pass that healed nothing. */
   private noops = new Map<string, string>();
+  /** The holds whose `converge.frozen` line is already written (steady-console phase 7, N-39). */
+  private readonly frozenSaid = new Set<string>();
 
   constructor(deps: ConvergeSchedulerDeps) {
     this.deps = deps;
@@ -1962,8 +2083,18 @@ export class ConvergeScheduler {
       try { hold = this.deps.fleetHold?.(); } catch { hold = null; }
       // A restart waiting for its lanes binds only the plans that meet their
       // scope (control-tower phase 48, #70); every other plan converges.
-      if (hold && holdBinds(hold, slug)) {
-        log.info('converge.frozen', { slug, trigger, by: hold.by ?? null, at: hold.at });
+      if (hold && (this.deps.holdFor ? Boolean(this.deps.holdFor(slug)) : holdBinds(hold, slug))) {
+        // One line per HOLD, not per pass (steady-console phase 7, N-39, #617):
+        // ten passes of three plans through one freeze wrote thirty identical
+        // lines, each saying what the first had. The hold is named by its `at`
+        // and `by`, so a new hold — even by the same hand — writes a new line.
+        const key = `${hold.at}\u0000${hold.by ?? ''}`;
+        if (!this.frozenSaid.has(key)) {
+          this.frozenSaid.add(key);
+          // Holds are few; a bounded set keeps a console that is frozen and thawed for months from growing it.
+          if (this.frozenSaid.size > 64) this.frozenSaid.delete(this.frozenSaid.values().next().value as string);
+          log.info('converge.frozen', { slug, trigger, by: hold.by ?? null, at: hold.at });
+        }
         return Promise.resolve(null);
       }
     }

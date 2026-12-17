@@ -6,28 +6,40 @@
  * never recomputes any of that in JavaScript. Everything here shells out to
  * the skill's own scripts and reports what they said.
  *
- * Runs are capped (8 concurrent), time-limited (45 s — 120 s for the two reads
- * that walk the whole plan; see `timeoutFor`) and cached per plan revision; the file
- * watcher bumps a plan's revision, which invalidates every cached answer for it
- * at once. `--git` is never passed, so nothing here can commit or push.
+ * Runs are capped (8 concurrent), time-limited (45 s — 180 s for the two reads
+ * that walk the whole plan; see `timeoutFor` — times the machine's load, up to
+ * twice, see `ceilingFor`) and cached per plan revision; the file watcher bumps a
+ * plan's revision, which invalidates every cached answer for it at once. `--git`
+ * is never passed, so nothing here can commit or push.
+ *
+ * **Unreadable is never an answer** (steady-console phase 2). A read that timed
+ * out, died on a signal, exited at 128 or above, exited 70 (`EX_SOFTWARE`, the
+ * scripts' one "could not run") or never started is `unreadable` — stamped on the
+ * final result by `run()` and `runOutsidePool()`, read through `unreadableOf` /
+ * `engineRead`, said by `describeUnreadable`. A read script's unreadable read is
+ * tried once more after `ENGINE_RETRY_BACKOFF_MS`; every failed attempt is logged
+ * `engine.died` at warn; an unreadable result never stays in the cache.
  *
  * The subprocess environment is built by DENIAL, not by inheritance — see
  * `scriptEnv`. A `PE_*`/`PHASE_*` variable the console happened to inherit is
  * never an answer about the plan in front of it.
  */
 
+import { availableParallelism, loadavg } from 'node:os';
 import { join } from 'node:path';
 
 import { BOARD_BUCKETS } from '../shared/status-vocab.js';
-import { QA_MODES } from '../shared/plan-vocab.js';
+import { QA_MODES, QA_RESULTS } from '../shared/plan-vocab.js';
 import type { McpPolicy } from '../shared/run-lifecycle.js';
 import { parseDecisionsTsv } from '../shared/decisions-model.js';
 import type { DecisionRow } from '../shared/decisions-model.js';
 import { LANDING_STATES } from '../shared/landing-model.js';
 import type { LandingRow } from './parse/folder.ts';
 import { NOTE_KINDS, type Note } from './parse/notes.ts';
+import { log } from './log.ts';
 import { shell } from './shell.ts';
 import { envCarrier } from './trace.ts';
+import { vettedBash, withVettedShell } from './vetted-bash.ts';
 
 export type EngineResult = {
   code: number;
@@ -39,8 +51,8 @@ export type EngineResult = {
   /** The signal that killed the script, when one did — `null` when none did. */
   signal?: NodeJS.Signals | null;
   /**
-   * The script could not RUN: it died on a signal, or exited in the signal
-   * range (≥ 128), having decided nothing.
+   * The script could not RUN: it died on a signal, exited in the signal range
+   * (≥ 128), or never started (`spawnError`), having decided nothing.
    *
    * A third fact beside `timedOut` and `overflow`, and for the same reason
    * they are separate from each other — each is a different answer to "what
@@ -61,7 +73,166 @@ export type EngineResult = {
    * nothing" while an overflow proves the opposite — there was plenty to say.
    */
   overflow?: boolean;
+  /**
+   * The process never started — the error that stopped it (`spawn /bin/bash
+   * EAGAIN`). `code` then reads 1 only for a reader written before `unreadable`;
+   * the fact is here, and `unreadable.why` is `spawn-failed` (#473).
+   */
+  spawnError?: string;
+  /**
+   * This read could NOT be read — never an answer (steady-console phase 2).
+   * Stamped on the FINAL result by `run()` and `runOutsidePool()`, after the
+   * retry a read script gets; read it through `unreadableOf` or `engineRead`.
+   */
+  unreadable?: Unreadable;
 };
+
+/**
+ * Why a read could not be read — the five ways a script can fail to answer:
+ * it was cut at its ceiling, died on a signal, exited in the signal range
+ * (bash's 128 + n for a child that died), exited 70 (`EX_SOFTWARE`, the one
+ * code the scripts use for "could not run"), or never started at all.
+ *
+ * A sixth, `no-answer`, is never the wrapper's: a READER names it (steady-console
+ * phase 3) for a read that finished without anything its mode can mean — exit 0
+ * with nothing where the mode always says something (a boot prompt, a QA
+ * verdict, a gate verdict), or a non-zero exit that said nothing at all. The
+ * wrapper cannot know a mode's grammar; `noAnswer` is the reader's door.
+ */
+export type UnreadableWhy = 'timeout' | 'signal' | 'crash-exit' | 'unrun' | 'spawn-failed' | 'no-answer';
+
+/** A read that could not be read, with everything a caller or a halt may say about it. */
+export type Unreadable = {
+  why: UnreadableWhy;
+  /** The exit code — `null` when there was none (a timeout, a signal, a spawn that never started). */
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  /** The last 2,048 characters of stderr, else of stdout — empty when the script said nothing at all. */
+  stderrTail: string;
+  ms: number;
+  /** How many times it was tried: a read script's unreadable read is tried twice. */
+  attempts: 1 | 2;
+  script: string;
+  /** The first argument after the slug (`--memory-block`, `claim`), or `''`. */
+  mode: string;
+};
+
+/** One engine read, as a caller must take it: an answer, or the fact that there was none. */
+export type EngineRead = { kind: 'ok'; result: EngineResult } | { kind: 'unreadable'; unreadable: Unreadable };
+
+/** `EX_SOFTWARE` — the scripts' one exit code for "this could not run" (`validate.sh`, `_load_phase_index`). */
+export const EX_SOFTWARE = 70;
+
+/** How much of what a dead read said rides an `Unreadable` and its log line. */
+const UNREADABLE_TAIL = 2048;
+
+function unreadableWhy(result: EngineResult): UnreadableWhy | null {
+  if (result.timedOut) return 'timeout';
+  if (result.spawnError !== undefined) return 'spawn-failed';
+  if (result.signal) return 'signal';
+  if (result.code >= 128) return 'crash-exit';
+  if (result.code === EX_SOFTWARE) return 'unrun';
+  return null;
+}
+
+/**
+ * Classify one attempt. A non-zero exit that carries the engine's own words —
+ * `ERROR: …`, a `LINT FAIL`, a closed gate, `--closed`'s `open` — is an ANSWER
+ * and classifies as nothing. A mode whose empty, exit-0 output is impossible (a
+ * boot prompt, a QA verdict) is its reader's to call unreadable.
+ */
+function classifyAttempt(result: EngineResult, script: string, args: readonly string[], attempts: 1 | 2): Unreadable | null {
+  const why = unreadableWhy(result);
+  if (!why) return null;
+  const said = (result.stderr.trim() ? result.stderr : result.stdout).trim() || (result.spawnError ?? '');
+  return {
+    why,
+    code: why === 'timeout' || why === 'signal' || why === 'spawn-failed' ? null : result.code,
+    signal: result.signal ?? null,
+    timedOut: result.timedOut,
+    stderrTail: said.length > UNREADABLE_TAIL ? said.slice(-UNREADABLE_TAIL) : said,
+    ms: result.ms,
+    attempts,
+    script,
+    mode: args[1] ?? '',
+  };
+}
+
+/**
+ * Whether this result could not be read: its stamp when `run()` stamped one,
+ * else the same rule applied to the result alone (a reader handed a result
+ * some other path built). Non-null exactly for a timeout, a signal, an exit of
+ * 128 or above, exit 70 and a spawn that never started.
+ */
+export function unreadableOf(result: EngineResult): Unreadable | null {
+  return result.unreadable ?? classifyAttempt(result, '', [], 1);
+}
+
+/** The one shape a caller reads: `ok` with the result, or `unreadable` with why. */
+export function engineRead(result: EngineResult): EngineRead {
+  const unreadable = unreadableOf(result);
+  return unreadable ? { kind: 'unreadable', unreadable } : { kind: 'ok', result };
+}
+
+/**
+ * One sentence for a person: what was read, how it failed, whether it was
+ * tried twice, and the last thing it said —
+ * `phase-graph.sh --memory-block died with exit 139, twice, with no output`.
+ */
+export function describeUnreadable(u: Unreadable): string {
+  const what = [u.script, u.mode].filter(Boolean).join(' ') || 'the engine';
+  const how = u.why === 'timeout' ? `timed out after ${Math.round(u.ms / 1000)} s`
+    : u.why === 'signal' ? `died on ${u.signal ?? 'a signal'}`
+      : u.why === 'crash-exit' ? `died with exit ${u.code}`
+        : u.why === 'unrun' ? `could not run (exit ${u.code})`
+          : u.why === 'no-answer' ? `gave no answer (exit ${u.code})`
+            : 'could not be started';
+  const lastLine = u.stderrTail.split('\n').map((line) => line.trim()).filter(Boolean).at(-1) ?? '';
+  return `${what} ${how}${u.attempts === 2 ? ', twice' : ''}${lastLine ? ` — ${lastLine.slice(0, 300)}` : ', with no output'}`;
+}
+
+/**
+ * A read that FINISHED with nothing its mode can mean — exit 0 and blank where
+ * the mode always says something, a word outside the mode's grammar, or a
+ * non-zero exit that said nothing (steady-console phase 3). The reader names
+ * the mode, because the wrapper cannot know its grammar; the wrapper never
+ * retries such a read, so it was tried once.
+ */
+export function noAnswer(result: EngineResult, script: string, mode: string): Unreadable {
+  const said = (result.stderr.trim() ? result.stderr : result.stdout).trim();
+  return {
+    why: 'no-answer',
+    code: result.code,
+    signal: result.signal ?? null,
+    timedOut: false,
+    stderrTail: said.length > UNREADABLE_TAIL ? said.slice(-UNREADABLE_TAIL) : said,
+    ms: result.ms,
+    attempts: 1,
+    script,
+    mode,
+  };
+}
+
+/**
+ * A read whose CALL threw. `run` never throws (every failure is a result), but
+ * a caller that guards the call anyway takes the throw as what it is: a read
+ * nobody answered, never an answer (steady-console phase 3).
+ */
+export function thrownUnreadable(error: unknown, script: string, mode: string): Unreadable {
+  const said = String((error as Error)?.message ?? error ?? '').trim();
+  return {
+    why: 'spawn-failed',
+    code: null,
+    signal: null,
+    timedOut: false,
+    stderrTail: said.length > UNREADABLE_TAIL ? said.slice(-UNREADABLE_TAIL) : said,
+    ms: 0,
+    attempts: 1,
+    script,
+    mode,
+  };
+}
 
 export type EngineOptions = {
   scriptsDir: string;
@@ -123,6 +294,15 @@ export type EngineOptions = {
    * the cache key, because it is passed only where nothing is cached.
    */
   skills?: string[];
+  /**
+   * The plugins this console's config dir installed, by NAME (the id before
+   * `@`), for F47's qualified-name reading (steady-console phase 31, N-17):
+   * `PE_SKILL_PLUGINS` — a `plugin:skill` whose plugin is here is `ok`. Told,
+   * not asked, the `skills` way: absent leaves F47's old verdict for a
+   * qualified name, and it is not in the cache key, because it is passed only
+   * where nothing is cached.
+   */
+  skillPlugins?: string[];
   /**
    * The workflow timeouts this console has learned, for F36
    * `wait-window-short` (control-tower phase 14, #40): `<ref>=<minutes>` per
@@ -189,28 +369,145 @@ export function timeoutFor(script: string, args: readonly string[]): number {
   return script === 'validate.sh' || args.includes('--lint') ? ceilings.lint : ceilings.board;
 }
 
+/**
+ * The machine's one-minute load per CPU — the probe the ceiling scales by
+ * (N-54). `availableParallelism()` is `cpus().length` without reading every
+ * CPU's times on each spawn. A test replaces it (`setEngineLoadProbe`).
+ */
+const defaultLoadProbe = (): number => loadavg()[0] / Math.max(1, availableParallelism());
+let loadProbe: () => number = defaultLoadProbe;
+
+/** Test seam: the load per CPU the ceiling scales by; `null` restores the machine's. Returns the previous probe. */
+export function setEngineLoadProbe(probe: (() => number) | null): () => number {
+  const previous = loadProbe;
+  loadProbe = probe ?? defaultLoadProbe;
+  return previous;
+}
+
+/**
+ * `min(2, max(1, load per CPU))` — 1 on a machine with a CPU to spare, 2 at
+ * twice its CPUs' worth of load and above (N-54: pe-hub's boot read 29 engine
+ * calls killed at their 45 s ceiling with the pool at 8 active, 11 queued).
+ */
+export function engineLoadFactor(): number {
+  const perCpu = loadProbe();
+  return Math.min(2, Math.max(1, Number.isFinite(perCpu) ? perCpu : 1));
+}
+
+/**
+ * The ceiling one attempt actually runs under: `timeoutFor` times the load
+ * factor, read when the script STARTS — so a retry is held to the load at its
+ * own start, never to the minute that killed the first attempt.
+ */
+export function ceilingFor(script: string, args: readonly string[]): number {
+  return Math.round(timeoutFor(script, args) * engineLoadFactor());
+}
+
+/**
+ * The scripts whose reads are retried: they only read, so a second run is free.
+ * A write — `phase-lock.sh`, `amend-plan.sh`, `repair-artefacts.sh`, the
+ * `writes.ts` verbs — is classified and logged but never run twice, because a
+ * write that died may already have written.
+ */
+export const ENGINE_READ_SCRIPTS: ReadonlySet<string> = new Set(['phase-graph.sh', 'validate.sh', 'next-phase-prompt.sh']);
+
+/** How long a read script's unreadable read waits before its one retry. */
+export const ENGINE_RETRY_BACKOFF_MS = 2_000;
+let retryBackoffMs = ENGINE_RETRY_BACKOFF_MS;
+
+/** Test seam: the retry's back-off; `null` restores the shipped one. Returns the previous value. */
+export function setEngineRetryBackoff(ms: number | null): number {
+  const previous = retryBackoffMs;
+  retryBackoffMs = ms ?? ENGINE_RETRY_BACKOFF_MS;
+  return previous;
+}
+
 const MAX_CONCURRENT = 8;
 
+/**
+ * Page reads hold at most this many of the `MAX_CONCURRENT` slots (steady-console
+ * phase 6, N-59). The hub's plan page waited 53 s on board reads, a cold start
+ * made 2 x 213 engine calls, and the runner's own reads queued behind page
+ * reads. A runner read is the drive loop deciding what to run: it never waits
+ * behind a page that is painting — it takes the next free slot ahead of every
+ * queued page read, and the two slots page reads may not hold keep one free for it.
+ */
+export const PAGE_ENGINE_SLOTS = 6;
+
+/** Who is asking: `page` (the default — the service's reads, converge's, the healer's) or `runner` (`Runner.engine` / `Runner.script`). */
+export type EngineClass = 'page' | 'runner';
+
 let active = 0;
-const queue: (() => void)[] = [];
+let activePage = 0;
+const pageQueue: (() => void)[] = [];
+const runnerQueue: (() => void)[] = [];
 
 /**
  * The pool right now: reads holding a slot, reads queued behind them, and the
- * slot count. What a page says while its own read waits (#44) — "computing the
- * board (N queued)" is the difference between a slow console and a dead one.
+ * slot count — and each class's own figures (N-59). What a page says while its
+ * own read waits (#44) — "computing the board (N queued)" is the difference
+ * between a slow console and a dead one.
  */
-export function engineQueue(): { active: number; queued: number; max: number } {
-  return { active, queued: queue.length, max: MAX_CONCURRENT };
+export function engineQueue(): {
+  active: number; queued: number; max: number;
+  page: { active: number; queued: number; max: number };
+  runner: { active: number; queued: number };
+} {
+  return {
+    active, queued: pageQueue.length + runnerQueue.length, max: MAX_CONCURRENT,
+    page: { active: activePage, queued: pageQueue.length, max: PAGE_ENGINE_SLOTS },
+    runner: { active: active - activePage, queued: runnerQueue.length },
+  };
 }
 
-function acquire(): Promise<void> {
-  if (active < MAX_CONCURRENT) { active++; return Promise.resolve(); }
-  return new Promise((release) => queue.push(() => { active++; release(); }));
+function acquire(cls: EngineClass): Promise<void> {
+  if (cls === 'runner') {
+    if (active < MAX_CONCURRENT) { active++; return Promise.resolve(); }
+    return new Promise((go) => runnerQueue.push(() => { active++; go(); }));
+  }
+  // A page read never jumps a queued runner read; a runner read queues only when the pool is full.
+  if (active < MAX_CONCURRENT && activePage < PAGE_ENGINE_SLOTS && runnerQueue.length === 0) {
+    active++; activePage++;
+    return Promise.resolve();
+  }
+  return new Promise((go) => pageQueue.push(() => { active++; activePage++; go(); }));
 }
 
-function release(): void {
+/**
+ * Un-keyed READS still waiting for a slot, by everything that decides their
+ * answer — so an identical read asked meanwhile shares the one subprocess
+ * (N-54: a cold console asked the same `--qa-mode` of every plan many times
+ * over). A read leaves this map the moment it holds a slot: one that has
+ * STARTED is never joined, so no caller is answered from before it asked —
+ * the runner's no-cache rule (`runner.ts` `engine()`) holds.
+ */
+const queuedReads = new Map<string, Promise<EngineResult>>();
+
+/** JSON with every object's keys sorted — two option bags built in different orders are one read. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'undefined';
+}
+
+/** What makes two un-keyed reads the same read: script, arguments, the options (root among them) and the extra env. */
+function readIdentity(opts: EngineOptions, script: string, args: readonly string[], extra?: EngineExtra): string {
+  // The CLASS is part of it (N-59): a runner read joining a page read that waits
+  // for a slot would put the runner back behind the page queue.
+  return canonical({ script, args, opts, env: extra?.env ?? null, class: extra?.class ?? 'page' });
+}
+
+/** A freed slot: to the oldest queued runner read; else to the oldest queued page read, while fewer than `PAGE_ENGINE_SLOTS` page reads hold slots. */
+function release(cls: EngineClass): void {
   active--;
-  queue.shift()?.();
+  if (cls === 'page') activePage--;
+  while (active < MAX_CONCURRENT) {
+    const next = runnerQueue.shift() ?? (activePage < PAGE_ENGINE_SLOTS ? pageQueue.shift() : undefined);
+    if (!next) break;
+    next();
+  }
 }
 
 /**
@@ -268,6 +565,9 @@ export function scriptEnv(
   if (opts.accounts) env.PE_ACCOUNTS = opts.accounts.join(' ');
   // The skills the console's sessions load (measured-console phase 11), the same way.
   if (opts.skills) env.PE_SKILLS = opts.skills.join(' ');
+  // …and the plugins its config dir installed, for F47's qualified-name
+  // reading (steady-console phase 31, N-17) — stated the same way.
+  if (opts.skillPlugins) env.PE_SKILL_PLUGINS = opts.skillPlugins.join(' ');
   // The workflow timeouts F36 holds a `Waits on:` max to (phase 14), stated
   // the same way: after the denial, so an inherited one never answers.
   if (opts.waitTimeouts) env.PE_WAIT_TIMEOUTS = opts.waitTimeouts.join(' ');
@@ -277,7 +577,13 @@ export function scriptEnv(
   // them here is what makes them mean "this console said so". The cache key is
   // built in `run()` from script, slug, revision, args and root — never from
   // the env — so a span cannot turn every engine call into a cache miss.
-  return { ...env, ...(extra?.env ?? {}), ...envCarrier() };
+  //
+  // And a locale, when nothing above named one (steady-console phase 2, #509):
+  // `withVettedShell` adds `LANG=C` to an environment holding neither `LANG`
+  // nor `LC_ALL`, and hands its `PATH` on untouched. The engine's per-call
+  // `LC_ALL=C` wrappers stay (#410 needs them); with a locale named, their
+  // restore can no longer reach CoreFoundation in any bash.
+  return withVettedShell({ ...env, ...(extra?.env ?? {}), ...envCarrier() });
 }
 
 /* ------------------------------------------------------------------ *
@@ -299,6 +605,10 @@ export function scriptEnv(
  * outcome the engine itself can produce — a non-zero exit is a result, not a
  * throw — so a rejection here is something structural, and caching it would
  * make one bad moment permanent for the whole of that plan's revision.
+ *
+ * So is an UNREADABLE one, the moment it resolves (#497): a read that timed out
+ * or died is not this revision's answer, and keeping it ten minutes made the
+ * service's 60-second retry re-read the same dead result for ten.
  */
 type CacheEntry = {
   /** When the entry was created — the age half of eviction. */
@@ -374,9 +684,32 @@ export function engineCacheStats(): { entries: number; bytes: number; limits: En
   return { entries: cache.size, bytes: cachedBytes, limits: { ...limits } };
 }
 
-export function invalidate(slug?: string): void {
+/**
+ * Drop cached answers: every one, a plan's, or — with `script` — only that
+ * script's for that plan (steady-console phase 4, #487: a red `validate.sh`
+ * the service asks again with no file changed must not be answered from here
+ * under the same revision).
+ */
+export function invalidate(slug?: string, script?: string): void {
   if (!slug) { cache.clear(); cachedBytes = 0; return; }
-  for (const key of [...cache.keys()]) if (key.includes(`\u0000${slug}\u0000`)) drop(key);
+  for (const key of [...cache.keys()]) {
+    if (script ? key.startsWith(`${script}\u0000${slug}\u0000`) : key.includes(`\u0000${slug}\u0000`)) drop(key);
+  }
+}
+
+/** `run`'s fifth argument: extra environment, and which class of the pool the read belongs to (N-59). */
+export interface EngineExtra {
+  env?: Record<string, string>;
+  class?: EngineClass;
+  /**
+   * `false`: a read KILLED AT ITS LIMIT is not tried again at once
+   * (steady-console phase 48, #685). A crash still is — it says nothing about
+   * the machine — but a run the clock cut on a busy machine is cut by the same
+   * clock two seconds later: the post-finish lint measured four 6-minute runs,
+   * two a chain, and held a verified phase for all four. The caller decides
+   * when asking again could answer.
+   */
+  retryTimeout?: boolean;
 }
 
 export async function run(
@@ -384,7 +717,7 @@ export async function run(
   script: string,
   args: string[],
   cacheKey?: { slug: string; revision: number },
-  extra?: { env?: Record<string, string> },
+  extra?: EngineExtra,
 ): Promise<EngineResult> {
   if (args.includes('--git')) throw new Error('refusing to run a script with --git');
 
@@ -420,7 +753,23 @@ export async function run(
     if (hit) drop(key);
   }
 
-  const promise = spawn(opts, script, args, extra);
+  // An un-keyed READ identical to one still waiting for a slot shares it (N-54).
+  const identity = !key && ENGINE_READ_SCRIPTS.has(script) ? readIdentity(opts, script, args, extra) : null;
+  if (identity) {
+    const waiting = queuedReads.get(identity);
+    if (waiting) return waiting;
+  }
+  let started = false;
+  const promise: Promise<EngineResult> = attempted(opts, script, args, extra, () => {
+    // Holding a slot: from here this read is running, and nothing joins it.
+    started = true;
+    if (identity && queuedReads.get(identity) === promise) queuedReads.delete(identity);
+  });
+  if (identity && !started) {
+    queuedReads.set(identity, promise);
+    // A read that settles without ever holding a slot (it cannot today) must not linger.
+    void promise.finally(() => { if (queuedReads.get(identity) === promise) queuedReads.delete(identity); });
+  }
   if (key) {
     const entry: CacheEntry = { at: now, bytes: 0, promise };
     cache.set(key, entry);
@@ -432,6 +781,8 @@ export async function run(
         // this entry's bytes, and adding to `cachedBytes` afterwards would leak
         // the counter upward until the cache evicted itself empty.
         if (cache.get(key) !== entry) return;
+        // Unreadable is never this revision's answer (#497): out at once.
+        if (result.unreadable) { drop(key); return; }
         entry.bytes = Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr);
         cachedBytes += entry.bytes;
         evict(Date.now());
@@ -442,18 +793,66 @@ export async function run(
   return promise;
 }
 
-/** One engine subprocess, from `acquire()` to `release()`. */
+/**
+ * One read, to its final result: an attempt, and — when it could not be read
+ * and the script only reads — one more, `ENGINE_RETRY_BACKOFF_MS` later,
+ * through the pool again and under the ceiling of its own start. #509's "retry
+ * at least twice" is answered by the vetted bash making the second death
+ * impossible, not by a third attempt.
+ */
+async function attempted(
+  opts: EngineOptions,
+  script: string,
+  args: string[],
+  extra: EngineExtra | undefined,
+  onStart: () => void,
+): Promise<EngineResult> {
+  const first = await spawn(opts, script, args, extra, onStart);
+  const died = classifyAttempt(first, script, args, 1);
+  if (!died) return first;
+  const retrying = ENGINE_READ_SCRIPTS.has(script) && !(died.why === 'timeout' && extra?.retryTimeout === false);
+  noteDied(died, args, 1, retrying);
+  if (!retrying) return { ...first, unreadable: died };
+  await new Promise((resolve) => setTimeout(resolve, retryBackoffMs));
+  // The retry keeps the read's class (N-59).
+  const second = await spawn(opts, script, args, extra);
+  const diedAgain = classifyAttempt(second, script, args, 2);
+  if (!diedAgain) return second;
+  noteDied(diedAgain, args, 2, false);
+  return { ...second, unreadable: diedAgain };
+}
+
+/**
+ * `engine.died` — one warn line per attempt that could not be read, with no
+ * debug switch needed (#473: every such death used to be a debug line, so no
+ * log on any console showed one exit 139).
+ */
+function noteDied(u: Unreadable, args: readonly string[], attempt: 1 | 2, retrying: boolean): void {
+  log.warn('engine.died', {
+    script: u.script, mode: u.mode, slug: args[0] ?? null, why: u.why, code: u.code, signal: u.signal,
+    ms: u.ms, attempt, retrying, stderrTail: u.stderrTail,
+  });
+}
+
+/** How many reads the pool has seated since the process started — each read's `PE_ENGINE_SEAT`. */
+let seated = 0;
+
+/** One engine subprocess, from `acquire()` to `release()`; `onStart` once it holds its slot. */
 async function spawn(
   opts: EngineOptions,
   script: string,
   args: string[],
-  extra?: { env?: Record<string, string> },
+  extra?: EngineExtra,
+  onStart?: () => void,
 ): Promise<EngineResult> {
-  await acquire();
+  const cls = extra?.class ?? 'page';
+  await acquire(cls);
   try {
-    return await spawnUnpooled(opts, script, args, extra);
+    onStart?.();
+    seated += 1;
+    return await spawnUnpooled(opts, script, args, extra, { cls, seat: seated });
   } finally {
-    release();
+    release(cls);
   }
 }
 
@@ -473,7 +872,12 @@ export async function runOutsidePool(
   args: string[],
 ): Promise<EngineResult> {
   if (args.includes('--git')) throw new Error('refusing to run a script with --git');
-  return spawnUnpooled(opts, script, args);
+  const result = await spawnUnpooled(opts, script, args);
+  // A claim is a WRITE: classified and logged, never run twice.
+  const died = classifyAttempt(result, script, args, 1);
+  if (!died) return result;
+  noteDied(died, args, 1, false);
+  return { ...result, unreadable: died };
 }
 
 /** The subprocess itself, and how its end reads. Callers decide about the pool. */
@@ -482,17 +886,29 @@ async function spawnUnpooled(
   script: string,
   args: string[],
   extra?: { env?: Record<string, string> },
+  pooled?: { cls: EngineClass; seat: number },
 ): Promise<EngineResult> {
-  const run = await shell('bash', [join(opts.scriptsDir, script), ...args], {
+  // The vetted bash by path, never `bash` through PATH (#509, N-53).
+  const run = await shell(vettedBash(), [join(opts.scriptsDir, script), ...args], {
     channel: 'engine',
     intent: script,
-    timeout: timeoutFor(script, args),
+    // The ceiling at THIS start, scaled by the machine's load (N-54).
+    timeout: ceilingFor(script, args),
     cwd: opts.root,
     // `scriptEnv` has already applied the denial filter; the seam's trace
     // carrier is spread AFTER it, so the four ids reach the script even
     // though two of them begin `PE_`. The cache key is computed in `run()`
     // and is untouched by any of this.
-    env: scriptEnv(opts, extra) as NodeJS.ProcessEnv,
+    // …and how the pool seated the read (steady-console phase 44, #667) — its
+    // class and its place in the order the pool granted slots — stated like
+    // every `PE_*` of `scriptEnv` and never inherited. What the pool did, said
+    // by the read itself: a replay counts page reads by the class, never by
+    // what a tag looks like, and reads the pool's order from the seat, never
+    // from which subprocess a loaded machine started first.
+    env: {
+      ...scriptEnv(opts, extra),
+      ...(pooled ? { PE_ENGINE_CLASS: pooled.cls, PE_ENGINE_SEAT: String(pooled.seat) } : {}),
+    } as NodeJS.ProcessEnv,
     // `head`: every reader below parses this output line by line.
     capture: { keep: 8 * 1024 * 1024, mode: 'head' },
     // A non-zero exit is how the engine says `LINT FAIL`, `--closed`, or
@@ -506,6 +922,9 @@ async function spawnUnpooled(
   // Under the seam the two are separate facts rather than one `killed` flag
   // that had to be disambiguated by an error code string.
   const code = run.code ?? 1;
+  // A process that never started is not an exit 1 (#473): the seam's error is
+  // kept, and `unreadable` reads it as `spawn-failed`.
+  const neverStarted = !run.timedOut && run.code === null && run.signal === null && run.error !== undefined;
   return {
     code,
     stdout: run.stdout,
@@ -516,8 +935,9 @@ async function spawnUnpooled(
     // A timeout is excluded by name: `shell` reports one as `code: null`
     // with the signal IT sent, so without this every timed-out read would
     // also read as a crash and the two facts would collapse back into one.
-    crashed: !run.timedOut && (run.signal != null || code >= 128),
+    crashed: !run.timedOut && (neverStarted || run.signal != null || code >= 128),
     overflow: run.truncatedBytes > 0,
+    ...(neverStarted ? { spawnError: run.error?.message ?? 'the engine could not be started' } : {}),
   };
 }
 
@@ -538,6 +958,12 @@ export type Board = {
   error?: string;
   /** The read hit its ceiling: `error` says so, and nothing else here is an answer. */
   timedOut?: boolean;
+  /**
+   * The read could not be read — of any `why`, a timeout included; `error` is
+   * `describeUnreadable`'s sentence. Nothing else on such a board is an answer:
+   * its empty buckets are the absence of a board, never an empty plan.
+   */
+  unreadable?: Unreadable;
   /**
    * Set only where a page is served the LAST GOOD board because this read timed
    * out (#44): when that good read landed, and how old it was when served.
@@ -603,12 +1029,37 @@ function readBlocked(spec: string, blockedBy: Record<number, number[]>, qa: Reco
 }
 
 /**
+ * The board's word for one phase as a record or a prompt may carry it
+ * (steady-console phase 3, #522's sweep): `unreadable` when the read gave no
+ * board — a dead read, or the engine's own error — never `unknown`, which a
+ * reader takes for a word about the phase; `absent` for a board that read and
+ * does not list it.
+ */
+export function boardWordOf(board: Board, phase: number): string {
+  if (board.unreadable || board.error) return 'unreadable';
+  return board.states[phase] ?? 'absent';
+}
+
+/** Why a board gave no word (`boardWordOf` read `unreadable`): the read's own facts, or the engine's error. */
+export function boardUnreadWhy(board: Board): string {
+  return board.unreadable ? describeUnreadable(board.unreadable) : board.error ?? 'no board';
+}
+
+/**
  * `--memory-block` is the whole live classification in one run:
  *   done: 1, 2 / in-progress: 3 / stuck: 4 / ready: 5 / waiting: 6
  *   blocked: 2<-1(qa:fail) 4<-2(not-done),3(qa:pending)
  */
 export function readMemoryBlock(result: EngineResult): Board {
-  if (result.timedOut) return { ...EMPTY_BOARD, error: 'the engine timed out reading this plan', timedOut: true };
+  // Unreadable first, whatever its `why` (#473, #522): an empty board here is
+  // the absence of a board, and `unreadable` says so to every caller.
+  const unreadable = unreadableOf(result);
+  if (unreadable) {
+    return {
+      ...EMPTY_BOARD, error: describeUnreadable(unreadable), unreadable,
+      ...(unreadable.why === 'timeout' ? { timedOut: true } : {}),
+    };
+  }
   if (result.code !== 0) {
     return { ...EMPTY_BOARD, error: (result.stderr.split('\n')[0] || 'engine error').replace(/^ERROR:\s*/, '') };
   }
@@ -644,11 +1095,23 @@ export function readMemoryBlock(result: EngineResult): Board {
  * gate here, dependents may proceed, no reviewer is owed. That is the most
  * permissive answer in the vocabulary, produced by the absence of an answer.
  */
-export type QaMode = { mode: (typeof QA_MODES)[number]; reason?: string; error?: string };
+export type QaMode = {
+  mode: (typeof QA_MODES)[number]; reason?: string; error?: string;
+  /** The read could not answer (steady-console phase 2, #497): `unknown` for a minute, never for the revision. */
+  unreadable?: Unreadable;
+};
 
 export function readQaMode(result: EngineResult): QaMode {
-  if (result.timedOut) {
-    return { mode: 'unknown', error: 'the engine timed out reading this plan’s QA regime' };
+  // Unreadable first, of any `why` (#497): `unknown`, saying how, and marked so
+  // the service keeps it `BOARD_RETRY_MS` at most rather than for the revision.
+  const unreadable = unreadableOf(result);
+  if (unreadable) {
+    return {
+      mode: 'unknown', unreadable,
+      error: unreadable.why === 'timeout'
+        ? 'the engine timed out reading this plan’s QA regime'
+        : describeUnreadable(unreadable),
+    };
   }
   if (result.code !== 0) {
     const why = (result.stderr.split('\n')[0] || 'engine error').replace(/^ERROR:\s*/, '');
@@ -885,6 +1348,8 @@ export type LintResult = {
   ok: boolean; issues: string[]; summary: string; timedOut: boolean;
   /** The engine could not RUN — this reading proves nothing about the plan. */
   crashed: boolean;
+  /** Why it could not run, when the read itself was unreadable (steady-console phase 2). */
+  unreadable?: Unreadable;
   /**
    * Set only where a page is served the last verdict that proved something,
    * because the current revision's is still running or timed out (#44): when
@@ -928,10 +1393,19 @@ export function readLint(result: EngineResult): LintResult {
   // `ok: true` because a reading that proves nothing must never be read as
   // proof of a broken plan, and the summary always says what happened: an
   // empty one is what made the measured halt unactionable.
-  if (!result.timedOut && (result.crashed || !verdicts.length)) {
-    const why = result.signal ? `the engine died on ${result.signal}`
-      : result.crashed ? `the engine died with exit ${result.code}`
-        : `the engine exited ${result.code} without a verdict`;
+  //
+  // A FOURTH way since steady-console phase 2 (#474): exit 70 (`EX_SOFTWARE`) or
+  // a `VALIDATE UNRUN` line anywhere — even after a `LINT OK` line, which
+  // `validate.sh` prints before it reads the handoffs — is a sub-call the
+  // engine could not read, and the plan was never judged.
+  const unrun = lines.find((l) => /^VALIDATE UNRUN\b/.test(l));
+  const unreadable = unreadableOf(result);
+  if (!result.timedOut && (result.crashed || !verdicts.length || unrun || result.code === EX_SOFTWARE)) {
+    const why = unrun ? unrun.replace(/^VALIDATE UNRUN:?\s*/, '')
+      : result.spawnError !== undefined ? `the engine could not be started (${result.spawnError})`
+        : result.signal ? `the engine died on ${result.signal}`
+          : result.crashed ? `the engine died with exit ${result.code}`
+            : `the engine exited ${result.code} without a verdict`;
     return {
       ok: true,
       issues: [],
@@ -939,6 +1413,7 @@ export function readLint(result: EngineResult): LintResult {
         + ' — run scripts/validate.sh yourself, or under bash 5',
       timedOut: false,
       crashed: true,
+      ...(unreadable ? { unreadable } : {}),
     };
   }
   return {
@@ -948,13 +1423,30 @@ export function readLint(result: EngineResult): LintResult {
     summary: result.timedOut ? 'validation timed out — run scripts/validate.sh yourself' : summary,
     timedOut: result.timedOut,
     crashed: false,
+    ...(result.timedOut && unreadable ? { unreadable } : {}),
   };
 }
 
-export type GateStatus = { clear: boolean; kind: string; detail: string };
+/**
+ * A gate's verdict. `kind: 'unreadable'` (steady-console phase 3, #508) is the
+ * read the engine could not answer — never a closed gate: `clear` is false
+ * because nothing cleared it, and every reader branches on `unreadable` BEFORE
+ * it reads `clear`, so the verdict is neither stored, nor parked on, nor shown
+ * as a gate to approve.
+ */
+export type GateStatus = { clear: boolean; kind: string; detail: string; unreadable?: Unreadable };
 
 export function readGateStatus(result: EngineResult): GateStatus {
   const text = (result.stdout || result.stderr).trim();
+  const kind = (text.split(':')[0] ?? '').trim();
+  // Rule 1 (#508): a read that died, timed out or never ran — or one that
+  // finished having said NOTHING, which this mode never does (every verdict is
+  // a line: `clear (…)`, `manual: …`, `blocked: …`) — is not a verdict. It used
+  // to be: a dead read's empty text became `{clear: false, kind: 'none'}`, which
+  // parked the phase `gated` behind a gate the plan never had, and an empty
+  // exit 0 read as CLEAR — the most permissive answer there is, from no answer.
+  const unreadable = unreadableOf(result) ?? (!kind ? noAnswer(result, 'phase-graph.sh', '--gate-status') : null);
+  if (unreadable) return { clear: false, kind: 'unreadable', detail: describeUnreadable(unreadable), unreadable };
   if (result.code === 0) {
     // Every clear verdict is `clear (<reason>)`, sometimes with a trailing
     // `: <cmd>`. Fold the reason into detail so `kind` stays a clean token —
@@ -963,8 +1455,65 @@ export function readGateStatus(result: EngineResult): GateStatus {
     const reason = /^clear\s*\(([^)]*)\)/.exec(text)?.[1];
     return { clear: true, kind: 'clear', detail: (reason ?? text).trim() };
   }
-  const [kind, ...rest] = text.split(':');
-  return { clear: false, kind: (kind || 'none').trim(), detail: rest.join(':').trim() || text };
+  const rest = text.split(':').slice(1);
+  return { clear: false, kind, detail: rest.join(':').trim() || text };
+}
+
+/** `--boot-prompt` as a reader must take it (#504): the prompt, the engine's own refusal, or no answer. */
+export type BootPromptRead =
+  | { kind: 'ok'; prompt: string }
+  | { kind: 'error'; error: string }
+  | { kind: 'unreadable'; unreadable: Unreadable };
+
+/**
+ * A boot prompt is STDOUT of a read that exited 0 and said something
+ * (steady-console phase 3, #504). Everything else is not a prompt: a dead,
+ * timed-out or never-started read, or one that exited 0 having printed
+ * nothing, is `unreadable` — the machine, waited out like a dead board; a
+ * non-zero exit with the engine's own words (`ERROR: …`) is the plan's
+ * `error`. A failed read's stderr used to become the prompt (`readText`).
+ */
+export function readBootPrompt(result: EngineResult): BootPromptRead {
+  const unreadable = unreadableOf(result);
+  if (unreadable) return { kind: 'unreadable', unreadable };
+  const prompt = result.stdout.replace(/\s+$/, '');
+  if (result.code === 0 && prompt.trim()) return { kind: 'ok', prompt };
+  const said = result.code !== 0 ? (result.stderr.trim() || result.stdout.trim()) : '';
+  if (said) {
+    const line = said.split('\n').map((text) => text.trim()).find(Boolean) ?? said;
+    return { kind: 'error', error: line.replace(/^ERROR:\s*/, '').slice(0, 300) };
+  }
+  return { kind: 'unreadable', unreadable: noAnswer(result, 'phase-graph.sh', '--boot-prompt') };
+}
+
+/**
+ * The words `--qa-result` answers: a recorded verdict, `none` for no row, or
+ * `-` for a row nobody filled (`qa_result` in phase-graph.sh prints the row's
+ * own cell, with `–` and `—` folded to `-`).
+ */
+export type QaResultWord = (typeof QA_RESULTS)[number] | 'none' | '-';
+
+/** `--qa-result` as a reader must take it (#535): one of its six words, or no answer at all. */
+export type QaResultRead = { kind: 'ok'; verdict: QaResultWord } | { kind: 'unreadable'; unreadable: Unreadable };
+
+/**
+ * `--qa-result N` prints one word — `pass`, `fail`, `pending`, `waived`,
+ * `none` when no row exists (steady-console phase 3, #535), or `-` when the
+ * row exists and nobody filled it (phase 5, #570: the reviewer died with a
+ * checkpointed session and left `| 5 | - | - |`). `-` is an ANSWER — the read
+ * worked, and it says no verdict is recorded — so it is owed a review like
+ * `pending`; read as unreadable, the post-finish chase blamed the engine and
+ * boarded nothing. Anything else — a dead read, an empty one, a word outside
+ * the six — is unreadable: a failed read used to read as `''`, which
+ * `maybeQaVerdict` took for "verdict owed" and spent a QA round on a phase
+ * already recorded `pass`.
+ */
+export function readQaResult(result: EngineResult): QaResultRead {
+  const unreadable = unreadableOf(result);
+  if (unreadable) return { kind: 'unreadable', unreadable };
+  const word = result.code === 0 ? result.stdout.trim().toLowerCase() : '';
+  if (word === 'none' || word === '-' || (QA_RESULTS as readonly string[]).includes(word)) return { kind: 'ok', verdict: word as QaResultWord };
+  return { kind: 'unreadable', unreadable: noAnswer(result, 'phase-graph.sh', '--qa-result') };
 }
 
 /**
@@ -976,7 +1525,18 @@ export function readText(result: EngineResult): string {
   return (result.stdout || result.stderr).replace(/\s+$/, '');
 }
 
-/** The human board, kept for the "what the terminal shows" panel. */
+/**
+ * The human board, kept for the "what the terminal shows" panel.
+ *
+ * A read the engine cut at its ceiling is served as what it printed, under a
+ * first line that says so (steady-console phase 6, N-59): a half-drawn board
+ * read as the whole one says the phases it never reached do not exist.
+ */
 export function readBoardText(result: EngineResult): string {
+  if (result.timedOut) {
+    const printed = result.stdout.replace(/\s+$/, '');
+    const head = `[partial — the engine was cut after ${Math.round(result.ms / 1000)} s; this is what it printed]`;
+    return printed ? `${head}\n${printed}` : head;
+  }
   return result.code === 0 ? result.stdout.replace(/\s+$/, '') : readText(result);
 }

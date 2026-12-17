@@ -479,9 +479,12 @@ export function healthIssues(ctx: PlanContext): HealthIssue[] {
         if (rec.status !== 'done' || ahead.has(rec.phase) || !known.has(rec.phase)) continue;
         if (board.done.includes(rec.phase)) continue;
         ahead.add(rec.phase);
+        // With no handoff folder the console can read, nothing moved: the board
+        // simply has no handoff to read (steady-console phase 7, #556).
         add('warning', 'record-ahead-of-board',
           `Phase ${rec.phase} reads done on run ${run.id} but the board reads `
-          + `${board.states[rec.phase] ?? 'unknown'} — the handoff moved after the run closed it`,
+          + `${board.states[rec.phase] ?? 'unknown'} — `
+          + (record.handoffDir ? 'the handoff moved after the run closed it' : 'this plan has no handoff folder the console can read'),
           rec.phase);
       }
     }
@@ -554,7 +557,9 @@ export function portfolio(
   for (const { ctx } of stats) {
     for (const handoff of ctx.record.handoffs) {
       if (handoff.status !== 'complete') continue;
-      const date = handoff.completed ?? new Date(handoff.mtime).toISOString().slice(0, 10);
+      // Its DAY: `completed:` is a full UTC time since #661 (new-handoff.sh),
+      // a bare date on every handoff written before it.
+      const date = (handoff.completed ?? new Date(handoff.mtime).toISOString()).slice(0, 10);
       if (/^\d{4}-\d{2}-\d{2}$/.test(date)) completions.push({ date, slug: ctx.record.slug });
     }
   }

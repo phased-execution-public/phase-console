@@ -20,7 +20,7 @@ import './state-sandbox.ts';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
@@ -536,6 +536,109 @@ test('POST /api/policy answers 400 with the rules named when the editor refuses 
   assert.equal(out.status, 400);
   assert.match(err(out), /would never match/);
   assert.deepEqual((out.body as { rules: unknown }).rules, [{ raw: 'git(:*)', note: 'git is not a tool Claude Code provides' }]);
+});
+
+/** A real Service with no root open — the policy files live in the sandboxed state, and nothing else is needed. */
+async function policyService() {
+  const { Service } = await import('../server/service.ts');
+  return new Service({
+    port: 0, host: '127.0.0.1', open: false, allowWrites: true,
+    scriptsDir: join(import.meta.dirname, '..', '..', 'scripts'), logFile: null,
+  } as never);
+}
+
+/** Both policy files as bytes — `null` where a file does not exist. */
+async function policyBytes(slug: string): Promise<(string | null)[]> {
+  const { POLICY_PATH, planPolicyPath } = await import('../server/runner/approvals.ts');
+  return [POLICY_PATH, planPolicyPath(slug)].map((file) => (existsSync(file) ? readFileSync(file, 'utf8') : null));
+}
+
+test('N-18: POST /api/policy refuses a query parameter it does not read, naming it and the body it belongs in, and writes nothing; an edit says where it wrote', async () => {
+  const { POLICY_PATH, planPolicyPath } = await import('../server/runner/approvals.ts');
+  const service = await policyService();
+  try {
+    const slug = 'query-plan';
+    // The body names its scope: the answer echoes it, with the file it wrote.
+    const plan = await call(service, 'POST', '/api/policy', {
+      body: { scope: 'plan', slug, add: { allow: ['Bash(make lint:*)'] } },
+    });
+    assert.equal(plan.status, 200, err(plan));
+    assert.deepEqual((plan.body as { written: unknown }).written, { scope: 'plan', slug, file: planPolicyPath(slug) });
+    assert.deepEqual(JSON.parse(readFileSync(planPolicyPath(slug), 'utf8')).allow, ['Bash(make lint:*)']);
+    const global = await call(service, 'POST', '/api/policy', {
+      body: { scope: 'global', add: { ask: ['Bash(make deploy:*)'] } },
+    });
+    assert.equal(global.status, 200, err(global));
+    assert.deepEqual((global.body as { written: unknown }).written, { scope: 'global', slug: null, file: POLICY_PATH });
+
+    // The fleet-zero spelling: the plan in the query, which the POST never
+    // read — its allow landed in the machine's file and answered 200.
+    const before = await policyBytes(slug);
+    const queried = await call(service, 'POST', `/api/policy?slug=${slug}`, {
+      body: { add: { allow: ['Bash(git push:*)'] } },
+    });
+    assert.equal(queried.status, 400);
+    assert.match(err(queried), /\?slug=/, 'the parameter is named');
+    assert.match(err(queried), /"scope": "plan", "slug": "<plan>"/, 'and the body shape it belongs in');
+    assert.match(err(queried), /nothing was written/);
+    assert.deepEqual((queried.body as { ignored: unknown }).ignored, ['slug']);
+    assert.deepEqual(await policyBytes(slug), before, 'neither policy file changed');
+
+    // Every parameter, even beside a body that says it all.
+    const both = await call(service, 'POST', `/api/policy?scope=plan&slug=${slug}`, {
+      body: { scope: 'plan', slug, add: { allow: ['Bash(make test:*)'] } },
+    });
+    assert.equal(both.status, 400);
+    assert.deepEqual((both.body as { ignored: unknown }).ignored, ['scope', 'slug']);
+    assert.deepEqual(await policyBytes(slug), before, 'neither policy file changed');
+
+    // The read keeps its `?slug=`.
+    const read = await call(service, 'GET', `/api/policy?slug=${slug}`);
+    assert.equal(read.status, 200);
+    assert.equal((read.body as { plan: { slug: string } }).plan.slug, slug);
+  } finally {
+    service.close();
+    const { POLICY_PATH: global, planPolicyPath: planFile } = await import('../server/runner/approvals.ts');
+    rmSync(global, { force: true });
+    rmSync(planFile('query-plan'), { force: true });
+  }
+});
+
+test('#559: POST /api/policy writes a hyphenated MCP server\'s rule to the plan\'s file, and refuses an entry that parses to nothing by name', async () => {
+  const { planPolicyPath, NOT_A_RULE_NOTE } = await import('../server/runner/approvals.ts');
+  const service = await policyService();
+  const slugs = ['mcp-allow', 'mcp-deny', 'mcp-junk'];
+  try {
+    for (const list of ['allow', 'deny'] as const) {
+      const slug = `mcp-${list}`;
+      const add = list === 'allow' ? { allow: ['mcp__chrome-devtools', 'mcp__obs'] } : { deny: ['mcp__chrome-devtools', 'mcp__obs'] };
+      const out = await call(service, 'POST', '/api/policy', { body: { scope: 'plan', slug, add } });
+      assert.equal(out.status, 200, err(out));
+      assert.deepEqual(JSON.parse(readFileSync(planPolicyPath(slug), 'utf8'))[list], ['mcp__chrome-devtools', 'mcp__obs'], list);
+    }
+    const before = await policyBytes('mcp-junk');
+    for (const list of ['allow', 'ask', 'deny'] as const) {
+      for (const junk of ['Bash(', 'foo bar']) {
+        const rules = ['mcp__obs', junk];
+        const add = list === 'allow' ? { allow: rules } : list === 'ask' ? { ask: rules } : { deny: rules };
+        const out = await call(service, 'POST', '/api/policy', { body: { scope: 'plan', slug: 'mcp-junk', add } });
+        assert.equal(out.status, 400, `${list}: ${junk}`);
+        assert.ok(err(out).includes(JSON.stringify(junk)), `${list}: the answer names ${junk}`);
+        assert.deepEqual((out.body as { rules: unknown }).rules, [{ raw: junk, note: NOT_A_RULE_NOTE }]);
+        assert.deepEqual(await policyBytes('mcp-junk'), before, `${list}: ${junk} — nothing was written`);
+      }
+    }
+    // The old `{deny, ask}` shape writes through the same editor and refuses the same entry.
+    const old = await call(service, 'POST', '/api/policy', { body: { deny: ['foo bar'] } });
+    assert.equal(old.status, 400);
+    assert.deepEqual((old.body as { rules: unknown }).rules, [{ raw: 'foo bar', note: NOT_A_RULE_NOTE }]);
+    assert.deepEqual(await policyBytes('mcp-junk'), before, 'the old shape wrote nothing either');
+  } finally {
+    service.close();
+    const { POLICY_PATH: global } = await import('../server/runner/approvals.ts');
+    rmSync(global, { force: true });
+    for (const slug of slugs) rmSync(planPolicyPath(slug), { force: true });
+  }
 });
 
 test('POST /api/policy/advisory/acknowledge — a receipt, behind the header alone; a kind that does not stand is a 404', async () => {
@@ -2002,6 +2105,7 @@ test('POST /api/restart hands the update choice to the service, and answers 202 
   const refused = await call(fakeService({ restart: () => ({ ok: false, reason: 'busy' }) }), 'POST', '/api/restart');
   assert.equal(refused.status, 409);
 });
+
 
 
 /* ------------------------------------------------------------------ *

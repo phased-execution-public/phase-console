@@ -40,6 +40,7 @@ import {
   degradedState, hasShutdownWork, onDegraded, requestRestart, requestShutdown, stopPlan, supervisor,
 } from './lifecycle.ts';
 import { log } from './log.ts';
+import { qaVerdictGiven } from '../shared/plan-vocab.js';
 import { count } from './counters.ts';
 import {
   CATEGORIES, Push, isPlanProgress, routeFor, sanitiseCategories, tagFor, type CategoryId,
@@ -54,7 +55,7 @@ import {
 import { loadGateVocab, gateKindOf, type GateVocab, type GateKind } from './analysis/gates.ts';
 import { rungsToday, spendSummary, type SpendRunView, type SpendView } from './analysis/spend.ts';
 import {
-  buildInbox, inboxIds, pruneAcks, readAcks, removeAck, writeAck,
+  buildInbox, inboxIds, permissionCheckRef, permissionRefusal, pruneAcks, readAcks, removeAck, writeAck,
   INBOX_ACKS_DIR, type InboxAck, type InboxFacts, type InboxView,
 } from './inbox.ts';
 import { STALL_SIGNAL_META, inboxItemId, parseInboxItemId } from '../shared/attention-model.js';
@@ -84,7 +85,8 @@ import {
   accountRung, accountWallForgives, capErrand, capRefusal, countedRungs, errandFor, errandSaid, forgiveRungs, ladderCaps, lastSettledRung,
   nextRung, openRunRungs, parseSituationKey, progressExtension, retryForgives, runLadderCaps,
   policyAnsweredPayload,
-  rungSettledPayload, rungWasWithdrawn, personRetryOwed, rungsFor, sameErrand, settleRung, situationLabel, undrivableSentence, type Rung, widenCard, widenInstruction,
+  type RungCause,
+  rungSettledPayload, rungWasWithdrawn, RUNG_WITHDRAWN_NOTE, TREE_LOCKED_RUNG_NOTE, personRetryOwed, rungsFor, sameErrand, settleRung, situationLabel, undrivableSentence, type Rung, widenCard, widenInstruction,
   grantedInstruction,
 } from './runner/ladder.ts';
 import { policyForSituation, policyPrefsOf } from './runner/policy.ts';
@@ -100,23 +102,25 @@ import {
  */
 const MAX_WATCH_REJECTIONS = MAX_BOOT_RESUMES;
 import type { WatchLandingOutcome } from './watch-scheduler.ts';
-import type { ClassifiedBy, McpDegradation, PhaseRecord as RunPhaseRecord } from './runner/state.ts';
+import type { Actor, ClassifiedBy, McpDegradation, PhaseRecord as RunPhaseRecord } from './runner/state.ts';
 import { asActor, doorActor, isAutomatic, pressActor, pressDoorOf, viaOfTrigger, type StartActor } from './actor.ts';
 import { isRunRequestOf, runRequestInstruction } from './turn/run-requests.ts';
 import { isRunAct, type RunAct } from '../shared/verb-model.js';
 import { stepGateOf } from './turn/compose.ts';
 import { stalePass } from './turn/stale.ts';
+import { answerLine, lastAssistantText, TERMINAL_QUESTION_SOURCE, terminalQuestionStep } from './turn/terminal-question.ts';
+import { createHash } from 'node:crypto';
 import { ceilingSentence } from './start-ceiling.ts';
 import { consoleEnded } from './runner/session-record.ts';
 import { formatScope, scopeOfRow, scopesIntersect } from '../shared/scope.js';
 import {
-  KIND_PROFILE, NO_HANDOFF_AUTO_RE, VERIFICATION_AUTO_RE, isRecoveryClass, recoveryActionsFor,
+  KIND_PROFILE, NO_HANDOFF_AUTO_RE, PRESS_ONLY_HALT_KINDS, VERIFICATION_AUTO_RE, isRecoveryClass, recoveryActionsFor,
 } from '../shared/recovery-model.js';
 import { environmentReport, type EnvIssue } from './env-doctor.ts';
 import { Terminals, type SessionEvent, type SessionInfo, type SessionKind } from './terminal.ts';
 import { Journal } from './runner/journal.ts';
 import {
-  HUMAN_STEP_CLOCK_MS, HUMAN_STEPS_LISTED, STEP_TERMINAL_SCRIPT, STEP_WITHDRAW_GRACE_MS, dueHumanStep, isOpenStep, provenDetail, provenInstruction,
+  HUMAN_STEP_CLOCK_MS, HUMAN_STEPS_LISTED, STEP_TERMINAL_SCRIPT, STEP_WITHDRAW_GRACE_MS, dueHumanStep, isOpenStep, releaseHumanStep, provenDetail, provenInstruction,
   answeredInstruction, askedLines, bodyCarriesSecret, declinedInstruction, deniedInstruction, refusedMove,
   rewriteGuideInstruction, secretPlace,
   stepJournalFields, stepViewOf, tickHumanSteps, windowEndOf,
@@ -133,20 +137,22 @@ import {
 } from './permissions/grants.ts';
 import { GRANT_SCOPE_WORDS, RISK_TIERS, riskOf, type GrantScope } from '../shared/turn-model.js';
 import { SETTLED_WELL } from '../shared/run-lifecycle.js';
+import { fleetHoldSentence } from '../shared/orchestration-model.js';
+import { DEFAULT_QA_MAX_ROUNDS } from '../shared/run-settings.js';
 import { EVIDENCE_DIR, EVIDENCE_PER_ATTEMPT, isEvidenceRefusal, readEvidence, screenEvidence, storeEvidence } from './turn/evidence.ts';
 import { checkRouteOf, probeReadWords, returnedSentence, shapeVerdict, type StepVerdict } from './turn/verdict.ts';
-import { answerLineFor, answerTargetOf, writeAnswer } from './turn/answer-target.ts';
+import { answerFileWords, answerLineFor, answerTargetOf, writeAnswer } from './turn/answer-target.ts';
 import { composePlanItem, type PlanItemWords } from './turn/plan-items.ts';
-import { proofWords } from '../shared/proof-words.js';
+import { cmdOfRef, proofWords, whenWords } from '../shared/proof-words.js';
 import { guideCommands } from '../shared/guide-grammar.js';
 import { whyPersonWords } from '../shared/turn-model.js';
 import { CHECK_EVIDENCE_MAX, CHECK_TIMEOUT_MS, TurnChecker, type CheckResult } from './turn/checker.ts';
 import { spawnClaude, type SpawnFn } from './runner/spawn.ts';
 import { grantedPush, humanStepEscalationPush, humanStepReturnedPush } from './push/catalogue.ts';
-import { OWNER_DOOR_MODES, isPersonDoor, type AuthorityRoute } from '../shared/door-model.js';
+import { DELEGATION_COVER_OF_CARD, OWNER_DOOR_MODES, isPersonDoor, type AuthorityRoute, type PressDoor } from '../shared/door-model.js';
 import { ownerDoorMode, type DoorReading } from './owner/door.ts';
 import {
-  HUMAN_STEP_SNOOZE_DEFAULT_MS, HUMAN_STEP_SNOOZE_MAX_MS, KIND_META, REMINDER_SERIES_MS, isOpenableUrl, redactSecrets,
+  HUMAN_STEP_SNOOZE_DEFAULT_MS, HUMAN_STEP_SNOOZE_MAX_MS, KIND_META, holdRefOf, REMINDER_SERIES_MS, isOpenableUrl, redactSecrets,
 } from '../shared/human-step-model.js';
 import {
   FREEZE_ESCALATE_MS, escalatePersistedFreeze, freezeVerdict, type PersistedEscalation,
@@ -154,10 +160,10 @@ import {
 import type { LaneLiveness } from './runner/liveness.ts';
 import { appendAck as appendRulingAck, ingestRulings, readRulings, rulingsFile, type Ruling } from './runner/rulings.ts';
 import {
-  autoResolveRun, childrenOf, latestRun, listRuns, loadRun, newRun, phaseRecord, pidAlive, retirePhaseHalt, runIsOver,
-  reconcileRecordsAgainstBoard, resetForRetry, resetStreak, resolveRunsAgainst, saveRun, setRunState, syncWaitClock,
+  autoResolveRun, childrenOf, latestRun, listRuns, loadRun, newRun, owesVerification, phaseRecord, pidAlive, pidHoldsWork, procIdentity,
+  rememberAnsweredStep, retirePhaseHalt, runIsOver, reconcileRecordsAgainstBoard, resetForRetry, resetStreak, resolveRunsAgainst, saveRun, setRunState, streakSpent, syncWaitClock,
   slugsNeedingBoard, runDir, waitReasonOf, IN_FLIGHT, PHASE_IN_FLIGHT, RESOLVABLE, isMcpPolicy, mcpReasonText,
-  mergeRunChanges, type BoardingBrief, type Errand, type McpPolicy, type PreflightWarning, type RungRecord, type RunState, type VerifySummary, mergeQaHistory,
+  mergeRunChanges, type BoardingBrief, type Errand, type McpPolicy, type PreflightWarning, type RungRecord, type RunState, type VerifySummary, mergeQaHistory, DECLARATION_CAP_SITUATION,
 } from './runner/state.ts';
 import { openWaitEntry } from './runner/wait-budget.ts';
 import {
@@ -192,7 +198,8 @@ import {
   AUTO_GRANT_REASONS, ETA_POOL_MS, EVENT_BUFFER, HOOK_EVENTS_PER_MINUTE, HookPayloadError, HookRateError, INBOX_SOURCES, MAX_TIMER_MS, OUTCOME_INBOX_DEBOUNCE_MS, OUTCOME_INBOX_MAX_AGE_MS, PhaseClaimedError, RecoveryBusyError, RunBusyError, UNSUPERVISED_WAIT_DEFAULT_MS, autoRecoveryClass, bucketLabel, describeExit, describeToolInput, effortOf, gitPorcelain, gitRead, lockView, modelAlias, recoveryActions, recoveryOwner, seedSkills, situationOfHalt, titleOf, type AutoRecoverResult, type Cached, type ControlResult, type DriveVehicle, type EtaPool, type EvidenceView, type LiveEvent, type LiveListener, type LockRelease, type PhaseDiagnosis, type PhaseLockView, type PhaseView, type PlanDetail, type PlanSummary, type QaOutcome, type RecoveryAction, type RouteView,
 } from './service-core.ts';
 import type { Service } from './service.ts';
-import { ServiceRuns } from './service-runs.ts';
+import { ServiceRuns, owedProofWords } from './service-runs.ts';
+import { vettedBash } from './vetted-bash.ts';
 
 /*
  * How many times one landed watch ref may resume a phase before the landing
@@ -236,6 +243,30 @@ export function consoleLockRef(
   if (parseWatchRef(ref)?.kind !== 'lock') return false;
   const own = record.declared?.watch?.length ? record.declared.watch : record.watch ?? [];
   return !own.includes(ref) || Boolean(record.declared?.minted?.includes(ref));
+}
+
+/**
+ * The sentence `startRun` refuses a plan with when a session it is not
+ * driving still works one of its phases — read by `guardRefusal`.
+ */
+const LIVE_SESSION_REFUSAL = /is still being worked by a live session \(pid \d+/;
+
+/**
+ * Was this error a GUARD's refusal rather than a remedy that failed
+ * (steady-console phase 5, #514)? A healer vehicle whose start or retry met
+ * one never ran anything: the phase's own session is live (`startRun`'s
+ * live-session sentence), its lock is leased (`assertNotClaimed`'s
+ * `PhaseClaimedError`), the runner is busy (`RunBusyError`) or a recovery
+ * session is editing it (`RecoveryBusyError`). Answers which, or null for
+ * every other error. One reader, so the vehicles' `.catch` blocks cannot
+ * disagree about what a guard is.
+ */
+export function guardRefusal(error: unknown): 'live-session' | 'lease' | 'run-busy' | 'recovery-busy' | null {
+  if (error instanceof PhaseClaimedError) return 'lease';
+  if (error instanceof RunBusyError) return 'run-busy';
+  if (error instanceof RecoveryBusyError) return 'recovery-busy';
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return LIVE_SESSION_REFUSAL.test(message) ? 'live-session' : null;
 }
 
 
@@ -414,6 +445,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
             verification: diagnosis.verification,
             lint: diagnosis.lint,
             workingTree: diagnosis.workingTree,
+            ...(diagnosis.workingTreeUnreadable ? { workingTreeUnreadable: diagnosis.workingTreeUnreadable } : {}),
             sessionId: diagnosis.sessionId,
             resumable: diagnosis.resumable,
           },
@@ -494,6 +526,14 @@ export abstract class ServiceRecovery extends ServiceRuns {
    * `superseded` with nothing spawned. (2) A standing `resolved` on the run
    * is an answer somebody (or the board resolver) already gave — honored, not
    * relitigated.
+   *
+   * `owed` (#690, #658): the board reads the phase done and the console still
+   * owes its §Verification (`owesVerification`). The board's `done` is the
+   * handoff that proof is about, so it supersedes nothing — the reconcile
+   * above has already declined the record, and the halt about it stands.
+   * A person's recovery goes on with it (`recoverPhase`: Re-check, or Resume
+   * of the phase's own session, whose checks then run the proof); every other
+   * door leaves it owing for the drive or such a press to run.
    */
   protected async preRecoveryGate(
     slug: string, state: RunState, phase: number,
@@ -514,7 +554,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
        */
       persist?: () => void;
     } = {},
-  ): Promise<'proceed' | 'superseded' | 'resolved' | 'unchanged' | 'capped'> {
+  ): Promise<'proceed' | 'superseded' | 'resolved' | 'unchanged' | 'capped' | 'owed'> {
     const write = opts.persist ?? (() => saveRun(state));
     // `if (board)` used to be dead code: `boardStates` caught internally and
     // always returned an object, so this branch ran against an EMPTY board and
@@ -523,6 +563,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
     // and the gate falls through to the `resolved` check below.
     const read = await this.board(slug).catch(() => null);
     const board = read && !read.error ? read.states : null;
+    let owed = false;
     if (board) {
       const pooled = this.runners.get(slug);
       const holder = pooled?.current()?.id === state.id && !pooled.busy() ? pooled : null;
@@ -554,8 +595,23 @@ export abstract class ServiceRecovery extends ServiceRuns {
       // branch the exemption silently evaporated and the gate refused the rung
       // again. It only ever looked right because the run that exposed the bug
       // happened to have an empty ready set.
-      if (board[phase] === 'done' && await this.qaHolds(slug, phase)) return 'proceed';
-      if (result.closed.includes(phase) || board[phase] === 'done') {
+      // An owed §Verification first (#690, #658): the board's `done` is the
+      // handoff the proof is about, so it answers nothing — and "superseded"
+      // was what every door then acted on, standing the halt down as
+      // "resolved on its own" over a phase nobody had verified. The reconcile
+      // above declined the record, so `result.closed` never names it.
+      const record = state.phases[String(phase)];
+      owed = board[phase] === 'done' && Boolean(record) && owesVerification(record!);
+      if (!owed && board[phase] === 'done' && await this.qaHolds(slug, phase)) return 'proceed';
+      // `superseded` means THIS pass's reconcile closed the phase, or its record
+      // already reads done (steady-console phase 22, #494). A board-done phase
+      // whose record the reconcile HELD — reopened, a `failed` record over a red
+      // verification that ran, an adjudicated halt — is still open work: the
+      // board's `done` is a handoff that cannot outrank the red. It used to
+      // answer `superseded`, so Re-check returned the run untouched with no
+      // journal line, and Recover anchored on a gated sibling instead.
+      const held = Boolean(record) && record!.status !== 'done' && !result.closed.includes(phase);
+      if (!owed && !held && (result.closed.includes(phase) || board[phase] === 'done')) {
         const now = new Date().toISOString();
         const slot = ((state.recoveries ??= {})[String(phase)] ??= { attempts: 0, lastAt: now });
         slot.lastAt = now;
@@ -569,7 +625,12 @@ export abstract class ServiceRecovery extends ServiceRuns {
         return 'superseded';
       }
     }
-    if (state.resolved) return 'resolved';
+    // An owed proof is not a stop somebody answered: a standing `resolved`
+    // does not settle what nobody verified.
+    if (!owed && state.resolved) return 'resolved';
+    // …while a person's Re-check of one stays held to its own ledger (RCV-4):
+    // the cap and the unchanged-evidence refusal both name Retry, which keeps
+    // the proof owed (#658), so neither closes anything.
     if (opts.verb) {
       const ledger = state.recoveries?.[String(phase)]?.recovers;
       if (ledger && ledger.count >= RECOVER_MAX_PER_PHASE) return 'capped';
@@ -578,7 +639,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
         if (now === ledger.lastFingerprint) return 'unchanged';
       }
     }
-    return 'proceed';
+    return owed ? 'owed' : 'proceed';
   }
 
   /**
@@ -944,7 +1005,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
       (slot.rungs ??= []).push({ situation: situation.key, rung: 'wait-heal', at, outcome: 'running', note: `waits until ${vehicle.until}` });
       slot.lastAt = at;
       journal.append('phase.rung', {
-        situation: situation.key, rung: 'wait-heal', params: null, vehicle: 'timer', attempt: slot.attempts,
+        situation: situation.key, rung: 'wait-heal', params: null, vehicle: 'timer', attempt: countedRungs(slot.rungs ?? []).length,
         by: signed.by, trigger: signed.trigger, until: vehicle.until,
       }, phase);
       try { saveRun(state); } catch { /* the timer matters more than the write */ }
@@ -962,14 +1023,70 @@ export abstract class ServiceRecovery extends ServiceRuns {
    */
   protected settleRungOn(
     state: RunState, phase: number, outcome: NonNullable<RungRecord['outcome']>, note?: string, costUsd?: number,
+    cause?: RungCause, haltKind?: string | null,
   ): RungRecord | null {
     const slot = state.recoveries?.[String(phase)];
     if (!slot) return null;
-    const settled = settleRung(slot, outcome, costUsd, note);
+    const settled = settleRung(slot, outcome, costUsd, note, cause, haltKind);
     if (settled && this.root?.ok) {
       Journal.for(this.root.path, state.slug, state.id).append('phase.rung-settled', rungSettledPayload(settled), phase);
     }
     return settled;
+  }
+
+  /**
+   * A healer vehicle whose start threw (steady-console phase 5, #514): a
+   * guard's refusal (`guardRefusal`) settles the rung `withdrawn` with
+   * `cause: 'guard'` — nothing ran, nothing is spent, the phase's counted
+   * rungs stay where they were. Any other error settles `failed`, as ever.
+   */
+  protected settleVehicleError(slug: string, state: RunState, phase: number, error: unknown): void {
+    const message = (error as Error)?.message ?? String(error);
+    const guard = guardRefusal(error);
+    log.warn('run.auto-recovery-failed', { slug, phase, error, ...(guard ? { guard } : {}) });
+    if (guard) {
+      this.settleRungOn(state, phase, 'withdrawn', `refused by a guard (${guard}) before anything ran — ${message.slice(0, 200)}`, undefined, 'guard');
+      return;
+    }
+    this.settleRungOn(state, phase, 'failed', message);
+  }
+
+  /**
+   * The phases whose OWN session is live under this run (steady-console
+   * phase 5, #514): a child of the run whose pid still holds work, or a lock
+   * owned by `autopilot/<runId>` whose session the registry reads live. The
+   * healer's candidate walk judges none of them.
+   */
+  /**
+   * How much of the run's QA round budget a phase has spent (#539): its FAILED
+   * rounds — the ledger merged onto the record, the runner's count — against
+   * `qaMaxRounds`. Read only when its gating verdict is `fail`; any other
+   * verdict spends nothing here.
+   */
+  protected async qaBudgetOf(
+    slug: string, state: RunState, phase: number, evidence: PhaseEvidence,
+  ): Promise<{ rounds: number; max: number; spent: boolean }> {
+    const max = state.qaMaxRounds ?? DEFAULT_QA_MAX_ROUNDS;
+    if (evidence.qa?.mode !== 'on' || evidence.qa.result !== 'fail') return { rounds: 0, max, spent: false };
+    const record = state.phases[String(phase)];
+    if (record) mergeQaHistory(record, await this.qaHistory(slug, phase));
+    const rounds = (record?.qa ?? []).filter((entry) => entry.verdict === 'fail').length;
+    return { rounds, max, spent: max > 0 && rounds >= max };
+  }
+
+  protected phasesLiveUnderRun(
+    state: RunState, locks: readonly { owner: string; session?: string; slug?: string; phase?: number }[],
+  ): Set<number> {
+    const live = new Set<number>();
+    for (const child of childrenOf(state)) {
+      try { if (pidHoldsWork(child.pid, procIdentity(child))) live.add(child.phase); } catch { /* an unreadable pid is no evidence */ }
+    }
+    const owner = `autopilot/${state.id}`;
+    for (const lock of locks) {
+      if (lock.owner !== owner || typeof lock.phase !== 'number') continue;
+      try { if (this.lockPresenceFor(lock) === 'live') live.add(lock.phase); } catch { /* unknown presence is no evidence */ }
+    }
+    return live;
   }
 
   /**
@@ -1098,8 +1215,10 @@ export abstract class ServiceRecovery extends ServiceRuns {
           continue;
         } else if (sitId === 'qa-pending' || sitId === 'qa-failed') {
           const verdict = await this.qaVerdict(slug, phaseNo);
+          // A verdict GIVEN settles a qa-pending rung (#570): `-` is a review
+          // still owed, never a `fixed`.
           const met = sitId === 'qa-pending'
-            ? verdict !== 'pending' && verdict !== 'none'
+            ? qaVerdictGiven(verdict)
             : verdict === 'pass' || verdict === 'waived';
           // The record follows the ledger here too, not only when the ladder
           // next climbs: a round the resumed session recorded lands on the
@@ -1114,6 +1233,23 @@ export abstract class ServiceRecovery extends ServiceRuns {
           else if (!open.turns) { outcome = 'interrupted'; note = 'the session never effectively ran — no turns before it ended'; }
           else if (consoleEnded(open.endedBy)) { outcome = 'interrupted'; note = `the console ended the session (${open.endedBy}) before its turn was done`; }
           else { outcome = 'failed'; note = `the verdict is still ${verdict}`; }
+        } else if (rungWasWithdrawn(record, open) && personRetryOwed(record, open)) {
+          // A person's Retry a halt withdrew before it boarded (control-tower
+          // phase 91, #131): still owed — left open, boarded first on resume.
+          continue;
+        } else if (rungWasWithdrawn(record, open)) {
+          // NOTHING HAPPENED. The lane was never spawned — a sibling took the
+          // scope, a park or a console restart withdrew the queue entry it was
+          // waiting in — and no attempt after the rung is the PROOF of that,
+          // not a verdict against the rung, whatever the record reads now
+          // (steady-console phase 3, #553: a restart's withdrawal over a record
+          // reading `gated` settled `failed` on merit). Scored `failed`, it
+          // exhausted a one-rung table over a phase nothing was wrong with and
+          // parked the run for five hours (#16). Void it: no cost, no count, the
+          // rung still available. Asked BEFORE the record's word, which is what
+          // the attempt that never happened would have answered.
+          outcome = 'withdrawn';
+          note = RUNG_WITHDRAWN_NOTE;
         } else if (open.rung === 'resume-own-session' && !open.turns && record?.status !== 'done') {
           outcome = 'interrupted'; note = 'the session never effectively ran — no turns before it ended';
         } else if (open.rung === 'resume-own-session' && consoleEnded(open.endedBy) && record?.status !== 'done') {
@@ -1130,23 +1266,16 @@ export abstract class ServiceRecovery extends ServiceRuns {
           outcome = 'no-defect';
           note = `the session declared ${record.declared.status}`
             + (record.declared.reason ? `: ${record.declared.reason.replace(/\s+/g, ' ').slice(0, 120)}` : '');
-        } else if (rungWasWithdrawn(record, open) && personRetryOwed(record, open)) {
-          // A person's Retry a halt withdrew before it boarded (control-tower
-          // phase 91, #131): still owed — left open, boarded first on resume.
-          continue;
-        } else if (rungWasWithdrawn(record, open)) {
-          // NOTHING HAPPENED. The lane was never spawned — a sibling took the
-          // scope, or a park withdrew the queue entry it was waiting in — and
-          // "the record reads pending" is the PROOF of that, not a verdict
-          // against the rung. Scored `failed`, it exhausted a one-rung table
-          // over a phase nothing was wrong with and parked the run for five
-          // hours (#16). Void it: no cost, no count, the rung still available.
-          outcome = 'withdrawn';
-          note = 'the lane never spawned — the record never moved past pending';
+        } else if (record?.status === 'pending' && record.halt?.kind === 'run-tree-locked') {
+          // The boarding met an index.lock before any session (#682): the rung
+          // was not tried, and the record says so rather than failing it.
+          outcome = 'interrupted'; note = TREE_LOCKED_RUNG_NOTE;
         } else {
           outcome = 'failed'; note = `the record reads ${record?.status ?? 'absent'}`;
         }
-        if (this.settleRungOn(state, phaseNo, outcome, note)) touched = true;
+        // A withdrawal carries the run-level halt that caused it (N-34), so a
+        // streak of them under one halt counts toward the phase's caps.
+        if (this.settleRungOn(state, phaseNo, outcome, note, undefined, undefined, outcome === 'withdrawn' ? state.halt?.kind ?? null : null)) touched = true;
       }
       // A standing qa errand whose ask is now ANSWERED dissolves with the
       // same sweep — the verdict is the rung's goal, and a satisfied ask left
@@ -1160,7 +1289,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
         if (!Number.isFinite(phaseNo)) continue;
         const verdict = await this.qaVerdict(slug, phaseNo);
         const answered = sitId === 'qa-pending'
-          ? verdict !== 'pending' && verdict !== 'none'
+          ? qaVerdictGiven(verdict)
           : verdict === 'pass' || verdict === 'waived';
         if (!answered) continue;
         delete slot!.errand;
@@ -1180,6 +1309,21 @@ export abstract class ServiceRecovery extends ServiceRuns {
       }
     }
 
+    /* A halt only a person lifts is neither classified nor climbed
+     * (steady-console phase 5, N-1). The hub's identity park was classified
+     * `never-started` here, its `reboard-fresh` rung resumed the run on the
+     * changed login, the run parked again and the withdrawn rung was free to
+     * climb again: 151 halts in four hours. The open rungs above still settle;
+     * nothing below runs, no phase errand is written — the halt's own ask is
+     * the one — and the refusal is said once per halt. The one exception is
+     * the lapsed login that answers again on the same identity (#147). */
+    const haltKind = state.halt?.kind;
+    if (state.status === 'halted' && state.halt && haltKind && PRESS_ONLY_HALT_KINDS.includes(haltKind)
+      && !(haltKind === 'credential-refused' && this.loginRestoredFor(state))) {
+      this.noteHealRefused(slug, state.id, { kind: haltKind, haltAt: state.halt.at, trigger, by });
+      return no(`its ${haltKind} halt is lifted by a person's press — the healer climbs nothing for it`);
+    }
+
     /* Resolve-first, for the halt's own phase when there is one: the board is
      * re-read, records it has overtaken close, the halt about them dissolves
      * and nothing is launched for finished work. A standing resolution is an
@@ -1190,6 +1334,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
       if (gate === 'superseded') {
         return no('the board had already moved past the halt — records reconciled, nothing to launch');
       }
+      if (gate === 'owed') return no(owedProofWords(state.halt.phase));
       if (gate === 'resolved') return no('the stop is already resolved');
     } else if (state.resolved) {
       return no('the stop is already resolved');
@@ -1235,10 +1380,14 @@ export abstract class ServiceRecovery extends ServiceRuns {
       // live lane of this run is the other way the phase could be in hand.
       if (record?.status !== 'pending' || board[phaseNo] !== 'ready') continue;
       if (Object.values(state.children ?? {}).some((child) => child?.phase === phaseNo)) continue;
+      // A streak of withdrawals one run-level halt caused COUNTED (N-34): the
+      // ladder did climb, again and again, into the same halt. That errand
+      // is true, and clearing it would only have the next pass write it again.
+      if (countedRungs(slot!.rungs ?? []).some((r: { outcome?: string }) => r.outcome === 'withdrawn')) continue;
       const voided = (slot!.rungs ?? []).filter((r) => r.outcome !== 'withdrawn' && rungWasWithdrawn(record, r) && !personRetryOwed(record, r));
       for (const rung of voided) {
         rung.outcome = 'withdrawn';
-        rung.note = 'the lane never spawned — the record never moved past pending';
+        rung.note = RUNG_WITHDRAWN_NOTE;
       }
       delete slot!.errand;
       this.editStoredRunById(slug, state.id, (stored) => {
@@ -1248,7 +1397,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
         for (const rung of held.rungs ?? []) {
           if (rung.outcome !== 'withdrawn' && rungWasWithdrawn(stored.phases[key], rung)) {
             rung.outcome = 'withdrawn';
-            rung.note = 'the lane never spawned — the record never moved past pending';
+            rung.note = RUNG_WITHDRAWN_NOTE;
           }
         }
       });
@@ -1318,12 +1467,36 @@ export abstract class ServiceRecovery extends ServiceRuns {
       if (!state.recoveries?.[String(record.phase)]?.errand && !foldStands(state, record.phase)) continue;
       standing.push(record.phase);
     }
-    const candidates = await this.classifyOpenPhases(slug, state, board, cache, new Set(standing));
+    // A phase whose OWN session is live under this run is being worked
+    // (steady-console phase 5, #514): judged `work-in-progress`, every rung
+    // fired at it met a guard and settled as a failure on merit, and two live
+    // phases spent their ladders without one attempt launched. Not classified,
+    // not climbed — no `phase.situation`, no rung.
+    const working = this.phasesLiveUnderRun(state, planLocks);
+    // A phase parked at its declarations cap is a person's (#539): the count
+    // is the operator's Retry to clear, and nothing automatic clears it — so
+    // no rung boards a session into the very refusal that parked it. Measured:
+    // the heal read the handoff's Outstanding line as `blocked-declared` and
+    // re-boarded phase 17 with its ledger still full, and the next wrap-up
+    // `partial` was refused and parked the run again.
+    const capped = Object.entries(state.recoveries ?? {})
+      .filter(([key, slot]) => /^\d+$/.test(key) && slot?.errand?.situation === DECLARATION_CAP_SITUATION)
+      .map(([key]) => Number(key));
+    const candidates = await this.classifyOpenPhases(slug, state, board, cache, new Set([...standing, ...working, ...capped]));
     // The re-read point (#178): classifying is the slow part of a pass, and
     // nothing below it is said or written about a run that has moved on.
     {
       const moved = movedOn();
       if (moved) return dropped(moved);
+    }
+    if (!candidates.length && working.size) {
+      const live = [...working].sort((a, b) => a - b);
+      return no(`phase ${live.join(', ')} ${live.length === 1 ? 'is' : 'are'} being worked by ${live.length === 1 ? 'its own live session' : 'their own live sessions'} under this run — nothing to climb while ${live.length === 1 ? 'it works' : 'they work'}`, { phase: live[0] });
+    }
+    if (!candidates.length && capped.length) {
+      capped.sort((a, b) => a - b);
+      return no(`phase ${capped.join(', ')} ${capped.length === 1 ? 'is' : 'are'} parked at the declarations cap — `
+        + 'a person\'s Retry clears the ledger, and nothing automatic boards a session into that refusal', { phase: capped[0] });
     }
     if (!candidates.length && standing.length) {
       standing.sort((a, b) => a - b);
@@ -1537,6 +1710,18 @@ export abstract class ServiceRecovery extends ServiceRuns {
         refuse(`phase ${c.phase} reads ${c.situation.label} — nothing to climb`, c);
         continue;
       }
+      // The QA round budget (#539): a phase whose QA has failed the rounds this
+      // run allows is a person's — Fix & re-QA, Re-run QA or Waive. Its `qa-*`
+      // situations meet the budget in `nextRung` (the runner's rule, which the
+      // healer never passed it); ANY other situation it reads — the
+      // declaration its session made after recording the last fail — boards no
+      // fix session past it, and the QA card stands.
+      const qaBudget = await this.qaBudgetOf(slug, state, c.phase, c.evidence);
+      if (qaBudget.spent && c.situation.id !== 'qa-failed' && c.situation.id !== 'qa-pending') {
+        refuse(`phase ${c.phase}'s QA has failed ${qaBudget.rounds} of the ${qaBudget.max} rounds this run allows on a phase — `
+          + 'a person decides what it needs (Fix & re-QA, Re-run QA or Waive), and no rung boards a fix session past it', c);
+        continue;
+      }
       // A `require` MCP park still on its clock is the `wait-heal` rung being
       // climbed — by the timer, which continues the phase without its servers
       // when the clock runs out (re-armed here in case the console that parked
@@ -1629,6 +1814,8 @@ export abstract class ServiceRecovery extends ServiceRuns {
         // The same day budget the runner's own climb counts against, so the
         // loop's rungs and the healer's cannot each spend it in full.
         situation: c.situation.key, history, run, caps, dayHistory: this.dayRungs(),
+        // QA's round budget, as the runner's climb passes it (#539).
+        qaRounds: qaBudget.rounds, qaMaxRounds: qaBudget.max,
         available: (rung: Rung) => this.vehicleForRung(rung, c.situation, record, c.evidence, slug, state) !== null,
       };
       let next = nextRung(climbInput);
@@ -1827,6 +2014,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
     if (gate === 'superseded') {
       return no('the board had already moved past the halt — records reconciled, nothing to launch', { phase, situation: situation.key, label: situation.label });
     }
+    if (gate === 'owed') return no(owedProofWords(phase), { phase, situation: situation.key, label: situation.label });
     if (gate === 'resolved') return no('the stop is already resolved', { phase, situation: situation.key, label: situation.label });
     // The last read before anything is climbed or launched (#178).
     {
@@ -1860,22 +2048,27 @@ export abstract class ServiceRecovery extends ServiceRuns {
       // Recorded BEFORE the spend, so a console that dies mid-rung still
       // remembers it tried — and the old `attempts`/`lastAt` move with it.
       accountRung(slot, { situation: situation.key, rung: rung.vehicle, params: rung.params, at: now, note: rung.label });
+      // The rung's NUMBER is what the caps count (steady-console phase 5,
+      // N-34): `countedRungs`, the new rung included — never the legacy
+      // launch counter, which every withdrawn re-climb moved (the hub's loop
+      // printed 124 of 3).
+      const rungNo = countedRungs(slot.rungs ?? []).length;
       if (state.halt?.reason) slot.lastReason = state.halt.reason;
       merge();
       this.emit('run:state', { state });
       journal.append('phase.rung', {
-        situation: situation.key, rung: rung.vehicle, params: rung.params ?? null, vehicle: vehicle.kind, attempt: slot.attempts, by, trigger,
+        situation: situation.key, rung: rung.vehicle, params: rung.params ?? null, vehicle: vehicle.kind, attempt: rungNo, by, trigger,
         // The `switch-account` rung's own reading (control-tower phase 78, #106):
         // why it resumed where the run is instead of moving it.
         ...(vehicle.kind === 'switch-account' && vehicle.why ? { why: vehicle.why } : {}),
       }, phase);
-      log.info('run.auto-recovery', { slug, runId: state.id, phase, situation: situation.key, rung: rung.vehicle, vehicle: vehicle.kind, attempt: slot.attempts });
+      log.info('run.auto-recovery', { slug, runId: state.id, phase, situation: situation.key, rung: rung.vehicle, vehicle: vehicle.kind, attempt: rungNo });
       // Plan progress about a phase, not a session ending — on `session` the
       // deep link landed on the terminal list and the card read "A session
       // ended" about a recovery that had just begun.
       this.announce('phase', {
         title: `Auto-recovery started · ${slug} P${phase}`,
-        body: `${situation.label} — ${rung.label} (attempt ${slot.attempts} of ${caps.perPhaseRungs}). The run resumes by itself when the board reads fixed.`,
+        body: `${situation.label} — ${rung.label} (rung ${rungNo} of ${caps.perPhaseRungs}). The run resumes by itself when the board reads fixed.`,
         tag: tagFor('phase', state.id, `auto-recover-${phase}-${slot.attempts}`),
       }, { slug, runId: state.id, phase });
     };
@@ -1886,10 +2079,9 @@ export abstract class ServiceRecovery extends ServiceRuns {
     if (vehicle.kind === 'retry') {
       if (!this.flags.allowRun) return no('the runner re-board needs --allow-run', { phase, situation: situation.key, label: situation.label, rung: rung.vehicle });
       climb();
-      void this.retryPhase(slug, phase, undefined, healActor(situation.key, rung.vehicle, slot.attempts, caps.perPhaseRungs))
+      void this.retryPhase(slug, phase, undefined, healActor(situation.key, rung.vehicle, countedRungs(slot.rungs ?? []).length, caps.perPhaseRungs))
         .catch((error) => {
-          log.warn('run.auto-recovery-failed', { slug, phase, error });
-          this.settleRungOn(state, phase, 'failed', (error as Error)?.message ?? String(error));
+          this.settleVehicleError(slug, state, phase, error);
           merge();
         });
       return answer();
@@ -1924,9 +2116,9 @@ export abstract class ServiceRecovery extends ServiceRuns {
       this.emit('run:state', { state });
       journal.append('phase.rung', {
         situation: situation.key, rung: rung.vehicle, params: rung.params ?? null, vehicle: 'card', cardId: approval.id,
-        attempt: slot.attempts, by, trigger, ...(item ? { item } : {}),
+        attempt: countedRungs(slot.rungs ?? []).length, by, trigger, ...(item ? { item } : {}),
       }, phase);
-      log.info('run.auto-recovery', { slug, runId: state.id, phase, situation: situation.key, rung: rung.vehicle, vehicle: 'card', attempt: slot.attempts });
+      log.info('run.auto-recovery', { slug, runId: state.id, phase, situation: situation.key, rung: rung.vehicle, vehicle: 'card', attempt: countedRungs(slot.rungs ?? []).length });
       const denied = vehicle.denied;
       void decided.then((outcome) => {
         const fresh = loadRun(this.root!.path, slug, state.id, null);
@@ -1984,7 +2176,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
      * journal line below is the healer's own voice. */
     if (vehicle.kind === 'mcp-continue') {
       if (!this.flags.allowRun) return no('continuing without the MCP server needs --allow-run', { phase, situation: situation.key, label: situation.label, rung: rung.vehicle });
-      journal.append('phase.rung', { situation: situation.key, rung: rung.vehicle, params: null, vehicle: 'mcp-continue', attempt: slot.attempts, by, trigger }, phase);
+      journal.append('phase.rung', { situation: situation.key, rung: rung.vehicle, params: null, vehicle: 'mcp-continue', attempt: countedRungs(slot.rungs ?? []).length + 1, by, trigger }, phase);
       void this.continueMcpParkedPhase(slug, phase, 'auto-recovery')
         .catch((error) => { log.warn('run.auto-recovery-failed', { slug, phase, error }); });
       return answer();
@@ -2005,7 +2197,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
      * own walk stands down before it. Nothing is accounted: a pass of the
      * clock is not a remedy for a failure. */
     if (vehicle.kind === 'watch-clock') {
-      journal.append('phase.rung', { situation: situation.key, rung: rung.vehicle, params: null, vehicle: 'watch-clock', attempt: slot.attempts, by, trigger }, phase);
+      journal.append('phase.rung', { situation: situation.key, rung: rung.vehicle, params: null, vehicle: 'watch-clock', attempt: countedRungs(slot.rungs ?? []).length + 1, by, trigger }, phase);
       void this.watchClock.tick().catch((error: unknown) => log.warn('run.auto-recovery-failed', { slug, phase, error }));
       return no(`phase ${phase} waits on its refs — the watch clock ran a pass`,
         { phase, situation: situation.key, label: situation.label, rung: rung.vehicle, vehicle: 'watch-clock' });
@@ -2032,14 +2224,13 @@ export abstract class ServiceRecovery extends ServiceRuns {
       }
       if (!staying) journal.append('run.account-switched', { at: 'ladder', reason: situation.key, from: vehicle.from, account: vehicle.accountId, by, phase });
       void this.startRun(slug, {
-        actor: healActor(situation.key, rung.vehicle, slot.attempts, caps.perPhaseRungs),
+        actor: healActor(situation.key, rung.vehicle, countedRungs(slot.rungs ?? []).length, caps.perPhaseRungs),
         resumeRunId: state.id,
         accountId: vehicle.accountId,
         ...(state.onlyPhases?.length ? { onlyPhases: state.onlyPhases } : {}),
         skills: state.skills ?? [],
       }).catch((error) => {
-        log.warn('run.auto-recovery-failed', { slug, phase, error });
-        this.settleRungOn(state, phase, 'failed', (error as Error)?.message ?? String(error));
+        this.settleVehicleError(slug, state, phase, error);
         merge();
       });
       return answer();
@@ -2063,13 +2254,12 @@ export abstract class ServiceRecovery extends ServiceRuns {
       }
       journal.append('run.budget-raised', { from: vehicle.from, to: vehicle.to, pct: vehicle.pct, cap: vehicle.cap, spentUsd: state.spentUsd, by, rung: rung.vehicle });
       void this.startRun(slug, {
-        actor: healActor(situation.key, rung.vehicle, slot.attempts, caps.perPhaseRungs),
+        actor: healActor(situation.key, rung.vehicle, countedRungs(slot.rungs ?? []).length, caps.perPhaseRungs),
         resumeRunId: state.id,
         ...(state.onlyPhases?.length ? { onlyPhases: state.onlyPhases } : {}),
         skills: state.skills ?? [],
       }).catch((error) => {
-        log.warn('run.auto-recovery-failed', { slug, phase, error });
-        this.settleRungOn(state, phase, 'failed', (error as Error)?.message ?? String(error));
+        this.settleVehicleError(slug, state, phase, error);
         merge();
       });
       return answer();
@@ -2103,9 +2293,17 @@ export abstract class ServiceRecovery extends ServiceRuns {
               + 'a cmd) so the console can watch it instead of you.',
           at: now, by: 'auto-recovery',
         };
-        if (stored.halt?.phase === phase) stored.halt = null;
-        setRunState(stored, 'waiting', { kind: vehicle.wait, until: vehicle.until });
-        syncWaitClock(stored);
+        // A halt only a person lifts — and a spent streak — stand (N-36): the
+        // phase waits on its clock, the run stays down for a person's press.
+        // Clearing deal-stage-v2's failure-streak halt here made the run read
+        // `waiting`, and its clock proposed a refused relaunch every five
+        // minutes for 30 h.
+        const pinned = Boolean(stored.halt?.kind && PRESS_ONLY_HALT_KINDS.includes(stored.halt.kind)) || streakSpent(stored);
+        if (!pinned) {
+          if (stored.halt?.phase === phase) stored.halt = null;
+          setRunState(stored, 'waiting', { kind: vehicle.wait, until: vehicle.until });
+          syncWaitClock(stored);
+        }
       });
       if (!parked) {
         this.settleRungOn(state, phase, 'failed', 'the stored run could not be edited');
@@ -2128,7 +2326,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
       climb();
       const record = state.phases[key];
       void this.startRun(slug, {
-        actor: healActor(situation.key, rung.vehicle, slot.attempts, caps.perPhaseRungs),
+        actor: healActor(situation.key, rung.vehicle, countedRungs(slot.rungs ?? []).length, caps.perPhaseRungs),
         resumeRunId: state.id,
         reboard: [{
           phase, situation: situation.key, rung: rung.vehicle, brief: vehicle.brief,
@@ -2139,8 +2337,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
         ...(state.onlyPhases?.length ? { onlyPhases: state.onlyPhases } : {}),
         skills: state.skills ?? [],
       }).catch((error) => {
-        log.warn('run.auto-recovery-failed', { slug, phase, error });
-        this.settleRungOn(state, phase, 'failed', (error as Error)?.message ?? String(error));
+        this.settleVehicleError(slug, state, phase, error);
         merge();
       });
       return answer();
@@ -2275,8 +2472,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
           }
         })
         .catch((error) => {
-          log.warn('run.auto-recovery-failed', { slug, phase, error });
-          this.settleRungOn(state, phase, 'failed', (error as Error)?.message ?? String(error));
+          this.settleVehicleError(slug, state, phase, error);
           merge();
         });
       return answer();
@@ -2316,8 +2512,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
       climb();
       void this.runRepairScript(slug, phase, state)
         .catch((error) => {
-          log.warn('run.auto-recovery-failed', { slug, phase, error });
-          this.settleRungOn(state, phase, 'failed', (error as Error)?.message ?? String(error));
+          this.settleVehicleError(slug, state, phase, error);
           merge();
         });
       return answer();
@@ -2335,7 +2530,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
       climb();
       void this.qaRecover(slug, phase, {
         verb: 'qa-rerun', strategy: 'fresh', qaMaxRounds: 1, by: 'auto-recovery', settled: true,
-        actor: healActor(situation.key, rung.vehicle, slot.attempts, caps.perPhaseRungs),
+        actor: healActor(situation.key, rung.vehicle, countedRungs(slot.rungs ?? []).length, caps.perPhaseRungs),
       })
         .then(async () => {
           const after = this.runners.get(slug)?.current()
@@ -2343,7 +2538,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
           if (!after || after.id !== state.id) return;
           const afterSlot = ((after.recoveries ??= {})[key] ??= { attempts: 0, lastAt: now });
           const verdict = await this.qaVerdict(slug, phase);
-          const met = verdict !== 'pending' && verdict !== 'none';
+          const met = qaVerdictGiven(verdict);
           const settled = met
             ? this.settleRungOn(after, phase, 'fixed', `a QA verdict is recorded (${verdict})`)
             : this.settleRungOn(after, phase, 'failed', 'the review recorded no verdict');
@@ -2356,8 +2551,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
           saveRun(after);
         })
         .catch((error) => {
-          log.warn('run.auto-recovery-failed', { slug, phase, error });
-          this.settleRungOn(state, phase, 'failed', (error as Error)?.message ?? String(error));
+          this.settleVehicleError(slug, state, phase, error);
           merge();
         });
       return answer();
@@ -2428,7 +2622,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
     // door and asks the ceiling before a rung is charged for it.
     const agentActor = doorActor('ladder-pty-agent', {
       by, via: viaOfTrigger(trigger), origin: `converge:${trigger}`,
-      trigger: situation.key, guard: `ladder:${rung.vehicle},allowAgent,pty`, counter: `ladderPerPhaseRungs:${slot.attempts + 1}/${caps.perPhaseRungs}`,
+      trigger: situation.key, guard: `ladder:${rung.vehicle},allowAgent,pty`, counter: `ladderPerPhaseRungs:${countedRungs(slot.rungs ?? []).length + 1}/${caps.perPhaseRungs}`,
     });
     const admitted = this.admitStart(agentActor, slug, state.id);
     if (!admitted.ok) return no(ceilingSentence(admitted), { phase, situation: situation.key, label: situation.label, rung: rung.vehicle });
@@ -2443,7 +2637,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
       merge();
       return no(minted.error, { phase, situation: situation.key, label: situation.label, rung: rung.vehicle });
     }
-    this.runners.get(slug)?.note('run.auto-recovery', { phase, class: vehicle.cls, situation: situation.key, rung: rung.vehicle, attempt: slot.attempts }, phase);
+    this.runners.get(slug)?.note('run.auto-recovery', { phase, class: vehicle.cls, situation: situation.key, rung: rung.vehicle, attempt: countedRungs(slot.rungs ?? []).length }, phase);
     return answer();
   }
 
@@ -2948,7 +3142,8 @@ export abstract class ServiceRecovery extends ServiceRuns {
     const ticket = this.flags.allowTerminal
       ? await this.terminals.mint(undefined, undefined, {
         kind: 'shell',
-        file: process.env.SHELL || '/bin/bash',
+        // A person's own shell stays theirs; only the fallback is the vetted one (#509).
+        file: process.env.SHELL || vettedBash(),
         args: ['-ilc', STEP_TERMINAL_SCRIPT, command],
         label: `Your turn · ${KIND_META[step.kind].label}`,
         ...(this.root?.path ? { cwd: this.root.path } : {}),
@@ -2997,12 +3192,13 @@ export abstract class ServiceRecovery extends ServiceRuns {
     if (found.refusal) return found.refusal;
     // A permission item ends by a grant, a denial or the person taking it over
     // (control-tower phase 135) — never by a check, which would pass it on the
-    // person's word and resume a session that is still walled.
-    if (found.step.kind === 'permission') {
-      return {
-        ok: false, status: 409,
-        error: "A permission item is answered, not checked: Grant it, Deny it, or press I'll do it myself and run the command.",
-      };
+    // person's word and resume a session that is still walled. The one
+    // exception (steady-console phase 25, #444): an item that records NO wall
+    // and is proven by a ref the console reads — a plan bullet's permission
+    // errand — is checked by that probe, and settles as any probe does. The
+    // refusal names only the presses the item offers.
+    if (found.step.kind === 'permission' && !permissionCheckRef(found.step)) {
+      return { ok: false, status: 409, error: permissionRefusal(id, found.step, 'check') };
     }
     const { step } = found;
     // The console never takes a secret (control-tower phase 133, #210): a
@@ -3066,6 +3262,9 @@ export abstract class ServiceRecovery extends ServiceRuns {
     }
     const route = checkRouteOf(step, { judgement: this.prefs?.checkJudgement !== false, ref: ref ?? null });
     if (route === 'probe' && ref) {
+      // Fold first (steady-console phase 46, #694): a proof that reads a run's
+      // record reads what the console reads, never a base its delta log is ahead of.
+      this.foldStoredRuns(step.slug, 'check');
       const probed = await this.watchClock.probeNow(ref);
       // A proof that cannot run says nothing about the act (#374): the item is
       // never sent back on it — it goes back to where it stood, saying which
@@ -3238,6 +3437,8 @@ export abstract class ServiceRecovery extends ServiceRuns {
     const ledger = this.humanStepsNow();
     for (const step of ledger.open()) {
       if (step.state !== 'checking' || this.checksInFlight.has(step.id)) continue;
+      // A check queued behind a hold waits for as long as the hold stands: it was not being read (#434).
+      if (step.checkQueued) continue;
       if (now - Date.parse(step.at) < CHECK_TIMEOUT_MS + 60_000) continue;
       const moved = ledger.move(step.id, 'notified', {
         by: 'console', verb: 'check', note: 'The check was interrupted — the console stopped while it ran. Nothing was decided; check again.',
@@ -3247,6 +3448,28 @@ export abstract class ServiceRecovery extends ServiceRuns {
       swept.push(step.id);
     }
     return swept;
+  }
+
+  /**
+   * Start the judgement checks a hold kept waiting (steady-console phase 21, #434): each item `checking`
+   * with a `checkQueued` whose plan no hold binds now, with the person's note as they sent it. Called at
+   * the thaw, at a machine release and by the reminder clock (a restart in between loses nothing — the
+   * queue is on the item).
+   */
+  protected override resumeQueuedChecks(): void {
+    const ledger = this.humanStepsNow();
+    for (const step of ledger.open()) {
+      if (step.state !== 'checking' || !step.checkQueued) continue;
+      if (this.checksInFlight.has(step.id) || this.checksAsked.has(step.id)) continue;
+      if (this.fleetHoldFor(step.slug, { start: 'check' })) continue;
+      const sent = [...(step.notes ?? [])].reverse().find((note) => note.attempt === step.attempts);
+      const started = ledger.move(step.id, 'checking', { by: sent?.by ?? 'console', verb: 'check', queued: null });
+      if ('refused' in started) continue;
+      this.startJudgement(step.id, started, started.attempts, {
+        by: sent?.by ?? 'console', ...(sent?.text ? { note: sent.text } : {}),
+        actor: doorActor('turn-checker', { by: 'console', via: 'event', origin: 'queuedCheck' }),
+      });
+    }
   }
 
   /** Each running judgement's stop — aborted when its item settles. */
@@ -3278,7 +3501,8 @@ export abstract class ServiceRecovery extends ServiceRuns {
       account: (model) => this.accounts.pickAccount(null, model) ?? DEFAULT_ACCOUNT_ID,
       accountEnv: (id) => this.accounts.envFor(id, this.root?.ok ? [this.root.path] : []),
       admit: (slug) => {
-        const frozen = this.fleetHoldFor(slug);
+        // `check`: a release gate's hold never binds a person's judgement answer (#434).
+        const frozen = this.fleetHoldFor(slug, { start: 'check' });
         if (frozen) {
           log.info('turn.check-frozen', { slug, by: frozen.by ?? null });
           return { ok: false, why: `the console is frozen${frozen.by ? ` by ${frozen.by}` : ''} — no check is started under a freeze` };
@@ -3301,6 +3525,21 @@ export abstract class ServiceRecovery extends ServiceRuns {
   private startJudgement(
     id: string, step: HumanStep, attempt: number, opts: { by: string; note?: string; actor?: StartActor; resumeVia?: 'errand' },
   ): StepVerbResult {
+    // Under a hold other than a release gate's the person's answer is kept on the item and the check
+    // queued — it starts by itself at the thaw or the release, never "check again" (#434). A gates
+    // hold never binds a `check` start, so it answers `null` here and the check runs at once.
+    const held = this.fleetHoldFor(step.slug, { start: 'check' });
+    if (held) {
+      const hold = fleetHoldSentence(held);
+      const queued = this.humanStepsNow().move(id, 'checking', {
+        by: opts.by, verb: 'check', queued: { since: new Date().toISOString(), hold },
+      });
+      if ('refused' in queued) return refusedMove(queued);
+      log.info('turn.check-queued', { slug: step.slug, phase: step.phase, id, attempt, by: opts.by, hold });
+      return {
+        ok: true, check: { state: 'queued', by: 'checker', attempt, hold }, step: this.stepView(id),
+      };
+    }
     const model = canonicalModelId(this.prefs?.checkModel || CHECK_DEFAULTS.checkModel, loadModelsEnv(this.flags.scriptsDir))
       ?? CHECK_DEFAULTS.checkModel;
     const effort = this.prefs?.checkEffort || CHECK_DEFAULTS.checkEffort;
@@ -3623,20 +3862,64 @@ export abstract class ServiceRecovery extends ServiceRuns {
     }
   }
 
-  /** *Snooze*: no reminder before `minutes` from now (an hour when unsaid, a day at most). */
-  snoozeHumanStep(id: string, input: { minutes?: unknown }, opts: { by: string }): StepVerbResult {
+  /**
+   * *Snooze* and *Hold until…* — one verb (steady-console phase 25, #561 and
+   * N-27). `{minutes}`: the item is NOT YET, under Coming up, and unreminded
+   * until then — an hour when unsaid, a day at most, and the answer says when
+   * the ask was cut (`askedMinutes`, `minutes`, `capped`). `{until: <ref>}`:
+   * held — NOT YET and never reminded until the due pass reads the ref landed
+   * and releases it with ONE push; the ref is a watch ref of a hold's schemes
+   * (`holdRefOf`), or a GitHub pull-request or run link taken as its `gh:`
+   * ref, and anything else is a 400 that changes nothing. `{until: null}`
+   * takes it back at once. A hold has no cap but the item's own window.
+   */
+  snoozeHumanStep(id: string, input: { minutes?: unknown; until?: unknown }, opts: { by: string }): StepVerbResult {
     const found = this.openStepOf(id);
     if (found.refusal) return found.refusal;
-    const asked = Number(input.minutes);
-    const ms = Number.isFinite(asked) && asked > 0 ? Math.min(asked * 60_000, HUMAN_STEP_SNOOZE_MAX_MS) : HUMAN_STEP_SNOOZE_DEFAULT_MS;
-    const until = new Date(Date.now() + ms).toISOString();
     // A snooze while the item is being checked keeps it `checking` (phase 134):
     // the check lands its verdict, and the reminders wait as asked.
-    const to = this.humanStepsNow().get(id)?.state === 'checking' ? 'checking' : 'notified';
+    const to = found.step.state === 'checking' ? 'checking' : 'notified';
+    if (input.until !== undefined) {
+      if (input.until === null) {
+        const was = found.step.heldUntil ?? null;
+        const moved = this.humanStepsNow().move(id, to, { by: opts.by, verb: 'snooze', heldUntil: null });
+        if ('refused' in moved) return refusedMove(moved);
+        this.stepJournal(moved, 'phase.human-step-released', { ref: was, by: opts.by, pushed: false });
+        return { ok: true, released: { ref: was }, sentence: 'Taken back: it is due now.', step: this.stepView(id) };
+      }
+      const ref = holdRefOf(input.until);
+      if (!ref) {
+        return {
+          ok: false, status: 400,
+          error: 'A hold waits on a date and time, a pull request or CI run link, or a phase — '
+            + `"${String(input.until).slice(0, 80)}" is none of them, so nothing changed.`,
+        };
+      }
+      const moved = this.humanStepsNow().move(id, to, { by: opts.by, verb: 'snooze', heldUntil: ref });
+      if ('refused' in moved) return refusedMove(moved);
+      const when = whenWords(ref);
+      this.stepJournal(moved, 'phase.human-step-snoozed', { until: null, ref, by: opts.by });
+      return {
+        ok: true, held: { ref, when },
+        sentence: `Held: it waits under Coming up, with no reminder, and comes back ${when}.`,
+        step: this.stepView(id),
+      };
+    }
+    const asked = Number(input.minutes);
+    const askedMinutes = Number.isFinite(asked) && asked > 0 ? asked : null;
+    const most = HUMAN_STEP_SNOOZE_MAX_MS / 60_000;
+    const minutes = askedMinutes === null ? HUMAN_STEP_SNOOZE_DEFAULT_MS / 60_000 : Math.min(askedMinutes, most);
+    const capped = askedMinutes !== null && askedMinutes > most;
+    const until = new Date(Date.now() + minutes * 60_000).toISOString();
     const moved = this.humanStepsNow().move(id, to, { by: opts.by, verb: 'snooze', snoozeUntil: until });
     if ('refused' in moved) return refusedMove(moved);
-    this.stepJournal(moved, 'phase.human-step-snoozed', { until, by: opts.by });
-    return { ok: true, snoozed: { until }, step: this.stepView(id) };
+    this.stepJournal(moved, 'phase.human-step-snoozed', { until, askedMinutes, minutes, capped, by: opts.by });
+    const back = `Snoozed: it waits under Coming up, with no reminder, and comes back ${whenWords(`date:${until}`)}.`;
+    return {
+      ok: true, snoozed: { until, askedMinutes, minutes, capped },
+      sentence: capped ? `${back} A snooze is at most a day, so ${askedMinutes} minutes became ${minutes}.` : back,
+      step: this.stepView(id),
+    };
   }
 
   /**
@@ -3698,7 +3981,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
    * `<option>`: <note>".
    */
   async answerHumanStep(
-    id: string, input: Record<string, unknown>, opts: { by: string; actor?: StartActor },
+    id: string, input: Record<string, unknown>, opts: { by: string; actor?: StartActor; handOff?: boolean },
   ): Promise<StepVerbResult> {
     const found = this.openStepOf(id);
     if (found.refusal) return found.refusal;
@@ -3727,6 +4010,9 @@ export abstract class ServiceRecovery extends ServiceRuns {
       return { ok: false, status: 400, error: step.options?.length ? 'Choose one of its options, write a note, or both.' : 'Write your answer in the note.' };
     }
     const door = opts.actor ? pressDoorOf(opts.actor) : undefined;
+    // A recovery terminal's closing question (steady-console phase 25, N-22):
+    // the answer is TYPED into that terminal, never a resume.
+    if (step.source?.kind === TERMINAL_QUESTION_SOURCE) return this.answerTerminalQuestion(step, option, note, opts, door);
     // A run request (turn-by-turn phase 6, #286): Approve TAKES the act before
     // anything is told — a refusal leaves the item open, its sentence the answer.
     const runAct = isRunRequestOf(step);
@@ -3778,6 +4064,8 @@ export abstract class ServiceRecovery extends ServiceRuns {
     const told = runAct && (option?.id === 'approve' || option?.id === 'deny')
       ? runRequestInstruction(runAct, option.id, opts.by, note || undefined)
       : answeredInstruction(moved, answer);
+    // Kept on the phase it answers, and handed to the call it deferred (#578).
+    if (!runAct) this.rememberAnswer(moved, answer, { deferredAnswer: told });
     // An approved stop stopped the run the waiters belong to: resuming them
     // would undo it. Every other answer goes back to the phases that asked.
     const resumes = runAct === 'stop' && option?.id === 'approve' ? [] : await this.roadBack(moved, 'proven', told, opts,
@@ -3788,6 +4076,138 @@ export abstract class ServiceRecovery extends ServiceRuns {
       ...(step.decisionKey ? { decision: { key: step.decisionKey, written: true } } : {}),
       step: this.stepView(id),
     };
+  }
+
+  /** The closing words each recovery terminal's open question was raised from — the same words at a second `Stop` raise nothing. */
+  private readonly terminalAsked = new Map<string, string>();
+
+  /**
+   * A recovery terminal's `Stop` (steady-console phase 25, N-22). The session
+   * runs without the CLI's question tool and is told to end its turn on its
+   * question; its closing words are read from its transcript's tail, and a
+   * question there is ONE Decision item on Your turn, sourced to the terminal
+   * (`turn/terminal-question.ts`) and answered by typing into it
+   * (`answerHumanStep`). A turn that ends on no question closes the terminal's
+   * open question: the session carried on without it (`turn.closed-stale`).
+   */
+  protected terminalQuestionAtStop(record: SessionRecord): void {
+    const terminal = this.terminals.state().sessions.find((session) => session.meta?.recovery
+      && session.meta.claudeSessionId === record.sessionId && !session.exited);
+    const recovery = terminal?.meta?.recovery;
+    if (!terminal || !recovery?.slug) return;
+    const slug = recovery.slug;
+    try {
+      const text = lastAssistantText(record.transcript);
+      const step = terminalQuestionStep(text, terminal.id);
+      if (!step) {
+        this.terminalAsked.delete(terminal.id);
+        this.closeTerminalQuestion(terminal.id, 'the recovery session carried on — its turn ended on no question');
+        return;
+      }
+      const said = createHash('sha256').update(text ?? '').digest('hex').slice(0, 16);
+      if (this.terminalAsked.get(terminal.id) === said) return;
+      const phase = recovery.phase ?? 0;
+      const raised = this.raiseTurn({
+        slug, phase, birth: 'console', step, ...(recovery.runId ? { runId: recovery.runId } : {}),
+      });
+      if (!raised || 'refused' in raised) return;
+      this.terminalAsked.set(terminal.id, said);
+      log.info('terminal.question-raised', {
+        id: raised.id, terminal: terminal.id, slug, phase, runId: recovery.runId ?? null,
+        recovery: recovery.kind, options: step.options.length, recommended: step.recommended ?? null,
+      });
+    } catch {
+      // A transcript or a ledger that cannot be read raises nothing: the
+      // terminal is still there to be answered in, and the next Stop reads again.
+    }
+  }
+
+  /** Close a recovery terminal's open question — dismissed by the console, with the reason on it. */
+  private closeTerminalQuestion(terminalId: string, reason: string): void {
+    const ledger = this.humanStepsNow();
+    for (const step of ledger.open().filter((open) => open.source?.kind === TERMINAL_QUESTION_SOURCE && open.source.ref === terminalId)) {
+      const moved = ledger.move(step.id, 'dismissed', { by: 'console', verb: 'dismiss', note: `Closed — ${reason}.` });
+      if ('refused' in moved) continue;
+      log.info('turn.closed-stale', { id: step.id, kind: step.kind, slug: step.slug, phase: step.phase, runId: step.runId ?? null, reason });
+      this.recordHandled({
+        source: 'console', slug: step.slug, phase: step.phase, ...(step.runId ? { runId: step.runId } : {}),
+        what: `Closed “${step.title}” — ${reason}`,
+      });
+    }
+  }
+
+  /**
+   * Type a person's answer into the recovery terminal that asked
+   * (steady-console phase 25, N-22): the chosen option's label, their note, a
+   * carriage return — the session takes it as its next prompt, and the item
+   * reads Passed. A terminal that has ended has nowhere to put it: 409, and the
+   * item closes saying so.
+   */
+  private answerTerminalQuestion(
+    step: HumanStep, option: { id: string; label: string } | undefined, note: string,
+    opts: { by: string }, door: string | undefined,
+  ): StepVerbResult {
+    const terminal = step.source?.ref ?? '';
+    const line = answerLine({ label: option?.label, note });
+    if (!line || !this.terminals.input(terminal, line)) {
+      this.closeTerminalQuestion(terminal, 'the recovery session that asked it has ended, so an answer has nowhere to go');
+      return {
+        ok: false, status: 409,
+        error: 'The recovery session that asked this has ended — the answer has nowhere to go, so the item is closed. '
+          + 'Start a new recovery from the phase if the question still stands.',
+      };
+    }
+    const answer: StepAnswer = {
+      ...(option ? { option: option.id, label: option.label } : {}),
+      ...(note ? { note: redactSecrets(note) } : {}),
+      at: new Date().toISOString(), by: opts.by, ...(door ? { door } : {}),
+    };
+    const moved = this.humanStepsNow().move(step.id, 'proven', {
+      by: opts.by, verb: 'answer', note: `answered ${option ? option.label : 'with a note'} — typed into the recovery terminal`, answer,
+    });
+    if ('refused' in moved) return refusedMove(moved);
+    this.stepJournal(moved, 'phase.human-step-answered', {
+      option: option?.id ?? null, noted: Boolean(note), by: opts.by, door: door ?? null, decisionKey: step.decisionKey ?? null,
+    });
+    log.info('terminal.question-answered', {
+      id: step.id, terminal, slug: step.slug, phase: step.phase, option: option?.id ?? null, noted: Boolean(note), by: opts.by,
+    });
+    return { ok: true, answered: answer, resumes: [], step: this.stepView(step.id) };
+  }
+
+  /**
+   * Keep a person's answer on every phase that waits on the step
+   * (steady-console phase 22, #578), so every re-board's prompt carries it
+   * (`answeredStepsBlock`) — a fresh boot most of all, which used to start with
+   * neither the option nor the words and ask again. `deferredAnswer`: the
+   * answer is final, so the call the phase's session deferred is handed it
+   * when the resumed session fires it again (`phase.deferred-resumed`
+   * `answered: true`); it used to be handed only by a checked step's passing
+   * proof (`resumeProvenStep`), so an answer on the card re-fired the call
+   * bare and the session declared the same question once more.
+   */
+  private rememberAnswer(step: HumanStep, answer: StepAnswer, opts: { deferredAnswer?: string } = {}): void {
+    const seen = new Set<string>();
+    for (const lane of [step, ...otherWaiters(step).map((w) => ({ ...step, ...w }))]) {
+      const key = `${lane.slug}#${lane.phase}#${lane.runId ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const run = this.stepRun(lane);
+      if (!run) continue;
+      const { state, record } = run;
+      rememberAnsweredStep(record, {
+        id: step.id, title: step.title,
+        ...(answer.option ? { option: answer.option } : {}), ...(answer.label ? { label: answer.label } : {}),
+        ...(answer.note ? { note: answer.note } : {}), at: answer.at, by: answer.by ?? 'a person',
+      });
+      const deferred = record.deferred;
+      if (opts.deferredAnswer && deferred && !deferred.answer && (!record.declared?.step?.id || record.declared.step.id === step.id)) {
+        if (!this.runnerByRunId(state.id)?.answerDeferred(lane.phase, opts.deferredAnswer, step.id)) {
+          record.deferred = { ...deferred, answer: opts.deferredAnswer, stepId: step.id };
+        }
+      }
+      try { saveRun(state); } catch { /* the ledger is the durable fact; the next answer writes it again */ }
+    }
   }
 
   /**
@@ -3831,7 +4251,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
    * the steps from its source.
    */
   private async answerThenCheck(
-    step: HumanStep, answer: StepAnswer, note: string, opts: { by: string; actor?: StartActor },
+    step: HumanStep, answer: StepAnswer, note: string, opts: { by: string; actor?: StartActor; handOff?: boolean },
   ): Promise<StepVerbResult | null> {
     const proof = this.rereadProof(step) ?? step.proof;
     if (!proof || !parseWatchRef(proof)) return null;
@@ -3839,12 +4259,16 @@ export abstract class ServiceRecovery extends ServiceRuns {
       ...(answer.option ? { option: answer.option } : {}),
       ...(answer.label ? { label: answer.label } : {}),
       ...(answer.note ? { note: answer.note } : {}),
+      at: answer.at,
     };
     // A place the proof reads only counts when the proof would accept a line
     // this answer can say; else nothing is written and the proof decides alone.
     const found = answerTargetOf(proof);
     const target = found && answerLineFor(found, words) !== null ? found : null;
     let wrote: string | undefined;
+    let madeFolder: string | undefined;
+    // Why the console wrote nothing the proof reads, when a hand-off goes on without it (#692).
+    let unwritten: string | undefined;
     if (target) {
       const root = this.root?.ok ? this.root.path : null;
       if (!root) return { ok: false, status: 409, error: 'No repository is open.' };
@@ -3856,11 +4280,38 @@ export abstract class ServiceRecovery extends ServiceRuns {
       }
       const handoffs = this.root?.ok ? (this.root.handoffsDir ?? (this.root.docsDir ? join(this.root.docsDir, 'handoffs') : join(root, 'docs', 'handoffs'))) : join(root, 'docs', 'handoffs');
       const written = writeAnswer(target, join(handoffs, step.slug), root, words);
-      if (!written.ok) return { ok: false, status: 409, error: `Your decision was not sent: ${written.why}.` };
-      wrote = written.file;
+      // Said as what it is (#660): the press was NOT saved, and which file the
+      // console could not write. A hand-off goes on: the decision is the AI's,
+      // and the plan's next session records it where the console may not (#692).
+      if (!written.ok && !opts.handOff) {
+        return {
+          ok: false, status: 409,
+          error: `Your decision was not saved — the console could not write ${answerFileWords(target.file)}: ${written.why}. Nothing was recorded; press it again once that is fixed.`,
+        };
+      }
+      if (written.ok) {
+        wrote = written.file;
+        madeFolder = written.madeFolder;
+      } else {
+        unwritten = written.why;
+      }
     }
     if (this.checksInFlight.has(step.id) || this.checksAsked.has(step.id)) {
       return { ok: false, status: 409, error: 'This item is being checked now — its verdict arrives on the item.', state: step.state };
+    }
+    // Nothing the proof reads was written (#692): read it once, and when it
+    // does not hold, the decision goes to the session that can record it — the
+    // plan's next — and the card waits for that session, never Redo. A session
+    // already parked on the item hears the answer through its own road back.
+    if (!wrote && !this.sessionWaitsOn(step)) {
+      this.foldStoredRuns(step.slug, 'check');
+      const probed = await this.watchClock.probeNow(proof);
+      if (probed.state !== 'landed' && probed.state !== 'unrunnable') {
+        const handed = await this.answerToNextSession(step, answer, proof, {
+          read: ServiceRecovery.readWords(probeReadWords(probed.state, probed.detail)), note, ...(unwritten ? { unwritten } : {}),
+        }, opts);
+        if (handed) return handed;
+      }
     }
     const recorded = this.humanStepsNow().move(step.id, 'checking', {
       by: opts.by, verb: 'answer', note: answer.label ? `answered ${answer.label}` : 'answered with a note', answer,
@@ -3869,8 +4320,10 @@ export abstract class ServiceRecovery extends ServiceRuns {
     if ('refused' in recorded) return refusedMove(recorded);
     this.stepJournal(recorded, 'phase.human-step-answered', {
       option: answer.option ?? null, noted: Boolean(note), by: opts.by, door: answer.door ?? null,
-      decisionKey: step.decisionKey ?? null, checked: true, ...(wrote ? { wrote } : {}),
+      decisionKey: step.decisionKey ?? null, checked: true, ...(wrote ? { wrote } : {}), ...(madeFolder ? { madeFolder } : {}),
     });
+    // Kept on the phase now; the deferred call is handed it only once the proof passes (`resumeProvenStep`).
+    this.rememberAnswer(recorded, answer);
     this.checksAsked.add(step.id);
     let checked: StepVerbResult;
     try {
@@ -3882,6 +4335,93 @@ export abstract class ServiceRecovery extends ServiceRuns {
       ...checked, answered: answer, ...(wrote ? { wrote } : {}),
       ...(step.decisionKey ? { decision: { key: step.decisionKey, written: true } } : {}),
     } as StepVerbResult;
+  }
+
+  /** Whether a session is parked on this item now — its own road back carries the answer to it. */
+  private sessionWaitsOn(step: HumanStep): boolean {
+    for (const lane of [step, ...otherWaiters(step).map((w) => ({ ...step, ...w }))]) {
+      const run = this.stepRun(lane);
+      if (run && !runIsOver(run.state) && run.record.declared?.step?.id === step.id) return true;
+    }
+    return false;
+  }
+
+  /**
+   * A decision answered whose proof the console could not make hold (#692):
+   * nothing it may write is what the proof reads — a line outside the plan's
+   * handoffs folder, or a proof that is no line in a file. The answer goes to
+   * the plan's NEXT session — a pinned note on each phase the item unblocks
+   * that the board does not read done, else on its own phase — saying what was
+   * chosen and the check to make pass, and the card waits for that session
+   * (`heldFor`), held until its phase is done: the due pass proves it the
+   * moment the proof holds, and a phase that ends without it brings the card
+   * back with one push. Null when nobody can be told — the run flag is off, or
+   * no phase is left to tell — and then the answer is checked as before.
+   */
+  private async answerToNextSession(
+    step: HumanStep, answer: StepAnswer, proof: string,
+    facts: { read: string; note: string; unwritten?: string }, opts: { by: string; actor?: StartActor },
+  ): Promise<StepVerbResult | null> {
+    if (!this.flags.allowRun) return null;
+    const lanes = new Map<string, { slug: string; phase: number }>();
+    for (const unblocked of step.unblocks ?? []) {
+      const slug = unblocked.slug || step.slug;
+      if (Number.isInteger(unblocked.phase) && unblocked.phase > 0) lanes.set(`${slug}#${unblocked.phase}`, { slug, phase: unblocked.phase });
+    }
+    if (!lanes.size && step.phase > 0) lanes.set(`${step.slug}#${step.phase}`, { slug: step.slug, phase: step.phase });
+    const done = new Map<string, Set<number> | null>();
+    const open: { slug: string; phase: number }[] = [];
+    for (const lane of lanes.values()) {
+      if (!done.has(lane.slug)) {
+        const board = await this.board(lane.slug).catch(() => null);
+        done.set(lane.slug, board && !board.error ? new Set(board.done) : null);
+      }
+      if (!done.get(lane.slug)?.has(lane.phase)) open.push(lane);
+    }
+    open.sort((a, b) => (a.slug === b.slug ? a.phase - b.phase : a.slug < b.slug ? -1 : 1));
+    if (!open.length) return null;
+    const chosen = answer.label ? `“${answer.label}”${answer.option ? ` (option ${answer.option})` : ''}` : 'with a note';
+    const command = proof.startsWith('cmd:') ? cmdOfRef(proof.slice(4)) : '';
+    const text = `A decision for you to record — “${step.title}” was answered ${chosen} by ${answer.by ?? 'a person'}`
+      + `${answer.note ? `, with the note: ${answer.note}` : ''}. The console could not write it where its proof reads`
+      + `${facts.unwritten ? ` (${facts.unwritten})` : ''}, so record it before you go on: make this check pass — ${proofWords(proof)}`
+      + `${command ? ` (\`${command}\`)` : ''}. The item on Your turn waits for you and closes by itself once the check passes.`;
+    const actor = opts.actor ?? pressActor(asActor(opts.by, 'human-step-answer'));
+    const notes: string[] = [];
+    const told: { slug: string; phase: number }[] = [];
+    for (const lane of open) {
+      const noted = this.noteRun(lane.slug, { text, pinned: true, phase: lane.phase }, actor);
+      if (noted.ok) {
+        notes.push(noted.note.id);
+        told.push(lane);
+      }
+    }
+    const first = told[0];
+    if (!first) return null;
+    const heldFor = `the next session of Phase ${first.phase}${first.slug !== step.slug ? ` of ${first.slug}` : ''}`;
+    const ledger = this.humanStepsNow();
+    const recorded = ledger.move(step.id, 'checking', {
+      by: opts.by, verb: 'answer', note: answer.label ? `answered ${answer.label}` : 'answered with a note', answer,
+      ...(proof !== step.proof ? { proof } : {}),
+    });
+    if ('refused' in recorded) return refusedMove(recorded);
+    const heldUntil = `phase:${first.slug}/${first.phase}`;
+    const held = ledger.move(step.id, 'notified', {
+      by: opts.by, verb: 'snooze', heldUntil, heldFor, note: `waiting for ${heldFor} — the proof reads ${facts.read}`,
+    });
+    if ('refused' in held) return refusedMove(held);
+    this.stepJournal(held, 'phase.human-step-answered', {
+      option: answer.option ?? null, noted: Boolean(facts.note), by: opts.by, door: answer.door ?? null,
+      decisionKey: step.decisionKey ?? null, checked: true,
+      waitsFor: { phases: told.map((lane) => ({ slug: lane.slug, phase: lane.phase })), notes, heldUntil, read: facts.read },
+    });
+    this.rememberAnswer(held, answer);
+    return {
+      ok: true, answered: answer,
+      told: { notes, to: told.map((lane) => `the next session of Phase ${lane.phase}${lane.slug !== step.slug ? ` of ${lane.slug}` : ''}`) },
+      held: { ref: heldUntil, when: `waiting for ${heldFor}` },
+      step: this.stepView(step.id),
+    };
   }
 
   /**
@@ -4082,9 +4622,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
     const run = this.stepRun(step);
     const tree = run ? (run.state.workRoot ?? run.state.root ?? null) : null;
     const raise = convertedTurnInput(step, { tree });
-    if (!raise) {
-      return { ok: false, status: 409, error: 'This item names no command to run — Deny it, or do the act by hand and Resume the phase with what you did.' };
-    }
+    if (!raise) return { ok: false, status: 409, error: permissionRefusal(id, step, 'convert') };
     const moved = this.humanStepsNow().move(id, 'dismissed', { by: opts.by, verb: 'dismiss', note: `converted — ${opts.by} runs it themself` });
     if ('refused' in moved) return refusedMove(moved);
     this.settleItemCard(moved, ITEM_CONVERTED_REASON, opts.by);
@@ -4124,7 +4662,12 @@ export abstract class ServiceRecovery extends ServiceRuns {
     const { step } = found;
     const permission = step.kind === 'permission' ? step.permission : undefined;
     if (!permission) {
-      return { ok: false, status: 409, error: `Grant answers a permission item — this is ${KIND_META[step.kind].label.toLowerCase()}.` };
+      return {
+        ok: false, status: 409,
+        error: step.kind === 'permission'
+          ? permissionRefusal(id, step, 'grant')
+          : `Grant answers a permission item — this is ${KIND_META[step.kind].label.toLowerCase()}.`,
+      };
     }
     if (bodyCarriesSecret(input)) return this.secretRefusal(step);
     const scopes: readonly string[] = permission.scopes ?? [];
@@ -4206,6 +4749,48 @@ export abstract class ServiceRecovery extends ServiceRuns {
    * low one is one press — and refuses here, with the reason, a never cell and
    * a capability asked through a paired device.
    */
+  /**
+   * A delegate's answer to an approval card (steady-console phase 26, N-23):
+   * *Allow once* or *Deny* — never a remembered rule — on a pending card of the
+   * plan its grant is, of a kind the grant's `covers` names (`card-tool`,
+   * `card-verify`, `card-question`), and never on a card whose call prices
+   * `high` or `never` at `call` scope, nor a standing card whose Allow strikes
+   * a deny rule: those stay a person's. The grant is read live and held to its
+   * delegate and expiry like a gate's; the card records the delegate (`by`)
+   * and the grant (`delegation`), and the use is logged once.
+   */
+  async decideDelegatedApproval(
+    id: string, decision: 'allow' | 'deny', by: string, reason: string | undefined, delegation: string,
+    opts: { remember?: boolean; actor?: Actor; door?: PressDoor } = {},
+  ): Promise<{ ok: boolean; status: number; decision?: string; error?: string }> {
+    const card = this.approvals.pending().find((one) => one.id === id);
+    if (!card) return { ok: false, status: 404, error: `No pending card ${id}.` };
+    const cover = DELEGATION_COVER_OF_CARD[card.kind as keyof typeof DELEGATION_COVER_OF_CARD] ?? `card-${card.kind}`;
+    const family = card.tool ? ruleFamilyOf({ tool: card.tool.name, rule: card.suggestedRule ?? card.tool.name }) : null;
+    const tier = family ? riskOf({ wall: 'ask', family, scope: 'call' }) : null;
+    const early = opts.remember ? 'a delegate answers Allow once or Deny — never a remembered rule'
+      : tier === HIGH_RISK || tier === 'never' ? `this card's call prices ${tier} at call scope — a person's to answer, not a delegate's`
+        : card.standing && card.suggestedRule ? 'a standing card\'s Allow strikes a deny rule — a person\'s grant, not a delegate\'s'
+          : null;
+    if (early) {
+      this.delegationEvents().note(`refused:${card.slug}:${delegation}:${id}:${Date.now()}`, 'gate.delegation-refused', {
+        slug: card.slug, id: delegation, by, door: opts.door ?? null, cover, card: id, why: early,
+      });
+      return { ok: false, status: 403, error: `Refused: ${early}.` };
+    }
+    const why = await this.delegatedRefusal(card.slug, { id: delegation, by, cover, card: id, ...(opts.door ? { door: opts.door } : {}) });
+    if (why) return { ok: false, status: 403, error: `Refused: ${why}.` };
+    // The card says who answered and under which grant — `decidedDoor` keeps the transport's door.
+    this.approvals.update(id, (approval) => { approval.delegation = delegation; });
+    const answered = this.decideApproval(id, decision, by, reason, undefined, opts.actor);
+    if (answered.ok) {
+      this.delegationEvents().note(`used:${card.slug}:${delegation}:card:${id}`, 'gate.delegation-used', {
+        slug: card.slug, id: delegation, delegate: by, kind: card.kind, card: id, decision, door: opts.door ?? null,
+      });
+    }
+    return { ...answered, status: answered.ok ? 200 : 404 };
+  }
+
   pressRiskFor(reading: DoorReading, row: AuthorityRoute, path: string, body: Record<string, unknown>): { risk: string; refusal?: string } | null {
     // A card's Allow that writes a rule is a grant too: *remember* for every
     // plan on this machine is `always` (high), for this plan medium; the
@@ -4537,8 +5122,8 @@ export abstract class ServiceRecovery extends ServiceRuns {
    * its proof here: its phase is parked on it, the scheduler polls the proof
    * from the record (`stepProofOf`), and that landing resumes the phase.
    */
-  async humanStepDuePass(now = Date.now()): Promise<{ due: string[]; proven: string[] }> {
-    const out = { due: [] as string[], proven: [] as string[] };
+  async humanStepDuePass(now = Date.now()): Promise<{ due: string[]; proven: string[]; released: string[] }> {
+    const out = { due: [] as string[], proven: [] as string[], released: [] as string[] };
     if (this.humanStepDueRunning) return out;
     let hold: ReturnType<ServiceRecovery['fleetHold']> | null;
     try { hold = this.fleetHold(); } catch { hold = null; }
@@ -4546,11 +5131,40 @@ export abstract class ServiceRecovery extends ServiceRuns {
     this.humanStepDueRunning = true;
     try {
       const ledger = this.humanStepsNow();
+      // One board per plan per pass — the service's own, cached per revision.
+      const doneOf = new Map<string, ReadonlySet<number> | null>();
       for (const step of ledger.open()) {
         if (hold?.plans?.includes(step.slug)) continue;
-        const asks: { ref: string; why: 'due' | 'proof' }[] = [];
+        // A plan act held until the phase it unblocks is next (steady-console
+        // phase 23, #486): due — ONE push, its window from now — once the board
+        // reads every phase it waits on done. An unreadable board decides
+        // nothing; the next pass asks again.
+        if (step.state === 'upcoming' && step.dueAfter?.length && !step.dueWhen) {
+          if (!doneOf.has(step.slug)) {
+            const board = await this.board(step.slug).catch(() => null);
+            doneOf.set(step.slug, board && !board.error ? new Set(board.done) : null);
+          }
+          const done = doneOf.get(step.slug);
+          if (done && step.dueAfter.every((phase) => done.has(phase))) {
+            const due = dueHumanStep({ ledger, announce: (st) => this.announceHumanStep(st) }, step.id, { after: step.dueAfter });
+            if (!('refused' in due)) {
+              out.due.push(step.id);
+              this.stepJournal(due, 'phase.human-step-due', { after: [...step.dueAfter], pushed: due.pushed ?? false });
+            }
+          }
+        }
+        const asks: { ref: string; why: 'due' | 'held' | 'proof' }[] = [];
         if (step.state === 'upcoming' && step.dueWhen) asks.push({ ref: step.dueWhen, why: 'due' });
-        if (step.birth === 'plan' && step.proof) asks.push({ ref: step.proof, why: 'proof' });
+        // A decision held for the session that records it (steady-console
+        // phase 46, #692) is proven the moment its proof holds — asked BEFORE
+        // the hold, so a session that recorded it and finished proves the
+        // item rather than sending it back to the person.
+        const forSession = Boolean(step.heldFor && step.heldUntil && step.proof);
+        if (forSession) asks.push({ ref: step.proof!, why: 'proof' });
+        // A person's hold (steady-console phase 25, N-27): released — ONE
+        // push — when its ref lands, or is refused and so can never land.
+        if (step.heldUntil) asks.push({ ref: step.heldUntil, why: 'held' });
+        if (step.birth === 'plan' && step.proof && !forSession) asks.push({ ref: step.proof, why: 'proof' });
         if (!asks.length || now < (this.humanStepDueNext.get(step.id) ?? 0)) continue;
         let next = Infinity;
         for (const ask of asks) {
@@ -4568,8 +5182,24 @@ export abstract class ServiceRecovery extends ServiceRuns {
             const at = nextDueFor(target, answer.state, now, runs + (target.kind === 'cmd' ? 1 : 0));
             if (at !== null) next = Math.min(next, at);
           }
-          const refusedDue = ask.why === 'due' && answer.state === 'refused';
+          const refusedDue = (ask.why === 'due' || ask.why === 'held') && answer.state === 'refused';
           if (answer.state !== 'landed' && !refusedDue) continue;
+          if (ask.why === 'held') {
+            const said = refusedDue
+              ? `its ref was refused${answer.detail ? ` — ${answer.detail}` : ''}, so it is back now`
+              : answer.detail;
+            const detail = said ? redactSecrets(said).slice(0, 280) : undefined;
+            const released = releaseHumanStep({ ledger, announce: (st) => this.announceHumanStep(st) }, step.id, {
+              ref: ask.ref, ...(detail ? { detail } : {}),
+            });
+            if (!('refused' in released)) {
+              out.released.push(step.id);
+              this.stepJournal(released.step, 'phase.human-step-released', {
+                ref: ask.ref, detail: detail ?? null, pushed: released.pushed, by: 'watch', ...(refusedDue ? { refused: true } : {}),
+              });
+            }
+            continue;
+          }
           if (ask.why === 'proof') {
             const read = redactSecrets(`landed${answer.detail ? ` — ${answer.detail}` : ''}`).slice(0, 280);
             const proven = ledger.move(step.id, 'proven', { by: 'watch', verb: 'prove', note: read });
@@ -4603,6 +5233,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
   /** The reminder clock's pass: remind what is due, expire what is past its window, withdraw the orphans. */
   protected humanStepClockTick(now = Date.now()): StepClockPass {
     this.sweepInterruptedChecks(now);
+    this.resumeQueuedChecks();
     return tickHumanSteps({
       ledger: this.humanStepsNow(), now, quiet: this.reminderQuiet(),
       remind: (step, n) => {
@@ -4747,6 +5378,7 @@ export abstract class ServiceRecovery extends ServiceRuns {
       live,
       errandStands: (run, phase, situation) => (run.recoveries?.[phase]?.errand?.situation === situation)
         || (run.errand?.phase === phase && run.errand.situation === situation),
+      mcpNotUsed: (id) => this.mcp.isNotUsed(id),
       now, graceMs: STEP_WITHDRAW_GRACE_MS,
     });
     for (const action of actions) {
@@ -4936,6 +5568,13 @@ export abstract class ServiceRecovery extends ServiceRuns {
     // phase 6, #15 ask 3). Measured: four of them landed around one parked
     // phase and each wrote the phase another errand line.
     if (consoleLockRef(record, landed.ref)) return 'done';
+    // A pause a person pressed on a run no loop drives, stored on it
+    // (steady-console phase 45, #646), is lifted by their Resume, never by a
+    // landing: the row stays landed — the Resume asks every ref again before it
+    // relaunches — and is offered again on the next pass, so nothing is lost
+    // and nothing boards under the pause. A live loop's own `pausing` is its
+    // drain's to settle, as before.
+    if (state.pause && !this.liveRunner(slug)) return 'deferred';
     // On a LIVE run a phase no longer parked on its declaration — failed,
     // interrupted, gated, finished — has nothing a landing could resume in
     // this run; the row retires rather than being offered every minute. A

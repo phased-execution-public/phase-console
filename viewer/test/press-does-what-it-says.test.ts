@@ -327,11 +327,18 @@ test('PR-1: the re-board boards the phase with the resume brief AND the words, t
   }
 });
 
-test('PR-1: a person\'s recovery that finds it cannot resume after all leaves the phase hinted to board fresh with the words — a rung\'s does not', async () => {
+// Since steady-console phase 14 (#502) a recovery that finds it cannot resume
+// after all no longer parks the run and leaves a hint for a later boarding: the
+// fresh session with the resume brief boards at once, on the grant the
+// recovery holds (`boardFreshOnGrant`), carrying the words — a person's under
+// the person slot, a rung's as the landing's. Phase 15 brought this test to
+// that contract (it still asserted the retired park-and-hint branch).
+test('PR-1: a recovery that finds it cannot resume after all boards fresh on its own grant with the words — a person\'s and a rung\'s alike (#502)', async () => {
   const r = stubbedPlan();
   try {
     for (const person of [true, false]) {
-      const { instance } = runner(r, async () => ok(), {
+      const requests: SpawnRequest[] = [];
+      const { instance, events } = runner(r, async (request: SpawnRequest) => { requests.push(request); return ok(); }, {
         // The transcript cannot be carried to the account paying now.
         portTranscript: () => ({ ported: false, findable: false, why: 'not under this account' }) as never,
       });
@@ -348,17 +355,13 @@ test('PR-1: a person\'s recovery that finds it cannot resume after all leaves th
       });
       await instance.wait();
       const after = instance.current()!;
-      const hint = phaseRecord(after, 1).boardingHint;
-      if (person) {
-        assert.equal(hint?.rung, 'reboard-resume-brief', 'the words are kept for the boarding');
-        assert.equal(hint?.brief, 'resume');
-        assert.equal(hint?.by, PERSON_SLOT_BY);
-        assert.match(hint?.instruction ?? '', /^Finish the merge\./);
-        assert.match(after.finishedReason ?? '', /boards fresh with the resume brief and the instruction/);
-      } else {
-        assert.equal(hint, undefined, 'a rung\'s resume leaves the next move to the ladder, as before');
-        assert.match(after.finishedReason ?? '', /The next rung is a fresh session/);
-      }
+      const who = person ? 'a person\'s recovery' : 'a rung\'s recovery';
+      assert.ok(requests.length >= 1, `${who} boards a session on its grant`);
+      assert.equal(requests[0].resume, undefined, `${who} boards FRESH — never a --resume of a session it cannot carry`);
+      assert.match(requests[0].prompt, /Finish the merge\./, `${who} carries the words into the boarding`);
+      assert.equal(journalled(events, 'phase.brief')[0]?.brief, 'resume', 'the resume brief');
+      assert.equal(phaseRecord(after, 1).boardingHint, undefined, 'the hint was spent by the boarding, not left for a later one');
+      assert.match(after.finishedReason ?? '', /boarded fresh on its recovery's admission — session sess-[pr] could not be resumed/);
     }
   } finally {
     r.cleanup();

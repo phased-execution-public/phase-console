@@ -403,8 +403,15 @@ test('HG-4: nothing converts or opens a suspected step by itself — only a pers
   // `birth: 'console'` — nowhere else does.
   const births = [...readdirSync(server)].filter((name) => name.endsWith('.ts'))
     .filter((name) => readFileSync(join(server, name), 'utf8').includes("birth: 'console'"));
-  const expected = ['service-recovery.ts'];
-  assert.deepEqual(births, expected);
+  // `service-base.ts` births only for a fact the console measured, never for a
+  // suspicion: the item of a session that has waited at its prompt past the
+  // clock (steady-console phase 29, N-6) and, below, the unfetched update's.
+  assert.deepEqual(births, ['service-base.ts', 'service-recovery.ts']);
+  const base = readFileSync(join(server, 'service-base.ts'), 'utf8');
+  assert.match(base, /protected async noticeSessionPrompts\([^]*?birth: 'console'/, 'the prompt item is the session watch\'s');
+  let measured = 1;
+  assert.equal(base.split("birth: 'console'").length - 1, measured, 'service-base.ts births these and no other');
+  assert.ok(!base.includes('suspectedStep'), 'service-base.ts converts no suspected step');
 });
 
 test('HG-4: a person converts a suspicion ONCE — a second press answers the same step, and a lane that spoke refuses', () => {

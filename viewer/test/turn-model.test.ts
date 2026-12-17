@@ -317,3 +317,16 @@ test('#332: why only a person fits an item is said ONCE — the sentence, capita
   assert.equal(whyPersonWords('secret'), 'Only you hold the secret it needs.');
   assert.equal(whyPersonWords('nonsense'), 'Its reason is nonsense.');
 });
+
+test('TM-25 (steady-console phase 25, #561 and N-27): readinessOf reads a snooze and a hold itself — NOT YET until the snooze ends, and for as long as a hold stands', () => {
+  const now = Date.parse('2026-12-13T12:00:00.000Z');
+  const ahead = '2026-12-13T13:00:00.000Z';
+  assert.equal(readinessOf({ state: 'notified', snoozeUntil: ahead, now }), 'not-yet', 'a snooze still ahead is NOT YET');
+  assert.equal(readinessOf({ state: 'notified', snoozeUntil: ahead, now: Date.parse(ahead) + 1 }), 'now', 'past its end: Now again, with no write');
+  assert.equal(readinessOf({ state: 'checking', snoozeUntil: '2026-12-13T11:00:00.000Z', now }), 'now', 'a snooze that ended says nothing');
+  assert.equal(readinessOf({ state: 'notified', heldUntil: 'gh:acme/app#pr/12', now }), 'not-yet', 'a hold is NOT YET however long it stands');
+  assert.equal(readinessOf({ state: 'notified', heldUntil: 'gh:acme/app#pr/12', now: now + 30 * 86_400_000 }), 'not-yet');
+  assert.equal(readinessOf({ state: 'notified', heldUntil: null, snoozeUntil: null, now }), 'now');
+  // The group the page puts it in follows the readiness: Coming up, not Do now.
+  assert.equal(groupOf({ state: 'notified', type: 'do', readiness: readinessOf({ state: 'notified', snoozeUntil: ahead, now }) }), 'upcoming');
+});

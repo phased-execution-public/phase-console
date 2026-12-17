@@ -3,25 +3,26 @@
  * quiet-console phase 15; the rich row since one-pool phase 17, #369).
  *
  * ```
- * Status        Session            Working on                 Account  Model and effort     Progress  Spend  Context   Elapsed        Last heard
- * (● Running)   quiet-console P15  (Lane) Sessions, terminal  Work     claude-opus-5-5 high ▮▮▮▯ 4/7  $1.75  ▮▯▯ 30 %  ▮▮▯ 12m of 40m  12 minutes ago
- * (○ Exited)    zsh                (Shell) /repo              —        —                    —         —      —         —              1 minute ago
+ * Status        Session            Working on                 Repos       Account  Model and effort     Progress  Spend  Context   Elapsed        Last heard
+ * (● Running)   quiet-console P15  (Lane) Sessions, terminal  🔒 console  Work     claude-opus-5-5 high ▮▮▮▯ 4/7  $1.75  ▮▯▯ 30 %  ▮▮▯ 12m of 40m  12 minutes ago
+ * (○ Exited)    zsh                (Shell) /repo              —           —        —                    —         —      —         —              1 minute ago
  * ```
  *
  * The glance is what a session is doing and costing: its status as a badge,
- * its name, its kind (a quiet outlined word) beside what it works on, the
- * account it runs on, its model and effort, its task progress and its context
+ * its name (a person's terminal named by tty and pid under it), its kind (a
+ * quiet outlined word) beside what it works on, the repositories it works in
+ * and holds (`repos-cell.tsx`, design §5), the account it runs on, its model and effort, its task progress and its context
  * as meters, its spend, its worked clock against the estimate and when it was
  * last heard. Everything draws the heavy facts as columns: its kind word, its
  * note, when it began, attempts, turns, its run's worktree, both ids and its
- * task list. Every fact is the row's (`model.ts` folds them once), so the
+ * task list. A row opened lists what it holds, per claim. Every fact is the row's (`model.ts` folds them once), so the
  * inspector and the phone read the same. A row goes where the session lives
  * (a pty's terminal, a lane's run, a foreign session's phase or its own page),
  * expands in place to its verbs, and inspects in the panel. On a phone the
  * same columns are records, the meters kept.
  */
 
-import { useMemo, type ReactNode } from 'react';
+import { useId, useMemo, type ReactNode } from 'react';
 import type { RunState, TerminalSession } from '@/data/api';
 import { useRun } from '@/data/runs';
 import { duration, weight } from '@/lib/format';
@@ -35,11 +36,13 @@ import { useInspected } from '@/shell/panel/inspector-host';
 import { sessionsHref, turnHref } from '@/shell/routes';
 import { SessionControls } from './controls';
 import { inspectRow, TaskList, taskWords } from './inspector';
+import { Holdings, ReposCell, ReposLegend } from './repos-cell';
 import {
   KIND_LABEL,
   SESSION_BADGES,
   attentionWords,
   groupSessionRows,
+  terminalLine,
   type SessionGroupBy,
   type SessionRow,
   type SessionSortId,
@@ -161,7 +164,19 @@ export function sessionColumns(by: SessionGroupBy): Column<SessionRow>[] {
       identity: true,
       card: 'title',
       value: (row) => row.label,
-      cell: (row) => <span className="text-body break-words text-ink">{row.label}</span>,
+      cell: (row) => (
+        <span className="flex min-w-0 flex-col">
+          <span className="text-body break-words text-ink">{row.label}</span>
+          {row.terminal ? (
+            <span
+              className="min-w-0 font-mono text-meta wrap-anywhere text-ink-muted"
+              data-testid="session-terminal"
+            >
+              {terminalLine(row.terminal)}
+            </span>
+          ) : null}
+        </span>
+      ),
     },
     {
       id: 'detail',
@@ -181,6 +196,18 @@ export function sessionColumns(by: SessionGroupBy): Column<SessionRow>[] {
           ) : null}
         </span>
       ),
+    },
+    {
+      id: 'repos',
+      head: 'Repos',
+      priority: 2,
+      // A lock and a submodule path (`phased-execution`); two tokens stack in it and longer paths break.
+      min: 168,
+      // On a phone's card, at the glance: which repository it holds is what the row is for.
+      card: 'meta',
+      value: (row) => row.repos?.map((repo) => repo.token).join(' ') ?? null,
+      sort: { id: 'repo', dir: 'ascending' },
+      cell: (row) => <ReposCell row={row} />,
     },
     {
       id: 'account',
@@ -396,7 +423,13 @@ export function SessionList({ rows, by, everything, sort, onSort, empty }: Sessi
     />
   );
 
-  if (by === 'none') return grid(groups[0]!);
+  if (by === 'none')
+    return (
+      <div className="flex min-w-0 flex-col gap-3">
+        {grid(groups[0]!)}
+        <ReposLegend rows={rows} />
+      </div>
+    );
   return (
     <div className="flex min-w-0 flex-col gap-6">
       {groups.map((group, i) => (
@@ -414,7 +447,22 @@ export function SessionList({ rows, by, everything, sort, onSort, empty }: Sessi
           {grid(group)}
         </section>
       ))}
+      <ReposLegend rows={rows} />
     </div>
+  );
+}
+
+/** What a row holds, named — nothing for a session in no repository. */
+function RowHoldings({ row }: { row: SessionRow }) {
+  const id = useId();
+  if (!row.repos?.length) return null;
+  return (
+    <section aria-labelledby={id} className="flex min-w-0 flex-col gap-2 rounded-md border border-rule p-3">
+      <p id={id} className="text-body font-medium text-ink">
+        What this session holds
+      </p>
+      <Holdings row={row} />
+    </section>
   );
 }
 
@@ -453,6 +501,7 @@ function RowDetail({ row, inspected }: { row: SessionRow; inspected: boolean }) 
         )}
       </p>
       {row.lane ? <LaneTasks {...row.lane} /> : row.tasks?.length ? <TaskList tasks={row.tasks} /> : null}
+      <RowHoldings row={row} />
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Button size="sm" variant="ghost" aria-pressed={inspected} onClick={() => inspectRow(row)}>
           Inspect

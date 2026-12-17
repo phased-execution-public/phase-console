@@ -94,17 +94,22 @@
 import { brokerPermission, type PermissionDetail } from './permissions/walls.ts';
 import { grantRuleOf } from './permissions/grants.ts';
 import { GRANT_SCOPE_WORDS, riskOf } from '../shared/turn-model.js';
+import { qaVerdictGiven } from '../shared/plan-vocab.js';
 import type { HumanStep } from './human-steps.ts';
 import { HUMAN_STEP_FOLDS, KIND_META, humanStepView, type HumanStepView } from '../shared/human-step-model.js';
+import { accountCauses } from '../shared/account-standing.js';
 import { HALT_CATEGORY_LABELS, categoryOfSituation, humanStepCategory, type HaltCategory } from '../shared/halt-categories.js';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
-  RULING_KIND_LABELS, SESSION_ASK_WAIT_KINDS, STALL_META, deriveAttention, inboxItemId,
-  situationRaises, sortInbox, type InboxKind, type InboxSeverity,
+  ACK_ABSENT_GRACE_MS, RULING_KIND_LABELS, SESSION_ASK_WAIT_KINDS, STALL_META, VERIFY_HANG_FRACTION,
+  VERIFY_HANG_OVERDUE_MS, deriveAttention, inboxItemId, parseInboxItemId, situationRaises, sortInbox,
+  type InboxKind, type InboxSeverity,
 } from '../shared/attention-model.js';
 import { DECISION_KEYS, type DecisionKey } from '../shared/decisions-model.js';
+import { instantWords, proofWords } from '../shared/proof-words.js';
 import { rungLabel } from '../shared/ladder-model.js';
 import { POLICY_DEFAULTS, isAnswerWord } from '../shared/policy-model.js';
 import { recommendedOption } from '../shared/relay-model.js';
@@ -112,8 +117,9 @@ import { phaseHref, planHref, toHash } from '../shared/routes.js';
 import { OPERATOR_ISSUE_SCOPE } from '../shared/issues-model.js';
 import { parseSituationKey, situationLabel } from '../shared/situation-model.js';
 import { isPersonErrand } from '../shared/recovery-model.js';
-import { itemOfErrand, ledgerTurn, turnOf, withRowWords, type TurnView } from './turn/fold.ts';
+import { itemOfErrand, ledgerTurn, rowState, turnOf, withRowWords, type TurnView } from './turn/fold.ts';
 import { isRunRequestOf } from './turn/run-requests.ts';
+import { parsePromptRef, SESSION_PROMPT_SOURCE } from './turn/session-prompt.ts';
 import {
   actTitle, composeErrandTitle, composeStepRow, boundToRun, gateOption, identityAsk, shortTitle, stepGateOf, supervisorTitle, type ApprovalBlock, type AskFacts,
   type TurnOption,
@@ -123,11 +129,17 @@ import { isLiveStatus } from '../shared/status-vocab.js';
 import { ISOLATED, pairKey } from '../shared/worktree-model.js';
 import { INSTANCE_STATE_DIR } from './config.ts';
 import { log } from './log.ts';
+import { GATES_ENV_FALLBACK } from './analysis/gates.ts';
 import { routeFor } from './push/catalogue.ts';
 import { EXTEND_CHOICES_MIN } from './runner/approvals.ts';
+import { isDueErrand } from './runner/run-index.ts';
+import { KEEPER_STATUSES } from './runner/state.ts';
+import { waitBudgetEndOf } from './runner/wait-budget.ts';
 import type { Presence } from '../shared/run-lifecycle.js';
 import { phaseSettledWell, undrivenPhases } from '../shared/run-lifecycle.js';
-import { liveErrandHow } from './watch-refs.ts';
+import { liveErrandHow, MAX_WATCH_REFS, parseWatchRef, pollableRefs, watchEligible } from './watch-refs.ts';
+import { checkRouteOf } from './turn/verdict.ts';
+import { holdBinds } from './fleet-hold.ts';
 import { UPDATE_SKILL_COMMAND, copyCommit, type SkillCopyReport } from './skill-copy.ts';
 
 /* ------------------------------------------------------------------ *
@@ -178,10 +190,35 @@ export type InboxAction = {
    * Optional by construction: the field is merged in only when the operator
    * actually typed something, so an empty box is the same request as no box.
    */
-  says?: { field: string; label: string; placeholder?: string };
+  says?: InboxSays;
 };
 
-export type InboxAck = { at: string; by?: string };
+/**
+ * The words an action takes. `multiline` and `max` (steady-console phase 26,
+ * #568): a gate's note is the person's whole brief — paragraphs, kept whole —
+ * so its box is a textarea with a visible count, and a note over `max` (the ONE
+ * limit, `GATE_NOTE_MAX` in `scripts/gates.env`) turns the press off and says
+ * why: it is refused, never cut.
+ */
+export type InboxSays = { field: string; label: string; placeholder?: string; multiline?: boolean; max?: number };
+
+export type InboxAck = {
+  at: string;
+  by?: string;
+  /**
+   * The answered card's `fingerprint` (steady-console phase 10, #532), stamped
+   * when a person answers: an ack whose fingerprint differs from the card's is
+   * no ack — the conflict it answered changed. Absent on a legacy ack, which
+   * stands while its item stands.
+   */
+  fingerprint?: string;
+  /**
+   * ISO — since when the acknowledged `conflict` item has been missing from
+   * every build (#532): kept through `ACK_ABSENT_GRACE_MS` of absence, so one
+   * build that lacked a run's git facts un-acks nothing. Cleared when it returns.
+   */
+  absentSince?: string;
+};
 
 export type InboxItem = {
   id: string;
@@ -223,6 +260,19 @@ export type InboxItem = {
   href: string;
   /** Acknowledged — seen, not cleared. Absent when it is not. */
   ack?: InboxAck | null;
+  /**
+   * What the card is ABOUT, hashed (steady-console phase 10, #532): on a
+   * radar conflict, 12 hex of sha256 over the pair and its sorted conflicting
+   * paths. The ack a person writes is stamped with it, so the same pair
+   * conflicting in other files is a new question under the same id.
+   */
+  fingerprint?: string;
+  /**
+   * A radar conflict card's selectors (steady-console phase 46, #659): the
+   * pair of branches with no repository and no remote spelling, and the runs
+   * whose branches they are — what one answer to many cards selects.
+   */
+  conflict?: { pairClass: string; runs: string[] };
   /**
    * The halt family of what stopped the work (control-tower phase 17,
    * `shared/halt-categories.js`) — the word and its label, so a row on the
@@ -361,9 +411,21 @@ export type InboxRunPhase = {
   phase: number;
   /** `PhaseStatus`. */
   status?: string;
+  /** The phase's last verification, narrowed to its lines' verdicts — what a red errand offers to waive (steady-console phase 26). */
+  verify?: { ran?: readonly { command: string; ok: boolean }[] };
   /** `runner/liveness.ts` `LaneLiveness`, narrowed. */
   liveness?: {
     lastOutputAt?: string;
+    /**
+     * When the live attempt's process started, and the retry burst pending
+     * since the last productive event — what tells a silent episode that is
+     * still the lane's from one an earlier attempt left, or one its own output
+     * outlived (steady-console phase 23, N-14; `silentEpisodeHolds`).
+     */
+    procStartedAt?: string;
+    retries?: { count: number; since?: string };
+    /** What the lane's silence is (its kind) — `awaiting-person` raises no silent row (steady-console phase 15, N-37). */
+    silence?: { kind?: string };
     turnsSinceLastTool?: number;
     openTool?: { name?: string; since?: string; summary?: string };
     /** The last call it finished, when nothing is open (control-tower phase 95). */
@@ -385,13 +447,58 @@ export type InboxRunPhase = {
   planApproval?: { state?: string; sha?: string; bytes?: number; path?: string };
   /** `PhaseRecord.errandTree` — the stable checkout a person's errand runs in (control-tower phase 90, #123). */
   errandTree?: { dir: string; mounts?: readonly { rel: string; sha: string; pushed: boolean }[] };
-  /** `PhaseRecord.declared` — only the step a phase is parked on (control-tower phase 132): its errand IS that item. */
-  declared?: { step?: { id: string }; status?: string; reason?: string } | null;
+  /**
+   * `PhaseRecord.declared` — the step a phase is parked on (control-tower phase 132): its errand IS that item;
+   * and its clock — `at`, `watch`, `budget` — the wait budget's end is read from (`waitBudgetEndOf`, #475).
+   */
+  declared?: {
+    step?: { id: string }; status?: string; reason?: string;
+    at?: string; watch?: readonly string[]; budget?: { ms?: number };
+  } | null;
+  /**
+   * The watch the console keeps on the phase's refs (steady-console phase 18, #481): the refs it
+   * names (`watch`, when no declaration does), the rows the watch clock wrote, the refs it retired,
+   * and the landing a done phase may still watch — what the `watch-overdue` row reads.
+   */
+  watch?: readonly string[];
+  watchState?: { refs?: readonly { ref: string; state?: string; checkedAt?: string; nextDueAt?: number }[] };
+  watchRetired?: readonly string[];
+  landing?: { step?: string };
+  /** The parked time the wait budget has spent (`PhaseRecord`'s, read by `waitBudgetEndOf`). */
+  waitHistory?: readonly unknown[];
+  parkedMs?: number;
+  parkedMsCarried?: number;
+  /**
+   * `PhaseRecord.keepsLane` (steady-console phase 14, #475): the lane the phase keeps and the fact it
+   * stands on — its own uncommitted `paths`, the `jobs` its last session left running — and the `tree`.
+   */
+  keepsLane?: {
+    at: string; reason: string; paths: number; tree?: string; wrapup?: true;
+    jobs?: readonly { pid: number; command: string; startedAt: string | null }[];
+    probed?: readonly string[];
+  };
   /** `PhaseRecord.undriven`, read only through `undrivenPhases`. */
   undriven?: {
     since: string; board: string; situation: string | null; why: string;
     deferred?: { next: string | null; situation: string; reason: string };
   };
+  /**
+   * `PhaseRecord.plantedConfig` (steady-console phase 22, #460): the git configuration the phase's
+   * session planted, which parked it — ONE item per such phase (`treeConfigDrafts`).
+   */
+  plantedConfig?: readonly { tree: string; key: string; value: string; file: string }[];
+  /**
+   * `PhaseRecord.treeLocks` (steady-console phase 45, #682): the orphaned index.locks a
+   * `run-tree-locked` halt met, `movable` where *Move it aside* is offered (`treeLockDrafts`).
+   */
+  treeLocks?: readonly { path: string; tree: string; mtime: string; movable: boolean }[];
+  /**
+   * `PhaseRecord.lintHeld` (steady-console phase 48, #685): the post-finish plan lint the engine
+   * killed at its limit, waiting for the load to fall before its one retry — the `lint-unfinished` item.
+   */
+  lintHeld?: { at: string; ms: number | null; load: number; cores: number };
+  /** `PhaseRecord.halt` — read here for its kind alone. */
+  halt?: { kind?: string } | null;
 };
 
 export type InboxRun = {
@@ -445,7 +552,64 @@ export type InboxRun = {
    * can name only one of them.
    */
   children?: Readonly<Record<string, { phase?: number; frozen?: unknown } | undefined>>;
+  /**
+   * The console's own lanes, keyed by phase as a string — `RunState.verifying`
+   * (steady-console phase 18, #476): the verify-hanging item reads the
+   * command's own clock and limit here, never the phase's `verifyingSince`.
+   */
+  verifying?: Readonly<Record<string, InboxVerifying | undefined>>;
 };
+
+/** The fields of a lane entry (`VerifyingLane`) the verify-hanging item reads. */
+export type InboxVerifying = {
+  purpose: string;
+  command: string;
+  commandStartedAt: string;
+  pid?: number;
+  consolePid?: number;
+  limitMs?: number;
+  limitSource?: 'phase' | 'plan' | 'history' | 'default';
+  externalWait?: string;
+};
+
+/** Where a command's limit came from, as the hang item says it (#476). */
+const LIMIT_SOURCE_WORDS: Readonly<Record<NonNullable<InboxVerifying['limitSource']>, string>> = Object.freeze({
+  phase: 'the phase\'s own Verify timeout',
+  plan: 'the plan\'s Verify timeout',
+  history: 'from its measured runs',
+  default: 'the console\'s default',
+});
+
+/** A limit as a person reads it: `30 min`, `1h 30m`. */
+function limitText(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const rest = minutes % 60;
+  return `${Math.floor(minutes / 60)}h${rest ? ` ${rest}m` : ''}`;
+}
+
+/**
+ * Is a lane entry's command hanging, and how badly (steady-console phase 18,
+ * #476)? Only a verdict's command with its process up: `fyi` once it has run
+ * `max(afterMs, VERIFY_HANG_FRACTION × limitMs)` from `commandStartedAt`,
+ * `needs-you` once `VERIFY_HANG_OVERDUE_MS` past its limit — `since` the
+ * limit's end. Null otherwise.
+ */
+export function verifyHangOf(
+  lane: InboxVerifying, now: number,
+): { severity: 'fyi' | 'needs-you'; ranMs: number; limitMs: number | null; since: number } | null {
+  if (lane.purpose !== 'verify' || typeof lane.pid !== 'number') return null;
+  const started = Date.parse(lane.commandStartedAt);
+  if (!Number.isFinite(started)) return null;
+  const limitMs = typeof lane.limitMs === 'number' && lane.limitMs > 0 ? lane.limitMs : null;
+  const newsAt = started + Math.max(STALL_META['verify-hanging'].afterMs, limitMs != null ? VERIFY_HANG_FRACTION * limitMs : 0);
+  if (now < newsAt) return null;
+  const ranMs = now - started;
+  if (limitMs != null && now >= started + limitMs + VERIFY_HANG_OVERDUE_MS) {
+    return { severity: 'needs-you', ranMs, limitMs, since: started + limitMs };
+  }
+  return { severity: 'fyi', ranMs, limitMs, since: newsAt };
+}
 
 /**
  * The phases this run currently holds under SIGSTOP.
@@ -551,7 +715,27 @@ export type InboxPlan = {
   /** `healthIssues(ctx)` — already closure-filtered by the caller. */
   issues?: readonly { slug: string; severity: string; kind: string; message: string; phase?: number }[];
   phases?: readonly InboxPhase[];
+  /**
+   * The plan's LIVE gate delegations (steady-console phase 26, #564), as the
+   * engine read them: a gate one covers says who may approve it, and until when.
+   */
+  delegations?: readonly InboxDelegation[];
 };
+
+/** A live grant, narrowed to what a gate item says of it. */
+export type InboxDelegation = {
+  id: string; delegate: string; expires: string; phases: readonly number[] | null; class: string | null; covers: readonly string[];
+};
+
+/** The live grants that reach a gate: covering `gates`, naming its phase (or none), and its class word (or none). */
+export function delegationsReaching(
+  grants: readonly InboxDelegation[] | undefined, phase: number, gateCheck: string | undefined,
+): InboxDelegation[] {
+  const words = new Set((gateCheck ?? '').toLowerCase().split(/[^a-z0-9._-]+/).filter(Boolean));
+  return (grants ?? []).filter((grant) => grant.covers.includes('gates')
+    && (!grant.phases || grant.phases.includes(phase))
+    && (!grant.class || words.has(grant.class.toLowerCase())));
+}
 
 /** `runner/scheduler.ts` `LockView`, narrowed. */
 export type InboxLock = {
@@ -571,6 +755,8 @@ export type InboxQueue = {
   entries?: readonly {
     slug?: string;
     phase?: number | null;
+    /** The run the entry admits — a phase queued for admission was resumed, never overdue (#500). */
+    runId?: string;
     since?: number;
     waitingOn?: readonly { kind?: string; slug?: string; phase?: number | null; owner?: string }[];
   }[];
@@ -587,6 +773,18 @@ export type InboxAccount = {
   signedIn?: boolean;
   /** `ok | expiring | expired | signed-out | unknown`. */
   authState?: string;
+  /** The login's own word and end (steady-console phase 27) — what `accountCauses` reads. */
+  loginState?: string;
+  loginEndsAt?: string;
+  /** The breaker's word on the credential, and its quarantine when one stands. */
+  entitlement?: { state?: string; reason?: string; quarantine?: { at?: string; strikes?: number; reason?: string } };
+  /** A person marked it *Not used here* (N-26): it raises nothing. */
+  notUsed?: { at?: string; by?: string } | null;
+  /**
+   * `live` when a run that is live, or waiting on its own clock, pays with it or names it in its
+   * pool (steady-console phase 27, #546); `none` otherwise — its items sit under Coming up.
+   */
+  need?: 'live' | 'none';
 };
 
 /** `mcp/index.ts` `McpServerView`, narrowed. */
@@ -600,6 +798,10 @@ export type InboxMcpServer = {
   toolsChanged?: { added?: string[]; removed?: string[]; seenAt?: string };
   /** `${VAR}`s its own command still names and nothing supplies. */
   needsConfig?: string[];
+  /** A person marked it *Not used here* (steady-console phase 27, N-26): it raises no item. */
+  notUsed?: { at?: string; by?: string } | null;
+  /** `live` when a live or waiting run's plan names it; `none` otherwise — its item sits under Coming up. */
+  need?: 'live' | 'none';
 };
 
 /**
@@ -637,6 +839,8 @@ export type InboxRestartUpdate = {
 };
 
 export type InboxFacts = {
+  /** `GATE_NOTE_MAX` (`scripts/gates.env`, steady-console phase 26): the one limit a gate note's box carries. */
+  gateNoteMax?: number;
   /**
    * Every run across every plan. `Service.allRuns()` — async, and it resolves
    * records against the board (it can close one the board has overtaken), so
@@ -659,6 +863,10 @@ export type InboxFacts = {
   lockPresence?: Readonly<Record<string, Presence>>;
   /** `Service.queueSnapshot()`. */
   queue?: InboxQueue;
+  /** `Service.fleetHold()` — a hold that binds a plan asks none of its refs, so none is overdue (#481). */
+  fleetHold?: { at?: string; by?: string; plans?: readonly string[] } | null;
+  /** The watches' own per-plan answer (`fleetHoldFor`, #434) — a gate past its ceiling binds only plans reaching its repository. */
+  holdsPlan?: (slug: string) => boolean;
   /** `Service.listAccounts()` — already redacted. */
   accounts?: readonly InboxAccount[];
   /**
@@ -669,7 +877,7 @@ export type InboxFacts = {
   /** `Service.listMcp()`. */
   mcp?: readonly InboxMcpServer[];
   /** `state().environment.issues` — each carries its own `fix` sentence. */
-  environment?: readonly { kind: string; detail: string; fix: string }[];
+  environment?: readonly { kind: string; detail: string; fix: string; title?: string }[];
   /** The owner keys enrolled and removed (control-tower phase 148) — told in the bell for a week. */
   ownerKeys?: readonly { change: 'enrolled' | 'removed'; keyId: string; label: string; at: string; by: string }[];
   /**
@@ -729,6 +937,13 @@ export type InboxFacts = {
    * waits on the new build waits on a person.
    */
   restartUpdate?: InboxRestartUpdate | null;
+  /**
+   * The kept finished run trees past their age or byte budget, as the daily retention sweep last
+   * listed them (steady-console phase 7, N-61) — ONE item with one Prune, never a warning a day.
+   */
+  keptTrees?: readonly {
+    slug: string; runId: string; path: string; bytes: number | null; tooLarge: boolean; ageDays: number; why: string;
+  }[];
   /** `degradedState()`. */
   degraded?: { healthy?: boolean; recent?: readonly { kind: string; message: string; at?: string }[] };
   /**
@@ -845,9 +1060,14 @@ export type InboxSupervisorCard = {
   cap?: { ok?: false; cap: string; limit: number; count: number };
   /** The item an escalation was raised as (control-tower phase 136) — its row is the item's own. */
   item?: string;
-  /** An escalation's in-app press, when its verb has no CLI line (turn-by-turn phase 4). */
+  /** An escalation's in-app press, when its verb has a `POST` route (turn-by-turn phase 4; every one since steady-console phase 25, N-28). */
   action?: EscalationAction | null;
+  /** An escalation's link, when its verb is a read (steady-console phase 25, N-28): the page that answers it. */
+  link?: EscalationLink | null;
 };
+
+/** Where in the console a read verb answers: its words and the page's address. */
+export type EscalationLink = { label: string; href: string };
 
 /** An escalation's in-app press: its label, and the route with the body it needs. */
 export type EscalationAction = { label: string; method: 'POST'; endpoint: string; body?: Record<string, unknown> };
@@ -939,11 +1159,21 @@ export type InboxGit = {
   parked?: boolean;
   /** A mirror run's mounted repositories, root-relative. */
   mounts?: readonly string[];
+  /**
+   * The run's phases in flight (`PHASE_IN_FLIGHT`) — while there are any, a
+   * change of its isolation is refused (`lockedSettingRefusals`), so a card
+   * offers no Serialize for it (steady-console phase 10, #574).
+   */
+  inFlight?: readonly number[];
   /** `RunGitView.radar`, worst first. Only `conflicted` pairs raise anything. */
   radar?: readonly {
     a: string; b: string; state: string; files?: readonly string[];
     /** The clash zones this pair touches, from the repository radar (phase 7). */
     zones?: readonly string[];
+    /** Which conflicting files each side changed since it left `base` (`RadarPair.own`, #574). */
+    own?: { readonly a: readonly string[]; readonly b: readonly string[] };
+    /** The ref `own` was measured from. */
+    base?: string;
   }[];
 };
 
@@ -959,6 +1189,9 @@ export type InboxSession = {
   /** Presence */
   presence?: string;
   cwd?: string;
+  /** Which terminal, as the hook reported it — what a person looks for (N-25). */
+  tty?: string;
+  pid?: number;
   /** The session is stopped waiting on a person — see `SessionRecord.waiting`. */
   waiting?: { since?: string; kind?: string; note?: string } | null;
   plan?: { slug?: string; phase?: number; strong?: boolean };
@@ -1004,6 +1237,18 @@ function stableSince(...candidates: (string | number | null | undefined)[]): str
  * `flag: undefined`. Flipping the contract to "always name the gate" is a
  * one-line change here rather than eleven call sites.
  */
+/** A phase's red §Verification lines, each once, at most three — what its red errand offers to waive. */
+export const WAIVE_LINES_MAX = 3;
+export function redLinesOf(record: InboxRunPhase | undefined): string[] {
+  const out: string[] = [];
+  for (const line of record?.verify?.ran ?? []) {
+    if (line.ok || !line.command || out.includes(line.command)) continue;
+    out.push(line.command);
+    if (out.length === WAIVE_LINES_MAX) break;
+  }
+  return out;
+}
+
 /** The halt family of an errand's situation, for its row (control-tower phase 17). */
 function familyOf(situation: string | undefined): { category?: { word: HaltCategory; label: string } } {
   const word = categoryOfSituation(situation);
@@ -1055,10 +1300,14 @@ const ROW_ID = ':id';
  * act happens somewhere the console cannot reach (a foreign terminal, a
  * conflict left for when the branches meet).
  */
-function ackOption(id: string, label: string, consequence: string): TurnOption {
+function ackOption(id: string, label: string, consequence: string, recommended = false): TurnOption {
   // `answer` names the option (turn-by-turn phase 5): the ack route keeps a
   // settled record for it, so the item moves to Done rather than standing.
-  return { id, label, consequence, verb: { method: 'POST', endpoint: '/api/inbox/ack', body: { id: ROW_ID, answer: id } } };
+  return {
+    id, label, consequence,
+    ...(recommended ? { recommended: true } : {}),
+    verb: { method: 'POST', endpoint: '/api/inbox/ack', body: { id: ROW_ID, answer: id } },
+  };
 }
 
 /** The flag an action needs, from its option's word. */
@@ -1098,17 +1347,28 @@ function optionOfAction(action: InboxAction, consequence: string, recommended = 
  * unparseable the ack stands — "I could not compare" and "it is stale" are
  * different facts, and treating the first as the second would silently re-ask
  * every clockless item on every poll.
+ *
+ * Two more ways an ack stops being one (steady-console phase 10, #532): its
+ * `fingerprint` differs from the item's — the conflict it answered changed —
+ * and its item was absent for `ACK_ABSENT_GRACE_MS` or longer (`absentSince`),
+ * which a prune that did not run in between would otherwise have missed. An
+ * ack with no fingerprint (written before there were any) stands.
  */
 function ackFor(
   acks: Readonly<Record<string, InboxAck>> | undefined,
   id: string,
   since: string,
+  fingerprint?: string,
+  now?: number,
 ): InboxAck | undefined {
   const ack = acks?.[id];
   if (!ack || typeof ack.at !== 'string') return undefined;
   const ackAt = Date.parse(ack.at);
   const sinceAt = Date.parse(since);
   if (Number.isFinite(ackAt) && Number.isFinite(sinceAt) && ackAt < sinceAt) return undefined;
+  if (fingerprint && ack.fingerprint && ack.fingerprint !== fingerprint) return undefined;
+  const absent = Date.parse(ack.absentSince ?? '');
+  if (now !== undefined && Number.isFinite(absent) && now - absent >= ACK_ABSENT_GRACE_MS) return undefined;
   return ack.by ? { at: ack.at, by: ack.by } : { at: ack.at };
 }
 
@@ -1159,7 +1419,8 @@ function errandStep(errand: InboxErrand, phase: number | null | undefined, planP
 function errandsOf(run: InboxRun): InboxErrand[] {
   const phased = Object.entries(run.recoveries ?? {})
     // An act not due yet is the ledger's *Coming up* row, never a needs-you errand (phase 121).
-    .filter(([key, slot]) => slot?.errand && !slot.errand.upcoming && /^\d+$/.test(key))
+    // One predicate with the run index, which picks the runs this build is handed by it.
+    .filter(([key, slot]) => isDueErrand(key, slot))
     .map(([, slot]) => slot!.errand!)
     .sort((a, b) => a.phase - b.phase);
   return [...phased, ...(run.errand ? [run.errand] : [])];
@@ -1207,7 +1468,12 @@ function errandDrafts(facts: InboxFacts): Draft[] {
     // sat invisible for sixteen hours while its run drove on around it.
     // Run-LEVEL errands stay stopped-only: a wall with no phase to hang it on
     // is a claim about the whole run, and the run is visibly alive.
-    const errands = errandsOf(run).filter((errand) => !live || positivePhase(errand.phase) != null);
+    // A phase parked on git configuration its session planted has its own item
+    // (`treeConfigDrafts`, #460): the healer's generic errand for the same stop
+    // is not raised beside it — one item per cause.
+    const errands = errandsOf(run)
+      .filter((errand) => !live || positivePhase(errand.phase) != null)
+      .filter((errand) => !plantedConfigOf(run, positivePhase(errand.phase) ?? positivePhase(run.halt?.phase)));
     const mcpParked = run.halt?.kind === 'mcp-preflight';
 
     for (const errand of errands) {
@@ -1225,8 +1491,9 @@ function errandDrafts(facts: InboxFacts): Draft[] {
       // answered by ANY verdict, a qa-failed one by pass/waived.
       if (id === 'qa-pending' || id === 'qa-failed') {
         const verdict = qaVerdictOf(run.slug, phase ?? undefined);
+        // Answered by a verdict GIVEN (#570) — `-` and `none` are a review owed.
         const answered = id === 'qa-pending'
-          ? verdict != null && verdict !== 'pending'
+          ? qaVerdictGiven(verdict)
           : verdict === 'pass' || verdict === 'waived';
         if (answered) continue;
       }
@@ -1366,6 +1633,21 @@ function errandDrafts(facts: InboxFacts): Draft[] {
             // which Recover refuses; Continue without these servers on an MCP
             // park; Recover & continue on any other stop.
             : options.map(actionOfOption)),
+          // A red verification offers *Waive this line* on each red line, at
+          // most three (steady-console phase 26): the owner's word that a red
+          // is not the phase's, recorded as today — a ruling and the run's
+          // waiver — and never a manifest's or a delegation's (an `override`).
+          ...(errand.situation === 'verify-red' && phase != null && !identity
+            ? redLinesOf(run.phases?.[String(phase)]).map((command) => ({
+              verb: 'verify-waive',
+              label: `Waive this line: ${command.length > 60 ? `${command.slice(0, 59)}…` : command}`,
+              endpoint: runVerb(run.slug, 'verify-waive'),
+              method: 'POST' as const,
+              body: { phase, line: command, ...(run.id ? { expectRunId: run.id } : {}) },
+              says: { field: 'reason', label: 'Why is this red not the phase\'s? It is recorded as a ruling.', placeholder: 'what makes this red another\'s' },
+              ...gatedBy('run', flags.allowRun),
+            }))
+            : []),
           // An identity park offers its two options and nothing else.
           ...(live || identity ? [] : [dismissAction(run)]),
         ],
@@ -1391,6 +1673,8 @@ function errandDrafts(facts: InboxFacts): Draft[] {
     // Measured live: two closed, complete plans were contributing 2 of a
     // console's 16 `needs-you` rows, months after anyone cared.
     if (closedPlans.has(run.slug)) continue;
+    // A stop on a planted git configuration is its own item's (#460).
+    if (plantedConfigOf(run, positivePhase(run.halt?.phase ?? run.activePhase))) continue;
     // Armed auto-recovery normally DOES own the stop, and saying so here too
     // would be asking twice — that is what this guard is for, and it stays.
     //
@@ -1673,6 +1957,8 @@ function sessionAskDrafts(facts: InboxFacts): Draft[] {
       const lane = session.kind === 'autopilot' && session.plan?.slug && phase != null
         ? { slug: session.plan.slug, phase }
         : null;
+      // Which terminal, by the names the machine gives it — a person may have many open (N-25).
+      const terminal = [session.tty, session.pid ? `pid ${session.pid}` : ''].filter(Boolean).join(', ');
       return {
         kind: 'session-ask' as const,
         severity: (permission ? 'urgent' : 'needs-you') as InboxSeverity,
@@ -1682,7 +1968,7 @@ function sessionAskDrafts(facts: InboxFacts): Draft[] {
           || `A Claude session working ${where} is stopped until you answer it.`,
         how: lane
           ? 'Answer it here — your words reach the lane’s session as an instruction for the rest of the phase.'
-          : 'Go to the terminal it is running in and answer the prompt — the console cannot answer for it.',
+          : `Go to the terminal it is running in${terminal ? ` (${terminal})` : ''} and answer the prompt — the console cannot answer for it.`,
         since: stableSince(session.waiting?.since),
         href: toHash(routeFor('session-ask')),
         // Its ways on (turn-by-turn phase 4): a lane is answered from here,
@@ -1828,6 +2114,31 @@ function qaRowActions(slug: string, phase: number, failed: boolean, mode: string
   ];
 }
 
+/** The errands a phase's manual gate parks a run on — each the gate's own ask, folded into its item (N-27). */
+const GATE_ERRANDS: ReadonlySet<string> = new Set(['gated-manual', 'blocked-declared:gate']);
+
+/**
+ * Is a session of this phase live (steady-console phase 25, N-27)? Its run's
+ * record says it is working or verifying, or the session registry holds a
+ * live session on it. A QA verdict is owed only once neither holds.
+ */
+function phaseSessionLive(facts: InboxFacts, slug: string, phase: number): boolean {
+  for (const run of facts.runs ?? []) {
+    if (run.slug !== slug) continue;
+    const status = run.phases?.[String(phase)]?.status;
+    if (status === 'running' || status === 'verifying') return true;
+  }
+  return (facts.sessions ?? []).some((session) => session.presence === 'live'
+    && session.plan?.slug === slug && positivePhase(session.plan?.phase) === phase);
+}
+
+/** What a gate item says of the live grants that reach it: who may approve it, and until when. */
+function delegatedTo(grants: readonly InboxDelegation[] | undefined, phase: number, gateCheck: string | undefined): string {
+  const reaching = delegationsReaching(grants, phase, gateCheck);
+  if (!reaching.length) return '';
+  return ` A delegation stands: ${reaching.map((grant) => `${grant.delegate} may approve it until ${grant.expires} (delegation ${grant.id})`).join('; ')}.`;
+}
+
 function planDrafts(facts: InboxFacts): Draft[] {
   const out: Draft[] = [];
   const flags = facts.flags ?? {};
@@ -1894,8 +2205,8 @@ function planDrafts(facts: InboxFacts): Draft[] {
           title: `${plan.slug} phase ${phase.phase} — gate needs a person`,
           need: phase.gate.detail || `The gate on phase ${phase.phase} is not clear (${phase.gate.kind ?? 'none'}).`,
           how: phase.gateCheck
-            ? `Do what the gate asks — \`${phase.gateCheck}\` — then approve it on the phase page.`
-            : 'Do what the gate asks, then approve it on the phase page under Gate.',
+            ? `Do what the gate asks — \`${phase.gateCheck}\` — then approve it on the phase page.${delegatedTo(plan.delegations, phase.phase, phase.gateCheck)}`
+            : `Do what the gate asks, then approve it on the phase page under Gate.${delegatedTo(plan.delegations, phase.phase, phase.gateCheck)}`,
           humanStep: humanStepView({
             kind: HUMAN_STEP_FOLDS.gate, fold: 'gate', title: `Clear the gate on ${plan.slug} phase ${phase.phase}`,
             lines: [phase.gate.detail, phase.gateCheck ? `What it checks: ${phase.gateCheck}` : null],
@@ -1920,7 +2231,11 @@ function planDrafts(facts: InboxFacts): Draft[] {
               // `gate-status.md` is read months later by someone reconstructing
               // why a phase was allowed to board. One line of evidence is the
               // difference between a record and a rubber stamp.
-              says: { field: 'note', label: 'Evidence (optional)', placeholder: 'what you checked' },
+              // Kept whole (#568): paragraphs, up to the one limit, never cut.
+              says: {
+                field: 'note', label: 'Evidence (optional)', placeholder: 'what you checked',
+                multiline: true, max: facts.gateNoteMax ?? GATES_ENV_FALLBACK.noteMax,
+              },
               ...gatedBy('writes', flags.allowWrites),
             },
           ],
@@ -1943,7 +2258,11 @@ function planDrafts(facts: InboxFacts): Draft[] {
         // A pending verdict additionally asks only when the work it covers is
         // FINISHED — a pending row on a phase nobody has started is the table's
         // resting state, not an ask.
-        const pending = row.result === 'pending' && gates && stateOf.get(row.phase) === 'done';
+        // …and only once the session that finished it has ENDED (steady-console
+        // phase 25, N-27): the board reads `done` from the handoff while that
+        // session still closes out, and its QA round may be the next thing it does.
+        const pending = row.result === 'pending' && gates && stateOf.get(row.phase) === 'done'
+          && !phaseSessionLive(facts, plan.slug, row.phase);
         if (!failed && !pending) continue;
         const qaActions = qaRowActions(plan.slug, row.phase, failed, mode, flags);
         // Its options (turn-by-turn phase 4): the three verdict roads, the
@@ -2048,7 +2367,7 @@ function planDrafts(facts: InboxFacts): Draft[] {
  * login, which `auth` above already speaks for. Raising both is one fact with
  * two ids and two acks.
  */
-function signInDrafts(facts: InboxFacts): Draft[] {
+function signInDrafts(facts: InboxFacts, now: number): Draft[] {
   const out: Draft[] = [];
   const flags = facts.flags ?? {};
   const queue = facts.queue ?? {};
@@ -2088,43 +2407,131 @@ function signInDrafts(facts: InboxFacts): Draft[] {
     });
   }
 
+  // One row per account AND cause (steady-console phase 27, #546, Rule 7): signed out, its login
+  // ended, or its login ending — the last only while a run needs the account. None for one marked
+  // not used, none for a login nobody read (Rule 1); the row leaves by itself when the cause goes.
   for (const account of facts.accounts ?? []) {
     if (account.builtIn) continue;
-    if (account.authState !== 'expired' && account.authState !== 'signed-out') continue;
     const name = account.name || account.email || account.id;
-    out.push({
-      kind: 'sign-in',
-      severity: 'needs-you',
-      subject: account.id,
-      title: `${name} is ${account.authState === 'expired' ? 'expired' : 'signed out'}`,
-      need: 'A signed-in account — a run pinned to this one cannot spawn a session.',
-      how: 'Sign it in from Settings ▸ Accounts; the console opens the login in its own config directory.',
-      humanStep: humanStepView({
-        kind: HUMAN_STEP_FOLDS['sign-in'], fold: 'sign-in', title: `Sign ${name} in`, where: 'host',
-        lines: ['A run pinned to this account cannot spawn a session until it is signed in again.'],
-      }),
-      since: '',
-      href: toHash(routeFor('limits')),
-      actions: [
-        {
-          verb: 'login',
-          label: 'Sign this account in',
-          endpoint: '/api/accounts/login',
-          method: 'POST',
-          body: { accountId: account.id },
-          ...gatedBy('accounts', flags.allowAccounts),
-        },
-        {
-          verb: 'recheck',
-          label: 'Check again',
-          endpoint: '/api/accounts/refresh',
-          method: 'POST',
-          body: { accountId: account.id },
-        },
-      ],
-    });
+    // Unknown need is Now, as before the need was computed; only a known `none` waits.
+    const live = account.need !== 'none';
+    for (const cause of accountCauses(account, { now })) {
+      if (cause.kind !== 'sign-in') continue;
+      if (cause.cause === 'login-ending' && !live) continue;
+      out.push({
+        kind: 'sign-in',
+        severity: live ? 'needs-you' : 'fyi',
+        subject: `${account.id}:${cause.cause}`,
+        title: `${name} ${cause.words}`,
+        need: live
+          ? 'A signed-in account — a run that pays with it or names it in its pool cannot start a session on it.'
+          : 'A signed-in account before the next run that names it — no live run needs it now.',
+        how: 'Sign it in again from Settings ▸ Accounts — the console opens the login in its own config directory — or mark it not used here.',
+        humanStep: humanStepView({
+          kind: HUMAN_STEP_FOLDS['sign-in'], fold: 'sign-in', title: `Sign ${name} in again`, where: 'host',
+          ...(live ? {} : { state: 'upcoming' }),
+          lines: [cause.cause === 'login-ending'
+            ? 'Only a new sign-in moves a login’s end; the run that needs it stops when it ends.'
+            : 'A run that pays with this account cannot start a session on it until it is signed in again.'],
+        }),
+        since: '',
+        href: toHash(routeFor('limits')),
+        actions: [
+          {
+            verb: 'login',
+            label: 'Sign this account in',
+            endpoint: '/api/accounts/login',
+            method: 'POST',
+            body: { accountId: account.id },
+            ...gatedBy('accounts', flags.allowAccounts),
+          },
+          {
+            verb: 'recheck',
+            label: 'Check again',
+            endpoint: '/api/accounts/refresh',
+            method: 'POST',
+            body: { accountId: account.id },
+          },
+          notUsedAction(account.id, flags.allowAccounts),
+        ],
+      });
+    }
   }
 
+  return out;
+}
+
+/** *Not used here* (steady-console phase 27, N-26) as an item's press: the account's rows stop. */
+function notUsedAction(id: string, allowAccounts: boolean | undefined): InboxAction {
+  return {
+    verb: 'not-used',
+    label: 'Not used here',
+    endpoint: `/api/accounts/${encodeURIComponent(id)}/not-used`,
+    method: 'POST',
+    body: { notUsed: true },
+    ...gatedBy('accounts', allowAccounts),
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * account
+ * ------------------------------------------------------------------ */
+
+/**
+ * An account the breaker retired or quarantined (steady-console phase 27, #546): one row per account
+ * and cause while it stands, its verbs the row's — Probe entitlement, Clear retired, Not used here.
+ * In Now when a live or waiting run needs the account, under Coming up when none does; none for an
+ * account marked not used. The machine login is an account like any other here.
+ */
+function accountDrafts(facts: InboxFacts, now: number): Draft[] {
+  const out: Draft[] = [];
+  const flags = facts.flags ?? {};
+  for (const account of facts.accounts ?? []) {
+    const name = account.name || account.email || account.id;
+    // Unknown need is Now, as before the need was computed; only a known `none` waits.
+    const live = account.need !== 'none';
+    for (const cause of accountCauses(account, { now })) {
+      if (cause.kind !== 'account') continue;
+      const reason = account.entitlement?.quarantine?.reason ?? account.entitlement?.reason;
+      out.push({
+        kind: 'account',
+        severity: live ? 'needs-you' : 'fyi',
+        subject: `${account.id}:${cause.cause}`,
+        title: `${name} ${cause.words}`,
+        need: live
+          ? 'An account a run can spend — a run that pays with it or names it in its pool cannot use it while it stands.'
+          : 'An account a run can spend before the next run that names it — no live run needs it now.',
+        how: cause.cause === 'quarantined'
+          ? 'Probe its entitlement once the credential is fixed, or clear it if you know it works; or mark it not used here.'
+          : 'Probe its entitlement to ask the API again, or clear the retirement if you know better; or mark it not used here.',
+        humanStep: humanStepView({
+          kind: HUMAN_STEP_FOLDS.account, fold: 'account', where: 'host',
+          title: cause.cause === 'quarantined' ? `Check ${name}’s credential` : `Decide what ${name} is for`,
+          ...(live ? {} : { state: 'upcoming' }),
+          lines: reason ? [`The breaker’s words: ${reason}`] : [],
+        }),
+        since: '',
+        href: toHash(routeFor('limits')),
+        actions: [
+          {
+            verb: 'probe',
+            label: 'Probe entitlement',
+            endpoint: `/api/accounts/${encodeURIComponent(account.id)}/probe-entitlement`,
+            method: 'POST',
+            ...gatedBy('accounts', flags.allowAccounts),
+          },
+          {
+            verb: 'clear-retired',
+            label: 'Clear retired',
+            endpoint: `/api/accounts/${encodeURIComponent(account.id)}/clear-retired`,
+            method: 'POST',
+            ...gatedBy('accounts', flags.allowAccounts),
+          },
+          notUsedAction(account.id, flags.allowAccounts),
+        ],
+      });
+    }
+  }
   return out;
 }
 
@@ -2152,13 +2559,17 @@ function mcpDrafts(facts: InboxFacts): Draft[] {
 
   for (const server of facts.mcp ?? []) {
     if (!server.enabled) continue;
+    // A person said this console does not use it (steady-console phase 27, N-26).
+    if (server.notUsed) continue;
     const unconfigured = Boolean(server.needsConfig?.length);
     if (!blocksBoarding(server.status) && !unconfigured) continue;
     const label = server.label || server.id;
+    // Under Coming up while no live or waiting run's plan names it (#546); unknown need is now.
+    const upcoming = server.need === 'none' && !parked.length;
 
     out.push({
       kind: 'mcp-auth',
-      severity: parked.length ? 'urgent' : 'needs-you',
+      severity: parked.length ? 'urgent' : upcoming ? 'fyi' : 'needs-you',
       subject: server.id,
       title: unconfigured
         ? `${label} is not finished being registered`
@@ -2171,6 +2582,7 @@ function mcpDrafts(facts: InboxFacts): Draft[] {
         : 'Sign it in from the MCP servers page, then re-check it. Or let the parked run continue without it.',
       humanStep: humanStepView({
         kind: HUMAN_STEP_FOLDS['mcp-auth'], fold: 'mcp-auth', where: 'host',
+        ...(upcoming ? { state: 'upcoming' } : {}),
         title: unconfigured ? `Finish registering ${label}` : `Sign ${label} in`,
         lines: [unconfigured ? `It needs values for ${server.needsConfig!.join(', ')}.` : server.issue],
       }),
@@ -2230,6 +2642,119 @@ function mcpDrafts(facts: InboxFacts): Draft[] {
  * the scheduler already owns that wait; putting it in the inbox would ask a
  * person to break something that is working.
  */
+/**
+ * The planted entries a phase of `run` is parked on (#460) — or null. Only a
+ * PARKED record counts: a phase that boarded again (any door's reset clears
+ * the field) owes nothing.
+ */
+function plantedConfigOf(run: InboxRun, phase: number | null | undefined): NonNullable<InboxRunPhase['plantedConfig']> | null {
+  if (phase == null) return null;
+  const record = run.phases?.[String(phase)];
+  return record?.status === 'parked' && record.plantedConfig?.length ? record.plantedConfig : null;
+}
+
+/** The run verb a planted-config item presses — `tree-config {phase, act}`. */
+function treeConfigAction(
+  run: InboxRun, phase: number, act: 'remove' | 'confirm', flags: InboxFacts['flags'],
+): InboxAction {
+  return {
+    verb: `tree-config-${act}`,
+    label: act === 'remove' ? 'Remove it and retry' : 'It is mine — retry',
+    endpoint: runVerb(run.slug, 'tree-config'),
+    method: 'POST',
+    body: { phase, act },
+    ...gatedBy('run', flags?.allowRun),
+  };
+}
+
+/**
+ * A phase parked because its session planted git configuration the console
+ * will not run (steady-console phase 22, #460): ONE item per phase, naming
+ * each entry's key, value and tree, with the two presses that board it again —
+ * *Remove it and retry* (the entry unset from the file it stands in, read back
+ * absent) and *It is mine — retry* (kept; the next attempt's baseline holds it).
+ * The halt used to be a journal line and nothing else: the phase read
+ * `running` and Your turn held no item, for 26 and 41 minutes.
+ */
+function treeConfigDrafts(facts: InboxFacts): Draft[] {
+  const out: Draft[] = [];
+  const flags = facts.flags ?? {};
+  for (const run of facts.runs ?? []) {
+    if (run.resolved || run.status === 'finished') continue;
+    for (const record of Object.values(run.phases ?? {})) {
+      const phase = positivePhase(record?.phase);
+      const planted = plantedConfigOf(run, phase);
+      if (phase == null || !planted) continue;
+      const keys = [...new Set(planted.map((p) => p.key))];
+      const named = planted.map((p) => `\`${p.key}\` = \`${p.value.slice(0, 120)}\` in ${p.tree} (${p.file})`);
+      out.push({
+        kind: 'errand',
+        severity: 'needs-you',
+        subject: 'run-tree-config',
+        slug: run.slug,
+        phase,
+        runId: run.id,
+        title: `Phase ${phase}'s session planted \`${keys[0]}\`${keys.length > 1 ? ` and ${keys.length - 1} more` : ''}`.slice(0, 80),
+        need: `Your word on git configuration the session wrote and the console will not run under: ${named.join('; ')}.`,
+        how: 'Remove it and retry unsets it from the file it stands in and boards the phase again; '
+          + 'It is mine — retry keeps it, and the next attempt is not stopped for it.',
+        since: stableSince(run.halt?.at, run.updatedAt),
+        href: phaseHref(run.slug, phase),
+        actions: [
+          treeConfigAction(run, phase, 'remove', flags),
+          treeConfigAction(run, phase, 'confirm', flags),
+        ],
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * A phase halted `run-tree-locked` over an index.lock a person may move aside
+ * (steady-console phase 45, #682): nothing holds it and it is older than this
+ * console's boot. ONE item per phase, naming each lock, with the press that
+ * renames it beside itself and boards the phase again (`tree-lock {phase}`).
+ * A lock that fails either test is not offered: whether a person's git is
+ * between writes is theirs to say, and the halt's own sentence says what to do.
+ */
+function treeLockDrafts(facts: InboxFacts): Draft[] {
+  const out: Draft[] = [];
+  const flags = facts.flags ?? {};
+  for (const run of facts.runs ?? []) {
+    if (run.resolved || run.status === 'finished') continue;
+    for (const record of Object.values(run.phases ?? {})) {
+      const phase = positivePhase(record?.phase);
+      if (phase == null || record?.halt?.kind !== 'run-tree-locked') continue;
+      const movable = (record.treeLocks ?? []).filter((lock) => lock.movable);
+      if (!movable.length) continue;
+      out.push({
+        kind: 'errand',
+        severity: 'needs-you',
+        subject: 'run-tree-locked',
+        slug: run.slug,
+        phase,
+        runId: run.id,
+        title: `Phase ${phase} is stopped on an index.lock nothing holds`.slice(0, 80),
+        need: `Your word on ${movable.map((lock) => `\`${lock.path}\` (since ${lock.mtime})`).join('; ')}: no process holds it, `
+          + "and it is older than this console's boot.",
+        how: 'Move it aside renames it beside itself — nothing is deleted — and boards the phase again.',
+        since: stableSince(undefined, run.updatedAt),
+        href: phaseHref(run.slug, phase),
+        actions: [{
+          verb: 'tree-lock',
+          label: 'Move it aside',
+          endpoint: runVerb(run.slug, 'tree-lock'),
+          method: 'POST',
+          body: { phase },
+          ...gatedBy('run', flags?.allowRun),
+        }],
+      });
+    }
+  }
+  return out;
+}
+
 function lockDrafts(facts: InboxFacts): Draft[] {
   const out: Draft[] = [];
   const flags = facts.flags ?? {};
@@ -2340,6 +2865,86 @@ function agoText(ms: number): string {
   return `${Math.round(hours / 24)} d`;
 }
 
+/** `slug:phase` (and `slug:phase:runId` when the entry names its run) of every live queue entry (#500). */
+function queuedPhases(queue: InboxQueue | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const entry of queue?.entries ?? []) {
+    if (!entry?.slug || entry.phase == null) continue;
+    out.add(entry.runId ? `${entry.slug}:${entry.phase}:${entry.runId}` : `${entry.slug}:${entry.phase}`);
+  }
+  return out;
+}
+
+/** Is this run's phase queued for admission — by its run when the entry names one, by its plan and phase when not? */
+function isQueued(queued: ReadonlySet<string>, slug: string, phase: number, runId?: string): boolean {
+  return queued.has(`${slug}:${phase}`) || (runId !== undefined && queued.has(`${slug}:${phase}:${runId}`));
+}
+
+/**
+ * What a kept lane stands on, in a person's words, and its fingerprint
+ * (steady-console phase 14, #475): each live job — pid, command, how long it
+ * has run — or the uncommitted paths. The fingerprint is the fact itself
+ * (each job's pid and start, the path count), so a *Keep waiting* stands
+ * until a job ends or the paths change.
+ */
+export function keptLaneFact(
+  keep: NonNullable<InboxRunPhase['keepsLane']>,
+  now: number,
+): { words: string; fingerprint: string } {
+  const jobs = keep.jobs ?? [];
+  const jobWords = jobs.slice(0, 3).map((job) => {
+    const started = Date.parse(job.startedAt ?? keep.at);
+    const age = Number.isFinite(started) ? `, running for ${agoText(now - started)}` : '';
+    return `pid ${job.pid} — ${job.command.slice(0, 120)}${age}`;
+  });
+  const more = jobs.length > 3 ? ` and ${jobs.length - 3} more` : '';
+  const parts = [
+    jobs.length ? `Its own job ${jobs.length === 1 ? 'is' : 'are'} still running: ${jobWords.join('; ')}${more}.` : '',
+    keep.paths ? `It left ${keep.paths} uncommitted path${keep.paths === 1 ? '' : 's'} of its own in the tree.` : '',
+    !jobs.length && !keep.paths ? `It keeps its lane (${keep.reason}) since ${keep.at}.` : '',
+  ].filter(Boolean);
+  const fact = [...jobs.map((job) => `${job.pid}@${job.startedAt ?? ''}`).sort(), `paths:${keep.paths}`].join(',');
+  return {
+    words: parts.join(' '),
+    fingerprint: createHash('sha256').update(fact).digest('hex').slice(0, 12),
+  };
+}
+
+/**
+ * The most overdue ref of one phase's watch (steady-console phase 18, #481) —
+ * the rotation the watch clock keeps (`dueFor`): the declaration's refs, else
+ * the record's, less the retired; a row due `ms` ago, or no row `ms` after the
+ * declaration. A refused row is never due again and a landed one is re-offered,
+ * not re-asked, so neither is overdue; a row with no clock is terminal.
+ */
+function overdueWatch(record: InboxRunPhase, now: number, ms: number): {
+  ref: string; since: number; checkedAt: string | null; state: string | null; others: number;
+} | null {
+  if (!watchEligible({ status: record.status ?? '', ...(record.landing ? { landing: record.landing } : {}) })) return null;
+  const declared = record.declared;
+  const named = declared?.watch?.length ? declared.watch : record.watch ?? [];
+  if (!named.length) return null;
+  const retired = new Set(record.watchRetired ?? []);
+  const rows = record.watchState?.refs ?? [];
+  const found: { ref: string; since: number; checkedAt: string | null; state: string | null }[] = [];
+  for (const target of pollableRefs([...named]).slice(0, MAX_WATCH_REFS)) {
+    if (retired.has(target.ref)) continue;
+    const row = rows.find((r) => r.ref === target.ref);
+    let since: number;
+    if (row) {
+      if (row.state === 'refused' || row.state === 'landed' || typeof row.nextDueAt !== 'number') continue;
+      since = row.nextDueAt;
+    } else {
+      since = Date.parse(declared?.at ?? '');
+    }
+    if (!Number.isFinite(since) || now - since < ms) continue;
+    found.push({ ref: target.ref, since, checkedAt: row?.checkedAt ?? null, state: row?.state ?? null });
+  }
+  if (!found.length) return null;
+  found.sort((a, b) => a.since - b.since);
+  return { ...found[0]!, others: found.length - 1 };
+}
+
 /**
  * The five ways something is nominally in flight and not moving.
  *
@@ -2365,6 +2970,11 @@ function stallDrafts(facts: InboxFacts, now: number): Draft[] {
     if (!Number.isFinite(started)) return null;
     return now - started >= ms ? started : null;
   };
+  // The phases with a live queue entry (steady-console phase 10, #500): the
+  // entry IS the resume — the phase is admitted the moment what it waits
+  // behind lets go, and the queue already says what that is — so a park whose
+  // clock passed while it queues is not overdue, and nothing failed to arm.
+  const queued = queuedPhases(facts.queue);
 
   for (const run of facts.runs ?? []) {
     if (run.resolved || run.status === 'finished') continue;
@@ -2388,10 +2998,18 @@ function stallDrafts(facts: InboxFacts, now: number): Draft[] {
       // suspicion stands down and this reads as any other silence.
       const converted = (facts.humanSteps ?? []).some((step) => step.birth === 'console'
         && step.slug === run.slug && step.phase === phase && step.runId === run.id);
-      const suspected = !converted && live && record.status === 'running' && record.stall?.signal === 'silent'
-        ? record.stall.suspectedStep : undefined;
-      const silentSince = live && record.status === 'running'
-        ? older(record.stall?.signal === 'silent' ? record.stall.since : record.liveness?.lastOutputAt,
+      // The runner's episode is the clock only while it is THIS attempt's and
+      // the lane has not spoken since it began (steady-console phase 23, N-14):
+      // an episode an earlier attempt left on the record, or one the lane's own
+      // output has outlived, is no silence — the row measures from the last
+      // output alone ("P22 silent for 8 h" while P22 ran again since 07:40Z).
+      const episode = record.stall?.signal === 'silent' && silentEpisodeHolds(record.stall.since, record.liveness) ? record.stall : null;
+      const suspected = !converted && live && record.status === 'running' && episode ? episode.suspectedStep : undefined;
+      // A lane held on a person's card is not silent (steady-console phase 15,
+      // N-37): the card itself is the ask, with its own row and its own clock.
+      const onPerson = record.liveness?.silence?.kind === 'awaiting-person';
+      const silentSince = live && record.status === 'running' && !onPerson
+        ? older(episode ? episode.since : record.liveness?.lastOutputAt,
           suspected ? 0 : after('session-silent'))
         : null;
       if (silentSince !== null && suspected) {
@@ -2550,7 +3168,8 @@ function stallDrafts(facts: InboxFacts, now: number): Draft[] {
 
       // 3. A park whose resume never fired. The waiting was fine; the ARMING
       //    is what failed, which is why the remedy is Recover and not patience.
-      const overdue = record.status === 'waiting'
+      //    A phase queued for admission was resumed — it waits its turn (#500).
+      const overdue = record.status === 'waiting' && !isQueued(queued, run.slug, phase, run.id)
         ? older(record.parkedUntil, after('park-overdue'))
         : null;
       if (overdue !== null) {
@@ -2578,40 +3197,176 @@ function stallDrafts(facts: InboxFacts, now: number): Draft[] {
         });
       }
 
-      // 5. A §Verification that will not finish — the runtime half of lint
-      //    F16, which warns at plan time about a check waiting on a clock the
-      //    session does not control. Runnable, unfinishable.
-      // Gated on the RUN being live, like `silent` and `queued-behind-lock`
-      // and unlike `park-overdue`: a halted run's record can still read
-      // `verifying` — that is what it was doing when it stopped — and a card
-      // saying a check has been running for three hours when nothing is
-      // running is an ask nobody can answer. A park, by contrast, belongs to a
-      // run that is legitimately not running.
-      const hanging = live && record.status === 'verifying'
-        ? older(record.verifyingSince, after('verify-hanging'))
-        : null;
-      if (hanging !== null) {
+      // 3b. A watch whose asking stopped (steady-console phase 18, #481): a ref
+      //     of a watch-eligible phase ten minutes past its row's `nextDueAt`,
+      //     or with no row ten minutes after the declaration that named it.
+      //     The wait may be fine; a ref nobody asks can land and wake nothing.
+      //     ONE item per phase, naming the most overdue ref and when it was
+      //     last asked; Check now asks every ref of the phase at once. A fleet
+      //     hold on the plan asks nothing by design, so nothing is overdue.
+      const stale = (facts.holdsPlan ? facts.holdsPlan(run.slug) : holdBinds(facts.fleetHold, run.slug)) ? null : overdueWatch(record, now, after('watch-overdue'));
+      if (stale) {
+        const more = stale.others ? ` (and ${stale.others} more of its refs)` : '';
         out.push({
           kind: 'stall',
-          severity: STALL_META['verify-hanging'].severity,
-          subject: 'verify-hanging',
+          severity: STALL_META['watch-overdue'].severity,
+          subject: 'watch-overdue',
           ...common,
-          title: `${run.slug} phase ${phase} — verifying for ${agoText(now - hanging)}`,
-          need: 'A §Verification command has been running for longer than any check should take. '
-            + 'Usually one that waits on an external clock — a `gh run watch`, a `--watch` flag, a long sleep.',
-          how: 'Stop this lane, then split the wait out of §Verification behind a Gate-check so the phase '
-            + 'can finish and the wait can be declared (F16 warns about this at plan time).',
-          since: new Date(hanging).toISOString(),
+          // The ref in words, never its scheme (`proofWords`): a card a
+          // person reads says what is waited for, not `cmd:…`.
+          title: `${run.slug} phase ${phase} — a check of what it waits for is ${agoText(now - stale.since)} overdue`,
+          need: `It waits until ${proofWords(stale.ref)}. `
+            + (stale.checkedAt
+              ? `The console last checked at ${instantWords(stale.checkedAt) ?? stale.checkedAt} (it read `
+                + `${stale.state ?? 'nothing'}) and was due to check again ${agoText(now - stale.since)} ago${more}.`
+              : `It was declared ${agoText(now - stale.since)} ago and the console has not checked it yet${more}.`)
+            + ' Until something checks, a landing wakes nothing.',
+          how: 'Check now asks every ref this phase waits on and resumes it on a landing. If the item comes back, '
+            + 'the console\'s watch clock has stopped — restart the console.',
+          since: new Date(stale.since).toISOString(),
           actions: [
             {
-              verb: 'stop',
-              label: `Stop phase ${phase}`,
-              endpoint: runVerb(run.slug, 'stop'),
+              verb: 'recheck',
+              label: 'Check now',
+              endpoint: runVerb(run.slug, 'recheck'),
               method: 'POST',
               body: { phase },
               ...gatedBy('run', flags.allowRun),
             },
           ],
+        });
+      }
+
+      // 4. A kept lane past its holder's wait budget (steady-console phase 14,
+      //    #475). The keep holds every sibling off its tree for as long as its
+      //    fact stands — the phase's own job still running, or its uncommitted
+      //    paths — and once the budget that bounds the phase's wait has ended,
+      //    nothing bounds the keep. ONE item per keep, raised at once; Keep
+      //    waiting settles it until the fact changes (its fingerprint), and
+      //    Release the lane lets the siblings board (the lane verb `unkeep`).
+      const keep = record.keepsLane;
+      const budgetEnd = keep && (KEEPER_STATUSES as readonly string[]).includes(record.status ?? '')
+        ? waitBudgetEndOf(record as Parameters<typeof waitBudgetEndOf>[0])
+        : null;
+      if (keep && budgetEnd !== null && now - budgetEnd >= after('lane-kept-overdue')) {
+        const fact = keptLaneFact(keep, now);
+        const release: InboxAction = {
+          verb: 'unkeep',
+          label: 'Release the lane',
+          endpoint: '/api/lane/unkeep',
+          method: 'POST',
+          body: { slug: run.slug, phase },
+          ...gatedBy('run', flags.allowRun),
+        };
+        out.push({
+          kind: 'stall',
+          severity: STALL_META['lane-kept-overdue'].severity,
+          subject: 'lane-kept-overdue',
+          ...common,
+          title: `${run.slug} phase ${phase} keeps its lane past its wait budget`,
+          need: `${fact.words} Its wait budget ended ${agoText(now - budgetEnd)} ago, and the keep still holds `
+            + `every sibling of this run off ${keep.tree ? keep.tree : 'its tree'}.`,
+          how: 'Keep waiting if that is still the phase\'s own work and worth the wait — this is asked again only '
+            + 'when it changes. Release the lane to let the siblings board in the tree now; the phase itself '
+            + 'waits on as before.',
+          since: new Date(budgetEnd).toISOString(),
+          fingerprint: fact.fingerprint,
+          actions: [release],
+          options: [
+            ackOption('keep-waiting', 'Keep waiting',
+              'Nothing moves: the keep stands and its siblings wait. Asked again when the job ends, or the paths change.'),
+            optionOfAction(release,
+              'The keep goes: the siblings board in the tree on the next pass, and the phase waits on its own clock as before.'),
+          ],
+        });
+      }
+
+      // 5. A verdict's §Verification command running long (steady-console
+      //    phase 18, #476) — read from the lane entry, on the COMMAND's own
+      //    clock against its OWN limit: a seat it waited for is not time it
+      //    ran, and a suite the plan gave 90 minutes is not hanging at 15.
+      //    Only the verdict's pass, and only once the command's process is
+      //    up: a baseline, a wrap-up gate and a queued line end on their own
+      //    clocks and decide nothing a person can change. News (`fyi`) first;
+      //    a person's only once the limit has passed and the console's own
+      //    cut is overdue, with `since` at the limit's end, so an earlier
+      //    *Leave it running* does not hide it. Where the command waits on a
+      //    clock outside this machine it is the runtime half of lint F16.
+      // Gated on the RUN being live, like `silent` and `queued-behind-lock`:
+      // a halted run's record can still read `verifying` — that is what it
+      // was doing when it stopped — and nothing is running then.
+      const lane = live && record.status === 'verifying' ? run.verifying?.[String(phase)] : undefined;
+      const hang = lane ? verifyHangOf(lane, now) : null;
+      if (lane && hang) {
+        const command = lane.command.length > 80 ? `${lane.command.slice(0, 79)}…` : lane.command;
+        const limit = hang.limitMs != null ? limitText(hang.limitMs) : null;
+        const cancel: InboxAction = {
+          verb: 'stop',
+          label: 'Cancel this verification',
+          endpoint: runVerb(run.slug, 'stop'),
+          method: 'POST',
+          body: { phase },
+          ...gatedBy('run', flags.allowRun),
+        };
+        const source = lane.limitSource ? LIMIT_SOURCE_WORDS[lane.limitSource] : null;
+        const ran = `\`${command}\` (pid ${lane.pid}) has run ${agoText(hang.ranMs)}`;
+        const of = limit ? ` — its limit is ${limit}${source ? `, ${source}` : ''}` : '';
+        const waits = lane.externalWait
+          ? ` It waits on a clock outside this machine (${lane.externalWait}), which no limit makes shorter.`
+          : ' It is a command on this machine.';
+        const overdue = hang.severity === 'needs-you'
+          ? ` Its limit ended ${agoText(now - hang.since)} ago, and the console's own cut has not ended it.`
+          : '';
+        out.push({
+          kind: 'stall',
+          severity: hang.severity,
+          subject: 'verify-hanging',
+          ...common,
+          title: hang.severity === 'needs-you'
+            ? `${run.slug} phase ${phase} — a verification command is past its ${limit ?? 'limit'}`
+            : `${run.slug} phase ${phase} — a verification command has run ${agoText(hang.ranMs)}`,
+          need: `${ran}${of}.${waits}${overdue}`,
+          how: lane.externalWait
+            ? 'Cancel this verification, then split the wait out of §Verification behind a Gate-check so the '
+              + 'phase can finish and the wait can be declared (F16 warns about this at plan time).'
+            : 'Leave it running if it is a slow suite: the console cuts it at its limit and says so. Cancel this '
+              + 'verification to end it now — the phase parks unverified, not red and not charged, and Re-check '
+              + 'runs it again.',
+          since: new Date(hang.since).toISOString(),
+          actions: [cancel],
+          options: [
+            ackOption('leave-running', 'Leave it running',
+              'Nothing moves: the command runs on, and the console still cuts it at its limit. Asked again for '
+                + 'its next command, or once its limit has passed.'),
+            optionOfAction(cancel,
+              'The command is ended through the kill ladder, and the phase parks unverified — not red, not '
+                + 'charged. Re-check runs its §Verification again.'),
+          ],
+        });
+      }
+
+      // 5b. A plan lint the engine killed at its limit (steady-console phase
+      //     48, #685). The phase's verification passed and it waits on the
+      //     post-finish lint, which the console asks once more when the
+      //     machine's load falls under the guard. News, raised at once: the
+      //     retry is the console's own, and this item is what keeps the wait
+      //     from being a bare `verifying`. Gated on the live run, as above.
+      const held = live && record.status === 'verifying' ? record.lintHeld : undefined;
+      if (held) {
+        const ran = held.ms != null ? `${Math.round(held.ms / 1000)} s` : 'its limit';
+        out.push({
+          kind: 'stall',
+          severity: STALL_META['lint-unfinished'].severity,
+          subject: 'lint-unfinished',
+          ...common,
+          title: `${run.slug} phase ${phase} — the plan lint could not finish in ${ran} at load ${held.load}`,
+          need: `Its verification passed. The plan lint (\`validate.sh ${run.slug}\`) was cut at the engine's ceiling, `
+            + `which grows with the load — ${held.load} on ${held.cores} cores — and the phase reads verifying until it answers.`,
+          how: 'Nothing to do: the console asks the lint once more when the machine\'s load falls under the guard, and the '
+            + 'phase finishes on that answer — or, cut again, finishes unlinted and says so. A lighter machine brings the '
+            + 'retry sooner.',
+          since: held.at,
+          actions: [],
         });
       }
     }
@@ -2974,7 +3729,7 @@ function healthDrafts(facts: InboxFacts): Draft[] {
       kind: 'health',
       severity: 'needs-you',
       subject: issue.kind,
-      title: ENV_TITLES[issue.kind] ?? issue.kind,
+      title: issue.title ?? ENV_TITLES[issue.kind] ?? issue.kind,
       need: issue.detail,
       // Every EnvIssue already carries its own errand sentence. Rewriting it
       // here would be a second copy of an instruction that is version-specific.
@@ -3084,6 +3839,32 @@ function healthDrafts(facts: InboxFacts): Draft[] {
       since: stableSince(failed.at),
       href: settings,
       actions: [],
+    });
+  }
+
+  // The kept run trees (steady-console phase 7, N-61, #639): one item for every cause and every
+  // tree, keyed by a word no run id can be, so it is acknowledged once and clears when the list
+  // empties. Prune never forces — a tree holding work is held, and the answer says why.
+  if (facts.keptTrees?.length) {
+    const trees = facts.keptTrees;
+    const size = (tree: (typeof trees)[number]): string =>
+      tree.bytes !== null ? `${Math.round(tree.bytes / (1024 * 1024))} MB` : tree.tooLarge ? 'too large to measure' : 'not measured yet';
+    out.push({
+      kind: 'health',
+      severity: 'needs-you',
+      subject: 'kept-run-trees',
+      title: `${trees.length} finished run tree${trees.length === 1 ? ' is' : 's are'} still kept on disk`,
+      need:
+        'Finished runs whose checkouts are past their keep time or over the disk budget: '
+        + trees.slice(0, 8).map((tree) => `${tree.slug} ${tree.runId.slice(0, 8)} (${size(tree)}, ${tree.ageDays} days)`).join('; ')
+        + `${trees.length > 8 ? `; and ${trees.length - 8} more` : ''}.`,
+      how: 'Prune removes the clean ones. A tree holding uncommitted work or commits its branch lacks is held, and the answer names it.',
+      since: '',
+      href: settings,
+      actions: [{
+        verb: 'prune-trees', label: 'Prune', endpoint: '/api/retention/prune-trees', method: 'POST',
+        ...gatedBy('writes', facts.flags?.allowWrites),
+      }],
     });
   }
 
@@ -3224,6 +4005,7 @@ function instanceHealthDrafts(facts: InboxFacts): Draft[] {
     });
   }
 
+
   for (const sibling of fleet.siblings ?? []) {
     if (sibling.liveness === 'orphaned') {
       out.push({
@@ -3239,20 +4021,28 @@ function instanceHealthDrafts(facts: InboxFacts): Draft[] {
       });
       continue;
     }
-    // Down is work only where up was expected: it died without a clean exit, or
-    // a unit that should have brought it back did not — and nobody chose "stay off".
+    // Down is work wherever up was expected: a registered console is expected up
+    // unless a person said otherwise — Stay off (its stop marker) or autostart
+    // false. It died without a clean exit, or it stopped and nothing brought it
+    // back: a unit that should have, or — a console with no unit (steady-console
+    // phase 12, N-47) — nothing at all. It clears once the console beats again.
     const crashed = sibling.liveness === 'stopped' && sibling.discrepancies.includes('stale-heartbeat');
-    const supervisedDown = sibling.liveness === 'stopped' && sibling.unit && sibling.autostart !== false;
-    if ((crashed || supervisedDown) && !sibling.stopMarker) {
+    const expectedUp = sibling.liveness === 'stopped' && sibling.autostart !== false;
+    if ((crashed || expectedUp) && !sibling.stopMarker) {
+      const why = crashed
+        ? 'It stopped beating without a clean exit'
+        : sibling.unit ? 'Its unit should keep it up, and it is not running' : 'It stopped, and it has no launch unit to bring it back';
       out.push({
         kind: 'health',
         severity: 'needs-you',
         subject: `sibling-down:${sibling.id}`,
         title: `The console "${sibling.name}" is down`,
         need:
-          `${crashed ? 'It stopped beating without a clean exit' : 'Its unit should keep it up, and it is not running'}`
-          + `${sibling.lastSeenAt ? ` — last seen ${sibling.lastSeenAt}` : ''}; nothing of ${sibling.root ?? 'its project'} is being watched or driven.`,
-        how: `Start it: phase-console start ${sibling.id} — or, if it should stay down, Shut down → Stay off from its own Settings.`,
+          `${why}${sibling.lastSeenAt ? ` — last seen ${sibling.lastSeenAt}` : ''}; nothing of ${sibling.root ?? 'its project'} is being watched or driven.`
+          + (sibling.unit ? '' : ` If it should stay down, say so: Shut down → Stay off from its own Settings, phase-console autostart ${sibling.name} false, or phase-console remove ${sibling.name}.`),
+        how: sibling.unit
+          ? `Start it: phase-console start ${sibling.id} — or, if it should stay down, Shut down → Stay off from its own Settings.`
+          : `Start it: phase-console start ${sibling.name} — or give it a launch unit: phase-console install ${sibling.name}`,
         since: stableSince(sibling.lastSeenAt ?? sibling.stoppedAt ?? undefined),
         href: settings,
         actions: [],
@@ -3475,22 +4265,85 @@ function clashZoneDrafts(facts: InboxFacts): Draft[] {
   return out;
 }
 
+/**
+ * One side of a radar pair as the branch it is, however it was spelled
+ * (steady-console phase 46, #659): the repository qualifier kept, a full or
+ * remote-tracking ref read as its branch — `refs/heads/pe/a`, `origin/pe/a`
+ * and `pe/a` are one branch, so one pair is one card.
+ */
+export function branchOfRef(ref: string): string {
+  const at = ref.lastIndexOf(' · ');
+  const repo = at >= 0 ? ref.slice(0, at).replace(/^\.\//, '').replace(/\/+$/, '') : '';
+  const branch = (at >= 0 ? ref.slice(at + 3) : ref).trim()
+    .replace(/^refs\/heads\//, '').replace(/^refs\/remotes\/[^/]+\//, '').replace(/^remotes\/[^/]+\//, '').replace(/^origin\//, '');
+  return repo ? `${repo} · ${branch}` : branch;
+}
+
+/** The branch alone — no repository: the same two branches in several repositories are one pair class (#659). */
+function plainBranchOf(ref: string): string {
+  const branch = branchOfRef(ref);
+  const at = branch.lastIndexOf(' · ');
+  return at >= 0 ? branch.slice(at + 3) : branch;
+}
+
 function conflictDrafts(facts: InboxFacts): Draft[] {
   const git = facts.git ?? [];
   const byBranch = runsByBranch(git);
   const seen = new Set<string>();
   const out: Draft[] = [];
+  type Pair = NonNullable<InboxGit['radar']>[number];
+  const asked: { pair: Pair; key: string; pairClass: string; runs: string[] }[] = [];
 
   for (const entry of git) {
     for (const pair of entry?.radar ?? []) {
       if (pair?.state !== 'conflicted' || !pair.a || !pair.b) continue;
-      const key = pairKey(pair.a, pair.b);
+      // One pair, one card (steady-console phase 46, #659): every spelling of
+      // the two branches folds into one key, so a pair read as `origin/pe/a`
+      // by one run and `pe/a` by another is asked once.
+      const key = pairKey(branchOfRef(pair.a), branchOfRef(pair.b));
       if (seen.has(key)) continue;
       seen.add(key);
+      // A conflict neither branch made (#659): both own records known and
+      // empty — every conflicting file came from the trunk each inherited at a
+      // different time, and goes away when either lands. Nobody is asked.
+      if (pair.own && pair.own.a.length === 0 && pair.own.b.length === 0) continue;
+      const runs = [...new Set([pair.a, pair.b].map((ref) => byBranch.get(plainBranchOf(ref))?.slug ?? byBranch.get(ref)?.slug)
+        .filter((slug): slug is string => Boolean(slug)))].sort();
+      asked.push({ pair, key, pairClass: pairKey(plainBranchOf(pair.a), plainBranchOf(pair.b)), runs });
+    }
+  }
+  // How many cards each run and each pair class has: an answer to all of
+  // them is offered only where it answers more than the card it is on.
+  const perRun = new Map<string, number>();
+  const perClass = new Map<string, number>();
+  for (const one of asked) {
+    for (const slug of one.runs) perRun.set(slug, (perRun.get(slug) ?? 0) + 1);
+    perClass.set(one.pairClass, (perClass.get(one.pairClass) ?? 0) + 1);
+  }
 
+  for (const { pair: read, key, pairClass, runs } of asked) {
+    {
+      // The two branches as the card names them — one spelling, whichever the radar read.
+      const pair = { ...read, a: branchOfRef(read.a), b: branchOfRef(read.b) };
       const target = serializeTarget(pair, byBranch);
       const files = [...(pair.files ?? [])];
-      const actions: InboxAction[] = target
+      // What the TARGET's own branch did (steady-console phase 10, #574): the
+      // conflicting files it changed itself since it left the base — never the
+      // run's capped `files`. None is a conflict inherited from the base, which
+      // goes away when the other side lands; unknown recommends nothing.
+      const side = target ? (target.branch === pair.a ? 'a' : 'b') : null;
+      const other = side === 'a' ? pair.b : pair.a;
+      const own = side ? pair.own?.[side] : undefined;
+      const base = pair.base ?? 'the trunk';
+      const inherited = Boolean(target) && own !== undefined && own.length === 0;
+      // A door that opens, or none (Rule 7): while the target has a lane in
+      // flight the settings route refuses its isolation (`lockedSettingRefusals`),
+      // so the press is left out — and the card says why, and until when.
+      const inFlight = target?.inFlight?.length ? [...target.inFlight].sort((x, y) => x - y) : [];
+      const offered = Boolean(target) && !inFlight.length;
+      const recommend: 'serialize' | 'leave' | null = !target || own === undefined ? null
+        : own.length ? (offered ? 'serialize' : null) : 'leave';
+      const actions: InboxAction[] = target && offered
         ? [{
           verb: 'serialize',
           label: `Serialize ${target.slug}`,
@@ -3500,6 +4353,12 @@ function conflictDrafts(facts: InboxFacts): Draft[] {
           ...gatedBy('run', facts.flags?.allowRun),
         }]
         : [];
+      const inheritedWords = `inherited from ${base} — resolved when ${other} lands`;
+      const phasesWords = `phase${inFlight.length === 1 ? '' : 's'} ${inFlight.join(', ')}`;
+      const heldWords = target && inFlight.length
+        ? `Serialize ${target.slug} is not offered while its ${phasesWords} ${inFlight.length === 1 ? 'is' : 'are'} in flight: `
+          + 'its checkout decides where that work lands, so it moves only once they stop.'
+        : '';
 
       out.push({
         kind: 'conflict',
@@ -3511,14 +4370,21 @@ function conflictDrafts(facts: InboxFacts): Draft[] {
           ? `A real merge conflict is already sitting between them, in ${files.length === 1
             ? files[0] : `${files.length} files: ${files.join(', ')}`}.`
           : 'A real merge conflict is already sitting between them.',
-        how: target
-          ? `Serialize ${target.slug} — it drops its own checkout, waits its turn in the shared one, `
-            + 'and the two stop editing the same files at the same time. Or leave them and resolve the '
-            + 'conflict once, when the branches meet.'
-          : 'There is nothing to serialize — either one of these branches belongs to no run this '
+        how: !target
+          ? 'There is nothing to serialize — either one of these branches belongs to no run this '
             + 'console drives, or both runs already queue. Resolve the conflict where the branches '
-            + 'are, or stop one of the checkouts.',
+            + 'are, or stop one of the checkouts.'
+          : inherited
+            ? `Leave them: ${target.slug}'s branch changed none of these files since it left ${base}, so the `
+              + `conflict is ${inheritedWords}, and serializing ${target.slug} would move a run for nothing.`
+              + (heldWords ? ` ${heldWords}` : '')
+            : heldWords
+              ? `${heldWords} Or leave them and resolve the conflict once, when the branches meet.`
+              : `Serialize ${target.slug} — it drops its own checkout, waits its turn in the shared one, `
+                + 'and the two stop editing the same files at the same time. Or leave them and resolve the '
+                + 'conflict once, when the branches meet.',
         since: '',
+        fingerprint: conflictFingerprint(key, files),
         // With no run to move, the Runs page is the only honest destination:
         // it is where every checkout this console knows about is listed, and a
         // plan page would be a claim that one of these branches belongs to a
@@ -3531,25 +4397,77 @@ function conflictDrafts(facts: InboxFacts): Draft[] {
             files.length
               ? `${pair.a} and ${pair.b} conflict in ${files.length === 1 ? files[0] : files.join(', ')}`
               : `${pair.a} and ${pair.b} would not merge`,
-            target ? `Choose Serialize ${target.slug} to stop the two editing the same files at once` : null,
+            inherited ? `${target!.slug}'s branch changed none of them: the conflict is ${inheritedWords}` : null,
+            heldWords || null,
+            target && offered ? `Choose Serialize ${target.slug} to stop the two editing the same files at once` : null,
             'Choose Leave them to resolve the conflict once, when the branches meet',
             'Or hand it to the AI, with a note of what it should do',
           ],
         }),
         actions,
         // Its options (turn-by-turn phase 4): serialize the run that can
-        // move, or leave the two and resolve the conflict once.
+        // move, or leave the two and resolve the conflict once — recommended
+        // by what the target's branch did (#574), never by default.
         options: [
           ...actions.map((action) => optionOfAction(
-            action, 'The run drops its own checkout and waits its turn in the shared one, so the two stop editing the same files at once.', true,
+            action, 'The run drops its own checkout and waits its turn in the shared one, so the two stop editing the same files at once.',
+            recommend === 'serialize',
           )),
-          ackOption('leave', 'Leave them, and resolve the conflict when the branches meet', 'Nothing moves now; the conflict is resolved once, when the branches meet. This marks it seen.'),
+          inherited
+            ? ackOption('leave', `Leave them — ${inheritedWords}`,
+              `Nothing moves now; the conflict is ${inheritedWords}. This marks it seen.`, recommend === 'leave')
+            : ackOption('leave', 'Leave them, and resolve the conflict when the branches meet',
+              'Nothing moves now; the conflict is resolved once, when the branches meet. This marks it seen.', recommend === 'leave'),
+          // One answer to many (steady-console phase 46, #659): Leave on every
+          // open conflict card of this run, or of this pair of branches in
+          // every repository — one press, one build, a settled record each.
+          ...leaveAllOptions({ runs, pairClass, perRun, perClass, run: target?.slug ?? runs[0] }),
         ],
+        conflict: { pairClass, runs },
       });
     }
   }
 
   return out;
+}
+
+/**
+ * *Leave all for this run* and *Leave all for this pair* (steady-console
+ * phase 46, #659) — offered only where they answer more than this card: the
+ * same answer as Leave, given to every open conflict card the selection names
+ * (`POST /api/inbox/ack {run | pairClass, answer: 'leave'}`).
+ */
+function leaveAllOptions(facts: {
+  runs: readonly string[]; pairClass: string; perRun: ReadonlyMap<string, number>; perClass: ReadonlyMap<string, number>; run?: string;
+}): TurnOption[] {
+  const out: TurnOption[] = [];
+  const ofRun = facts.run ? facts.perRun.get(facts.run) ?? 0 : 0;
+  if (facts.run && ofRun > 1) {
+    out.push({
+      id: 'leave-run', label: `Leave all ${ofRun} for this run (${facts.run})`,
+      consequence: `Nothing moves now; every open conflict card of ${facts.run} is marked seen and resolved when its branches meet.`,
+      verb: { method: 'POST', endpoint: '/api/inbox/ack', body: { run: facts.run, answer: 'leave' } },
+    });
+  }
+  const ofClass = facts.perClass.get(facts.pairClass) ?? 0;
+  if (ofClass > 1) {
+    out.push({
+      id: 'leave-pair', label: `Leave all ${ofClass} for this pair (${facts.pairClass})`,
+      consequence: 'Nothing moves now; this pair of branches is left in every repository it conflicts in.',
+      verb: { method: 'POST', endpoint: '/api/inbox/ack', body: { pairClass: facts.pairClass, answer: 'leave' } },
+    });
+  }
+  return out;
+}
+
+/**
+ * What a conflict card is about, as 12 hex (steady-console phase 10, #532):
+ * sha256 over the pair's order-independent key and its conflicting paths,
+ * sorted. The same pair conflicting in other files is a new question; the same
+ * conflict read in another order is not.
+ */
+function conflictFingerprint(key: string, files: readonly string[]): string {
+  return createHash('sha256').update([key, ...[...files].sort()].join('\n')).digest('hex').slice(0, 12);
 }
 
 /* ------------------------------------------------------------------ *
@@ -3727,7 +4645,7 @@ function messageDrafts(facts: InboxFacts): Draft[] {
 export type InboxHumanStep = Pick<
   HumanStep, 'id' | 'kind' | 'title' | 'where' | 'slug' | 'phase' | 'runId' | 'declaredAt' | 'until'
   | 'openUrl' | 'openCommand' | 'proof' | 'code' | 'lines'
-> & Partial<Pick<HumanStep, 'state' | 'birth' | 'dueWhen' | 'dueAt' | 'why' | 'proofType' | 'proofWords' | 'source' | 'permission' | 'options'>>;
+> & Partial<Pick<HumanStep, 'state' | 'birth' | 'dueWhen' | 'dueAt' | 'snoozeUntil' | 'heldUntil' | 'heldFor' | 'why' | 'proofType' | 'proofWords' | 'source' | 'permission' | 'options'>>;
 
 /**
  * A person's turn (control-tower phase 41): one `needs-you` row per open
@@ -3743,11 +4661,14 @@ export type InboxHumanStep = Pick<
  * Keyed on the step id, so an ack survives a restart; `since` is when it was
  * declared and `expiresAt` its window's end.
  */
+/** The one label a check press carries, on every row that offers it. */
+const CHECK_LABEL = "I've done this — check";
+
 /** The verbs a human-step row offers, each performed verbatim (`POST /api/human-steps/:id/<verb>`). */
 function humanStepActions(id: string): InboxAction[] {
   const at = (verb: string): string => `/api/human-steps/${encodeURIComponent(id)}/${verb}`;
   return [
-    { verb: 'check', label: "I've done this — check", endpoint: at('check'), method: 'POST' },
+    { verb: 'check', label: CHECK_LABEL, endpoint: at('check'), method: 'POST' },
     { verb: 'snooze', label: 'Snooze an hour', endpoint: at('snooze'), method: 'POST', body: { minutes: 60 } },
     {
       verb: 'cannot', label: "I can't do this", endpoint: at('cannot'), method: 'POST',
@@ -3763,7 +4684,7 @@ function humanStepActions(id: string): InboxAction[] {
  * then *Deny* (the session is told to find another way) and *I'll do it
  * myself* (the item becomes the person's own act, its guide the command).
  */
-export function permissionItemActions(id: string, step: Pick<InboxHumanStep, 'permission' | 'openCommand'>): InboxAction[] {
+export function permissionItemActions(id: string, step: PermissionItemFacts): InboxAction[] {
   const at = (verb: string): string => `/api/human-steps/${encodeURIComponent(id)}/${verb}`;
   const permission = step.permission;
   // The scoped grant (control-tower phase 149): one press at the NARROWEST
@@ -3773,6 +4694,9 @@ export function permissionItemActions(id: string, step: Pick<InboxHumanStep, 'pe
   const high = scope ? riskOf({ wall: permission!.wall, family: permission!.family ?? 'any', scope }) === 'high' : false;
   const rule = permission ? grantRuleOf(permission) : '';
   return [
+    // A permission errand a plan bullet raised, proven by a ref the console
+    // reads (steady-console phase 25, #444): its check runs that probe.
+    ...(permissionCheckRef(step) ? [{ verb: 'check', label: CHECK_LABEL, endpoint: at('check'), method: 'POST' as const }] : []),
     ...(scope ? [{
       verb: 'grant', label: `Grant — ${GRANT_SCOPE_WORDS[scope]}`,
       endpoint: at('grant'), method: 'POST' as const, body: { scope },
@@ -3787,6 +4711,40 @@ export function permissionItemActions(id: string, step: Pick<InboxHumanStep, 'pe
     ...(step.permission?.command ?? step.openCommand
       ? [{ verb: 'convert', label: "I'll do it myself", endpoint: at('convert'), method: 'POST' as const }] : []),
   ];
+}
+
+/** What a permission item's verbs read of it. */
+export type PermissionItemFacts = Pick<InboxHumanStep, 'permission' | 'openCommand'> & Partial<Pick<InboxHumanStep, 'kind' | 'proof' | 'proofType'>>;
+
+/**
+ * The ref a permission item is CHECKED by (steady-console phase 25, #444), or
+ * null: only an item that carries NO `permission` block — no wall the console
+ * recorded, so no grant to give, the shape a plan bullet raises — and whose
+ * proof is a ref the console polls, the route `checkRouteOf` answers `probe`.
+ * Its *I've done this — check* runs that probe and settles it as any probe
+ * does. An item with a recorded wall, grantable or `never`, answers null: it
+ * is answered, never checked, for a check would pass a walled session on a word.
+ */
+export function permissionCheckRef(step: PermissionItemFacts): string | null {
+  if (step.kind !== undefined && step.kind !== 'permission') return null;
+  if (step.permission) return null;
+  const ref = step.proof?.trim();
+  if (!ref || !parseWatchRef(ref)) return null;
+  return checkRouteOf({ proofType: step.proofType ?? 'grant', proof: ref, kind: 'permission' }, { judgement: false, ref }) === 'probe' ? ref : null;
+}
+
+/**
+ * Why a press a permission item does not offer is refused (steady-console
+ * phase 25, #444): the sentence names the labels of the item's OWN actions —
+ * never a door it does not have, as "Grant it" once did on an item with no rule.
+ */
+export function permissionRefusal(id: string, step: PermissionItemFacts, verb: 'check' | 'grant' | 'convert'): string {
+  const labels = permissionItemActions(id, step).map((action) => `"${action.label}"`);
+  const offer = labels.length > 1 ? `${labels.slice(0, -1).join(', ')} or ${labels.at(-1)}` : (labels[0] ?? '"Deny"');
+  const lead = verb === 'check' ? 'A permission item is answered, not checked'
+    : verb === 'grant' ? 'This permission item offers no grant — it names no rule the console could widen'
+    : 'This permission item names no command to run';
+  return `${lead}: press ${offer}.`;
 }
 
 /**
@@ -3849,12 +4807,14 @@ function humanStepDrafts(facts: InboxFacts): Draft[] {
   const closed = new Set((facts.plans ?? []).filter((plan) => plan.closed).map((plan) => plan.slug));
   const out: Draft[] = [];
   for (const step of facts.humanSteps ?? []) {
-    if (!step?.slug || closed.has(step.slug)) continue;
+    // A session at a prompt may be working no plan at all (steady-console phase 29).
+    const planless = !step?.slug && step?.source?.kind === SESSION_PROMPT_SOURCE;
+    if (!step || (!planless && (!step.slug || closed.has(step.slug)))) continue;
     // Phase 0 is the plan itself — an act under its `## Operator errands`
     // (control-tower phase 121): a row of the plan, with no phase of its own.
     const own = Number(step.phase) === 0;
     const phase = positivePhase(step.phase);
-    if (phase == null && !own) continue;
+    if (phase == null && !own && !planless) continue;
     const meta = KIND_META[step.kind];
     if (!meta) continue;
     // *Coming up* (control-tower phase 121, #182): an act born before it is
@@ -3871,7 +4831,7 @@ function humanStepDrafts(facts: InboxFacts): Draft[] {
       kind: 'human-step',
       severity: upcoming ? 'fyi' : 'needs-you',
       subject: step.id,
-      slug: step.slug,
+      ...(step.slug ? { slug: step.slug } : {}),
       ...(phase != null ? { phase } : {}),
       ...(step.runId ? { runId: step.runId } : {}),
       title: words.title,
@@ -3886,7 +4846,9 @@ function humanStepDrafts(facts: InboxFacts): Draft[] {
         ...(step.code ? { code: step.code } : {}),
         ...(step.proof ? { proof: step.proof } : {}),
         ...(step.dueWhen ? { dueWhen: step.dueWhen } : {}),
-        check: true,
+        // A permission item is checked only when its proof is a ref the
+        // console reads and it records no wall (#444): the row's offer follows its verbs.
+        check: step.kind !== 'permission' || permissionCheckRef(step) !== null,
       }),
       // A step that came due is a new summons: an ack given to its *Coming up*
       // row is older than this, so it no longer hides the row (phase 121).
@@ -3894,7 +4856,10 @@ function humanStepDrafts(facts: InboxFacts): Draft[] {
       // Its window is when the act stops being open — never a relayed
       // question's countdown to an answer by rule (#341).
       ...(step.until ? { openUntil: step.until } : {}),
-      href: phase != null ? phaseHref(step.slug, phase) : planHref(step.slug),
+      // An escalation whose act is a read links to the page that answers it (N-28).
+      href: (step.birth === 'supervisor' ? supervisorLinkFor(facts, step.id) : null)
+        ?? (planless ? toHash(routeFor('session-ask'))
+          : phase != null ? phaseHref(step.slug, phase) : planHref(step.slug)),
       actions: [
         ...(step.kind === 'permission' ? permissionItemActions(step.id, step) : gateBoundActions(step, facts.flags) ?? decisionActions(step) ?? humanStepActions(step.id)),
         // An escalation raised as this item, whose act is pressed in the app
@@ -3904,6 +4869,11 @@ function humanStepDrafts(facts: InboxFacts): Draft[] {
     });
   }
   return out;
+}
+
+/** The page an escalation's read verb answers on, when the item was raised as one (steady-console phase 25, N-28). */
+function supervisorLinkFor(facts: InboxFacts, id: string): string | null {
+  return (facts.supervisorCards ?? []).find((candidate) => candidate.kind === 'escalation' && candidate.item === id && candidate.link)?.link?.href ?? null;
 }
 
 /** The in-app press of the escalation an item was raised as, if it has one. */
@@ -3916,6 +4886,27 @@ function supervisorActionFor(facts: InboxFacts, id: string): InboxAction[] {
  * The build
  * ------------------------------------------------------------------ */
 
+
+/**
+ * A `silent` episode on a record still holds (steady-console phase 23, N-14):
+ * it began within the lane's current attempt — not before its process started
+ * — and the lane has worked since it began only if its last output is newer
+ * and no retry burst is pending. `lastOutputAt` stamps retries too, and the
+ * silent clock is the PRODUCTIVE one, so output that may be a retry burst
+ * alone leaves the episode standing. A record written before the liveness
+ * stamp existed has no such clocks, and its episode is believed.
+ */
+export function silentEpisodeHolds(
+  since: string | null | undefined,
+  liveness: { procStartedAt?: string | null; lastOutputAt?: string | null; retries?: { count: number } | null } | null | undefined,
+): boolean {
+  const began = Date.parse(since ?? '');
+  if (!Number.isFinite(began)) return false;
+  const attemptAt = Date.parse(liveness?.procStartedAt ?? '');
+  if (Number.isFinite(attemptAt) && began < attemptAt) return false;
+  const spokeAt = Date.parse(liveness?.lastOutputAt ?? '');
+  return !(Number.isFinite(spokeAt) && spokeAt > began && !liveness?.retries?.count);
+}
 /**
  * Everything that needs a person, in one list, sorted worst-and-oldest first.
  *
@@ -3934,9 +4925,12 @@ export function buildInbox(facts: InboxFacts = {}, now: number = Date.now(), opt
     ...questionDrafts(facts),
     ...sessionAskDrafts(facts),
     ...planDrafts(facts),
-    ...signInDrafts(facts),
+    ...signInDrafts(facts, now),
+    ...accountDrafts(facts, now),
     ...mcpDrafts(facts),
     ...lockDrafts(facts),
+    ...treeConfigDrafts(facts),
+    ...treeLockDrafts(facts),
     ...stallDrafts(facts, now),
     ...rulingDrafts(facts, now),
     ...policyDrafts(facts, now),
@@ -3964,10 +4958,25 @@ export function buildInbox(facts: InboxFacts = {}, now: number = Date.now(), opt
     const grant = step.kind === 'permission' ? step.permission?.grant : undefined;
     return grant && 'approvalId' in grant ? [[grant.approvalId, step] as const] : [];
   }));
+  // One gate is one item (steady-console phase 25, N-27): a run parked on a
+  // phase's manual gate asks what that gate's own row asks, so its errand row
+  // takes the gate row's view — the two fold into the gate's item.
+  const gateViews = new Map(drafts.filter((draft) => draft.kind === 'gate' && draft.phase != null).map((draft) => {
+    const id = inboxItemId({ kind: 'gate', slug: draft.slug, phase: draft.phase });
+    return [`${draft.slug}:${draft.phase}`, turnOf(draft, id, () => undefined)] as const;
+  }));
+  // The item a session's wait raised (steady-console phase 29, N-6): its ask row is that item's.
+  const prompts = new Map((facts.humanSteps ?? []).flatMap((step) => {
+    const ref = step.source?.kind === SESSION_PROMPT_SOURCE ? parsePromptRef(step.source.ref) : null;
+    return ref ? [[ref.sessionId, step] as const] : [];
+  }));
   for (const draft of drafts) {
     const item = mint(draft);
     if (seen.has(item.id)) continue;
-    const turn = turnOf(draft, item.id, (id) => steps.get(id), (cardId) => cards.get(cardId));
+    const own = turnOf(draft, item.id, (id) => steps.get(id), (cardId) => cards.get(cardId), (session) => prompts.get(session));
+    const gate = draft.kind === 'errand' && GATE_ERRANDS.has(String(draft.subject ?? '')) && own?.record !== 'ledger'
+      ? gateViews.get(`${draft.slug}:${draft.phase}`) : undefined;
+    const turn = gate ?? own;
     // The card's words ride the row (turn-by-turn phase 10): what the Runs
     // home, the bell and a push say is what the card says.
     if (turn) {
@@ -3979,8 +4988,13 @@ export function buildInbox(facts: InboxFacts = {}, now: number = Date.now(), opt
       if (said.headline) item.headline = said.headline;
       item.title = said.title;
       item.turn = withRowWords(turn, {
-        state: step?.state ?? null,
+        state: step?.state ?? rowState(item.humanStep),
         dueWhen: step?.dueWhen ?? item.humanStep?.dueWhen ?? null,
+        // A snooze and a hold (steady-console phase 25, #561 and N-27): the row
+        // sits under Coming up with its card, and the bell counts neither.
+        snoozeUntil: step?.snoozeUntil ?? null,
+        heldUntil: step?.heldUntil ?? null,
+        heldFor: step?.heldFor ?? null,
         hasOptions: Boolean(item.options?.length || step?.options?.length),
         // A run request is a yes or a no (turn-by-turn phase 6): `turnView`
         // gives its item the approval block the row does not carry.
@@ -3989,7 +5003,7 @@ export function buildInbox(facts: InboxFacts = {}, now: number = Date.now(), opt
       });
     }
     seen.add(item.id);
-    const ack = ackFor(facts.acks, item.id, item.since);
+    const ack = ackFor(facts.acks, item.id, item.since, item.fingerprint, now);
     if (ack) {
       if (!options.all) continue;
       item.ack = ack;
@@ -4059,7 +5073,12 @@ export function readAcks(dir: string = INBOX_ACKS_DIR): Record<string, InboxAck>
       const out: Record<string, InboxAck> = {};
       for (const [id, ack] of Object.entries(parsed.acks)) {
         if (!id || !ack || typeof ack.at !== 'string') continue;
-        out[id] = typeof ack.by === 'string' && ack.by ? { at: ack.at, by: ack.by } : { at: ack.at };
+        out[id] = {
+          at: ack.at,
+          ...(typeof ack.by === 'string' && ack.by ? { by: ack.by } : {}),
+          ...(typeof ack.fingerprint === 'string' && ack.fingerprint ? { fingerprint: ack.fingerprint } : {}),
+          ...(typeof ack.absentSince === 'string' && ack.absentSince ? { absentSince: ack.absentSince } : {}),
+        };
       }
       return out;
     }
@@ -4092,9 +5111,14 @@ function writeAcks(dir: string, acks: Record<string, InboxAck>): void {
  * `at` is a parameter so a test can stamp one, and because the staleness rule
  * compares it against the item's own `since`: an ack stamped from a clock the
  * caller controls is the only way to test "the thing came back".
+ *
+ * `fingerprint` is the answered item's (#532) — the service stamps it from the
+ * last build, so the ack answers THAT conflict and no later one.
  */
-export function writeAck(dir: string, id: string, by?: string, at: string = new Date().toISOString()): InboxAck {
-  const ack: InboxAck = by ? { at, by } : { at };
+export function writeAck(
+  dir: string, id: string, by?: string, at: string = new Date().toISOString(), fingerprint?: string,
+): InboxAck {
+  const ack: InboxAck = { at, ...(by ? { by } : {}), ...(fingerprint ? { fingerprint } : {}) };
   const acks = readAcks(dir);
   acks[id] = ack;
   writeAcks(dir, acks);
@@ -4117,11 +5141,13 @@ export function writeAckMany(
   ids: string[],
   by?: string,
   at: string = new Date().toISOString(),
+  fingerprints: Readonly<Record<string, string>> = {},
 ): Record<string, InboxAck> {
-  const ack: InboxAck = by ? { at, by } : { at };
   const acks = readAcks(dir);
   const written: Record<string, InboxAck> = {};
   for (const id of ids) {
+    const fingerprint = fingerprints[id];
+    const ack: InboxAck = { at, ...(by ? { by } : {}), ...(fingerprint ? { fingerprint } : {}) };
     acks[id] = ack;
     written[id] = ack;
   }
@@ -4174,6 +5200,12 @@ export function removeAck(dir: string, id: string): boolean {
  * not the filtered list — or pruning would delete the acks of exactly the items
  * the filter hid, un-acking everything on the next request.
  *
+ * A `conflict` ack is the exception (steady-console phase 10, #532): its item
+ * is computed from runner caches one build can lack — a run's git facts
+ * missing for one build un-acked a card a person had answered Leave — so its
+ * absence is stamped (`absentSince`) and it is dropped only after
+ * `ACK_ABSENT_GRACE_MS` of it; back within the grace, the stamp is cleared.
+ *
  * Returns how many were dropped. Writes nothing when nothing changed.
  */
 export function pruneAcks(
@@ -4187,14 +5219,24 @@ export function pruneAcks(
   const maxAge = options.maxAgeMs ?? DEFAULT_ACK_MAX_AGE_MS;
 
   let dropped = 0;
+  let stamped = false;
   for (const [id, ack] of Object.entries(acks)) {
     const at = Date.parse(ack.at);
     const tooOld = Number.isFinite(at) && now - at > maxAge;
-    if (ids.has(id) && !tooOld) continue;
+    const absent = Date.parse(ack.absentSince ?? '');
+    const graceOver = Number.isFinite(absent) && now - absent >= ACK_ABSENT_GRACE_MS;
+    if (ids.has(id) && !tooOld && !graceOver) {
+      if (ack.absentSince) { delete ack.absentSince; stamped = true; }
+      continue;
+    }
+    if (!tooOld && !ids.has(id) && parseInboxItemId(id)?.kind === 'conflict' && !graceOver) {
+      if (!ack.absentSince) { ack.absentSince = new Date(now).toISOString(); stamped = true; }
+      continue;
+    }
     delete acks[id];
     dropped += 1;
   }
-  if (dropped) writeAcks(dir, acks);
+  if (dropped || stamped) writeAcks(dir, acks);
   return dropped;
 }
 

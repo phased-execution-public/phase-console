@@ -55,10 +55,10 @@ export type ModelsEnv = {
 export const MODELS_ENV_FALLBACK: ModelsEnv = {
   aliases: ['fable', 'opus', 'sonnet', 'haiku'],
   ids: new Map([
-    ['fable', 'claude-fable-5-1'],
+    ['fable', 'claude-fable-5-2'],
     ['opus', 'claude-opus-5-5'],
-    ['sonnet', 'claude-sonnet-5'],
-    ['haiku', 'claude-haiku-4-5'],
+    ['sonnet', 'claude-sonnet-5-5'],
+    ['haiku', 'claude-haiku-5-5'],
   ]),
   modes: new Set(['opusplan']),
   oneM: '[1m]',

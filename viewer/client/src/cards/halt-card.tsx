@@ -231,7 +231,7 @@ function EvidenceLine({ evidence }: { evidence: NonNullable<HaltView['evidence']
       <span className="font-medium text-ink">
         {evidence.source === 'api' ? 'The API returned' : 'The API-error channel said'}
       </span>{' '}
-      “{evidence.matched}”{where ? ` — ${where}` : ''}.
+      “{evidence.matched}”{where ? ` — ${where}` : ''}.{evidence.said ? ` It said: “${evidence.said}”` : ''}
     </p>
   );
 }
@@ -240,6 +240,31 @@ function EvidenceLine({ evidence }: { evidence: NonNullable<HaltView['evidence']
 function HolderAction({ slug, holder }: { slug: string; holder: HolderView }) {
   const [busy, setBusy] = useState(false);
   const verb = holder.action.press;
+  // A phase withdrawn from the queue (steady-console phase 22, #483): the
+  // queue's own Re-queue — Retry refuses it by name.
+  if (verb === 'requeue') {
+    return (
+      <Button
+        size="sm"
+        data-testid="halt-holder-action"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          void press(() => api.queueAct('requeue', { slug, phase: holder.phase }))
+            .then((pressed) =>
+              toast(
+                pressed.state === 'asked' ? pressed.words : `Phase ${holder.phase} is back in the queue.`,
+                'info',
+              ),
+            )
+            .catch((cause: unknown) => toast(cause instanceof Error ? cause.message : String(cause), 'error'))
+            .finally(() => setBusy(false));
+        }}
+      >
+        {busy ? 'Working…' : holder.action.label}
+      </Button>
+    );
+  }
   if (!verb || !isRunRecoverVerb(verb)) {
     const href = holder.verb === 'settings' ? planHref(slug, 'run') : phaseHref(slug, holder.phase);
     return (
@@ -397,12 +422,21 @@ function Part({ title, children, testId }: { title: string; children: ReactNode;
 }
 
 function WatchRefs({ record }: { record: PhaseRecord | undefined }) {
+  // While the boot hold stands its watches may not be asked at all
+  // (steady-console phase 45, #664): the card says so, in the hold's words.
+  const { data: state } = useConsoleState();
+  const held = state?.bootHold?.watches ?? null;
   const refs = record?.watchState?.refs ?? [];
   const unpollable = record?.watchUnpollable ?? [];
   if (!refs.length && !unpollable.length && !record?.watch?.length) return null;
   const asked = new Set(refs.map((r) => r.ref));
   return (
     <Part title="What it watches" testId="halt-watch">
+      {held && (
+        <p data-testid="halt-watch-boot-hold" className="max-w-prose text-meta text-ink-muted">
+          This console booted under a hold — {held} Release it in Settings ▸ Process.
+        </p>
+      )}
       <ul className="flex min-w-0 flex-col gap-0.5 text-meta text-ink-muted">
         {refs.map((r) => (
           <li

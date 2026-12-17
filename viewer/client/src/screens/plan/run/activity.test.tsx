@@ -18,7 +18,7 @@ import type { ReactElement } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { VERIFY_STATES } from '@shared/console-model.js';
 import type { PhaseActivity, PhaseRecord, PhaseReport, PhaseTask, RunState } from '@/data/api';
-import { keys, queryClientConfig } from '@/data/keys';
+import { keys, queryClientConfig, runsOfPlanKey } from '@/data/keys';
 import { EVENT_EFFECTS, applyEffect } from '@/data/live';
 import { MemoryRouterProvider } from '@/shell/router';
 import { expectNoAxeViolations } from '@/test/axe';
@@ -519,7 +519,9 @@ describe('run:progress moves a surface, and asks for nothing', () => {
 
   it('folds two frames into the cached run and never fetches', () => {
     c.setQueryData(keys.run('control-tower'), { run: runWithPhase(), history: [], eta: null });
-    c.setQueryData(keys.runs(), [runWithPhase()]);
+    // Whole records are held one plan at a time since steady-console phase 7
+    // (N-15): the bare list is slim rows, so the plan's own cache is the list.
+    c.setQueryData(runsOfPlanKey('control-tower'), [runWithPhase()]);
     const patch = EVENT_EFFECTS['run:progress'].patch;
     expect(patch, 'run:progress is a patch, never an invalidate').toBeTypeOf('function');
 
@@ -531,8 +533,8 @@ describe('run:progress moves a surface, and asks for nothing', () => {
     expect(live?.tasks).toEqual({ total: 3, done: 2, active: 'cache the parse' });
     expect(live?.spentUsd).toBe(1.75);
     expect(live?.contextTokens).toBe(42_000);
-    // The list is the other view of the same fact.
-    const list = c.getQueryData(keys.runs()) as RunState[];
+    // The plan's whole runs are the other view of the same fact.
+    const list = c.getQueryData(runsOfPlanKey('control-tower')) as RunState[];
     expect(list[0]!.phases['7']!.live?.tasks?.done).toBe(2);
     expect(fetchSpy, 'not one round trip for two frames across two caches').not.toHaveBeenCalled();
   });

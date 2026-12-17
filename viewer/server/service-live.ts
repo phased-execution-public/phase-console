@@ -13,7 +13,7 @@ import { homedir, loadavg } from 'node:os';
 import { existsSync, mkdirSync, readdirSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { instanceId } from '../shared/instances.mjs';
 import {
-  BOOTED_AT, INSTANCE, INSTANCE_STATE_DIR, SKILL_DIR, STATE_DIR, agentEnabled, checkRoot, distRev, rememberRoot, loadPrefs,
+  BOOTED_AT, INSTANCE, INSTANCE_STATE_DIR, SKILL_DIR, STATE_DIR, agentEnabled, bootRev, checkRoot, distRev, rememberRoot, loadPrefs,
   savePrefs, serverIsStale, staticRoot,
   type Flags, type Prefs, type RootCheck,
 } from './config.ts';
@@ -26,7 +26,10 @@ import { REFUSAL_FIX, REFUSAL_REASON } from './runner/worktree.ts';
 import { Store, handoffFor, lockFor, lockOnlySlugs, qaFor, readLock, type PlanRecord } from './store.ts';
 import {
   ConvergeScheduler, convergePlan, HALT_DELAY_MS, type ConvergeDeps, type ConvergeReport, type ConvergeTrigger, convergeView, type ConvergeView } from './converge.ts';
-import { planWrite, runWrite } from './writes.ts';
+import { planWrite, runWrite, WriteError } from './writes.ts';
+import {
+  DelegationEvents, delegatedRows, delegationReaches, foldDelegationEvents, readDelegations, type Delegation,
+} from './gate-delegations.ts';
 import {
   run, invalidate, engineQueue, readMemoryBlock, readQaMode, readSessionPlan, readLint, readGateStatus,
   readText, readBoardText, readNotes, type Board, type QaMode, type SessionPlan, type LintResult,
@@ -112,6 +115,7 @@ import {
   accountRung, errandFor, ladderCaps, nextRung, rungsFor, settleRung, type Rung,
 } from './runner/ladder.ts';
 import type { Actor, McpDegradation, PhaseRecord as RunPhaseRecord } from './runner/state.ts';
+import { runSummaries } from './runner/run-index.ts';
 import { asActor, pressActor, pressDoorOf } from './actor.ts';
 import { isPersonDoor, type OwnerDoorMode, type PressDoor } from '../shared/door-model.js';
 import { ownerDoorMode } from './owner/door.ts';
@@ -147,6 +151,79 @@ import { Mcp, type McpServerView } from './mcp/index.ts';
 import { portTranscript } from './accounts/transcripts.ts';
 import { FULL_FLAGS, installDesktopLauncher, launcherPlan } from './launcher.ts';
 import { accessLedger } from './api/access.ts';
+import { wireFrame, type WireFrameDeps } from './api/wire-frames.ts';
+
+/** How many runs' wire revisions are held (N-58) — far more runs than one console moves between restarts. */
+const RUN_REVS_MAX = 4096;
+
+/** This process's part of every page revision: a restart never answers at a revision a page holds from before it. */
+const PROCESS_REV = randomBytes(6).toString('hex');
+
+/** A page revision: a short, comparable name for a set of inputs. */
+export function revisionOf(inputs: string): string {
+  return createHash('sha256').update(inputs).digest('base64url').slice(0, 16);
+}
+
+/** Your turn's revision: the inbox's and the turn's own. */
+export function turnRevOf(inboxRev: string, turnRevision: number): string {
+  return revisionOf(`${inboxRev}|t${turnRevision}`);
+}
+
+/**
+ * A session's hook line in a run's journal (`PreToolUse`, `SessionStart` …,
+ * steady-console phase 43): about a third of what a live lane journals (the
+ * hub, 2026-12-11), and nothing a person is asked about — a permission ask is
+ * an `approval`, a session's coming and going a `sessions` beat. The runner's
+ * own lines are dotted (`phase.*`) and keep moving the inbox.
+ */
+export function isHookLine(event: string, data: unknown): boolean {
+  if (event !== 'run:journal') return false;
+  const line = (data as { event?: unknown } | null | undefined)?.event;
+  return typeof line === 'string' && /^[A-Z][A-Za-z]+$/.test(line);
+}
+
+/**
+ * The runner's telemetry lines (steady-console phase 43, #652): what it writes
+ * about a lane as it goes, none of it anything Your turn or the inbox shows.
+ * On the hub, 2026-12-11 14:20–14:49Z, they were 3,669 of the 3,792 dotted
+ * lines its run journals took in 30 minutes (`run.git-radar` 3,427 — the
+ * radar's verdicts, which reach the inbox through `repo:radar`;
+ * `phase.otel-hook` 150; `phase.resources` 62; `phase.lock-refreshed` 19;
+ * `phase.hook` 11), so each moved the inbox's revision and cost every open
+ * page a read. Every other dotted line still moves it.
+ */
+export const RUNNER_TELEMETRY_LINES: readonly string[] = Object.freeze([
+  'run.git-radar', 'phase.resources', 'phase.lock-refreshed', 'phase.hook',
+  // A verification's own bookkeeping (steady-console phase 17): the Docker
+  // engine's probe, the pass going on past a red, a baseline line measured
+  // again — read on the phase page, never an item of Your turn.
+  'phase.verify-probe', 'phase.verify-continued', 'phase.verify-baseline-remeasured',
+]);
+
+/** Is this frame one of the runner's telemetry lines? */
+export function isTelemetryLine(event: string, data: unknown): boolean {
+  if (event !== 'run:journal' || !data || typeof data !== 'object') return false;
+  const line = (data as { event?: unknown }).event;
+  return typeof line === 'string' && RUNNER_TELEMETRY_LINES.includes(line);
+}
+
+/** An `accounts` frame that moved only today's tally (`emitAccounts('tally')`)? */
+export function isTallyOnly(event: string, data: unknown): boolean {
+  return event === 'accounts' && (data as { tally?: unknown } | null | undefined)?.tally === true;
+}
+
+/** Does this event move the inbox's input revision? */
+export function movesInbox(event: string, data: unknown): boolean {
+  if (!INBOX_SOURCES.some((prefix) => event.startsWith(prefix))) return false;
+  return !INBOX_QUIET_EVENTS.includes(event) && !isHookLine(event, data) && !isTelemetryLine(event, data)
+    && !isTallyOnly(event, data);
+}
+
+/** Does this event move the runs list's input revision? A run frame or the radar — not a partial, a digest or a hook line. */
+export function movesRuns(event: string, data: unknown): boolean {
+  if (!event.startsWith('run:') && !event.startsWith('repo:')) return false;
+  return !INBOX_QUIET_EVENTS.includes(event) && !isHookLine(event, data);
+}
 import {
   RECOVERY_TITLES, recoveryKey,
   type RecoveryClass, type RecoveryFacts, type RecoveryRequest,
@@ -165,7 +242,7 @@ import {
   type Evidence, type PolicyScope, type PermissionProfile,
 } from './runner/approvals.ts';
 import {
-  AUTO_GRANT_REASONS, ETA_POOL_MS, EVENT_BUFFER, HOOK_EVENTS_PER_MINUTE, HookPayloadError, HookRateError, INBOX_SOURCES, MAX_TIMER_MS, OUTCOME_INBOX_DEBOUNCE_MS, OUTCOME_INBOX_MAX_AGE_MS, PhaseClaimedError, RecoveryBusyError, UNSUPERVISED_WAIT_DEFAULT_MS, autoRecoveryClass, bucketLabel, describeExit, describeToolInput, effortOf, gitPorcelain, gitRead, lockView, modelAlias, phaseLive, ptyClaudeSessions, recoveryActions, recoveryOwner, seedSkills, situationOfHalt, titleOf, etaPhaseFacts, remainingFloors, type AutoRecoverResult, type Cached, type ControlResult, type DriveVehicle, type EtaPool, type EvidenceView, type LiveEvent, type LiveListener, type LockRelease, type PhaseDiagnosis, type PhaseLive, type PhaseLockView, type PhaseView, type PlanDetail, type PlanSizing, type PlanSummary, type QaOutcome, type RecoveryAction, type RouteView, blockedByView, qaHeldBy,
+  AUTO_GRANT_REASONS, ETA_POOL_MS, EVENT_BUFFER, HOOK_EVENTS_PER_MINUTE, HookPayloadError, HookRateError, INBOX_QUIET_EVENTS, INBOX_SOURCES, MAX_TIMER_MS, OUTCOME_INBOX_DEBOUNCE_MS, OUTCOME_INBOX_MAX_AGE_MS, PhaseClaimedError, RecoveryBusyError, UNSUPERVISED_WAIT_DEFAULT_MS, autoRecoveryClass, bucketLabel, describeExit, describeToolInput, effortOf, gitPorcelain, gitRead, lockView, modelAlias, phaseLive, ptyClaudeSessions, recoveryActions, recoveryOwner, seedSkills, situationOfHalt, titleOf, etaPhaseFacts, remainingFloors, type AutoRecoverResult, type Cached, type ControlResult, type DriveVehicle, type EtaPool, type EvidenceView, type LiveEvent, type LiveListener, type LockRelease, type PhaseDiagnosis, type PhaseLive, type PhaseLockView, type PhaseView, type PlanDetail, type PlanSizing, type PlanSummary, type QaOutcome, type RecoveryAction, type RouteView, blockedByView, qaHeldBy,
 } from './service-core.ts';
 import { factsFor, splitSituation } from '../shared/fact-map.js';
 import type { Service } from './service.ts';
@@ -180,6 +257,7 @@ import { G5_ERRAND_HOW } from '../shared/turn-model.js';
 import { answeredByItem, grantedByItem, ruleFamilyOf, wallOfHookDenial } from './permissions/walls.ts';
 import { callMatches, callSubject } from './permissions/grants.ts';
 import { readFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { haltedPushWords } from './turn/compose.ts';
 
 /**
@@ -189,6 +267,14 @@ import { haltedPushWords } from './turn/compose.ts';
  * on a stale board once the machine has recovered.
  */
 export const BOARD_RETRY_MS = 60_000;
+
+/**
+ * How long a lint verdict that RAN and is red stays the answer with no file
+ * changed (steady-console phase 4, #487): one converge period. A green verdict
+ * keeps the revision; a red one is asked again after this, and Recover asks
+ * again over a held red at once (`lint(slug, { fresh: true })`).
+ */
+export const RED_LINT_TTL_MS = 5 * 60_000;
 
 export abstract class ServiceLive extends ServiceBase {
   /**
@@ -285,6 +371,48 @@ export abstract class ServiceLive extends ServiceBase {
   protected inboxRevision = 0;
   /** True only while the debounced tick emits — see `nudgeInbox`. */
   private inboxEcho = false;
+  /** The runs list's input revision: every run frame but a partial or a hook line, the radar, an inbox write. */
+  protected runsRevision = 0;
+  /** Boards read since start: a plan list built while one was being read is rebuilt once it lands (#684). */
+  protected boardsLanded = 0;
+
+  /** What the inbox is a function of, shapes aside — one comparable string. */
+  protected inboxInputs(): string {
+    const plans = (this.store?.list() ?? []).map((record) => `${record.slug}@${record.revision}`).join(',');
+    return `g${this.generation}|r${this.inboxRevision}|${plans}`;
+  }
+
+  /**
+   * The revisions a page read of the inbox and of Your turn would answer at
+   * now, named without building anything — what `x-phase-console-rev` and the
+   * stream's `inbox` and `turn` frames carry (#652 item 5). A process's own:
+   * a restart starts every revision again, so a page never matches across one.
+   */
+  pageRevs(): { inbox: string; turn: string } {
+    const inbox = revisionOf(`${PROCESS_REV}|${this.inboxInputs()}`);
+    return { inbox, turn: turnRevOf(inbox, this.turnRevision) };
+  }
+
+  /** Move the input revisions an event moves — before its frame is written. */
+  private moveRevisions(event: string, data: unknown): void {
+    // `??=`-safe: an emit from a base constructor runs before these fields exist.
+    if (event === 'inbox') {
+      // A direct `inbox` event — an ack, an issue draft, a gate answer landing
+      // — says the inbox changed. The debounced tick is only the echo of a
+      // source event that has already moved the revision.
+      if (!this.inboxEcho) {
+        this.inboxRevision++;
+        this.runsRevision = (this.runsRevision ?? 0) + 1;
+      }
+      return;
+    }
+    if (event === 'turn') {
+      this.turnRevision = (this.turnRevision ?? 0) + 1;
+      return;
+    }
+    if (movesRuns(event, data)) this.runsRevision = (this.runsRevision ?? 0) + 1;
+    if (movesInbox(event, data)) this.inboxRevision++;
+  }
 
   /* ---------------------------------------------------------------- *
    * Live updates
@@ -305,14 +433,51 @@ export abstract class ServiceLive extends ServiceBase {
     return this.eventLog.filter((entry) => entry.id > id);
   }
 
+  /** The run's live lanes — `ServiceRuns.runLiveness`, which a run frame's summary reads. */
+  abstract runLiveness(slug: string, state: RunState | null): LaneLiveness[];
+
+  /**
+   * Each run's wire revision (steady-console phase 7, N-58): moved by every
+   * `run:run` and `run:state` it emits, newest-touched last, and bounded — a
+   * run past the bound starts again at 1, which no reader compares across.
+   */
+  private runRevs = new Map<string, number>();
+  private nextRunRev(runId: string): number {
+    // `??=`: an emit from a base constructor runs before this field exists.
+    const revs = (this.runRevs ??= new Map());
+    const rev = (revs.get(runId) ?? 0) + 1;
+    revs.delete(runId);
+    revs.set(runId, rev);
+    if (revs.size > RUN_REVS_MAX) revs.delete(revs.keys().next().value!);
+    return rev;
+  }
+
   emit(event: string, data: unknown): void {
     const id = ++this.eventCursor;
-    this.eventLog.push({ id, event, data });
+    // The revisions move BEFORE the frame is written (steady-console phase 43,
+    // #652 item 5): a page's `inbox` and `turn` ticks carry the revision a read
+    // would answer at, so a tick whose revision the page already holds costs
+    // no request at all — and an ack's own tick must name the revision it made.
+    this.moveRevisions(event, data);
+    if ((event === 'inbox' || event === 'turn') && data && typeof data === 'object' && !('rev' in data)) {
+      data = { ...(data as Record<string, unknown>), rev: this.pageRevs() };
+    }
+    // What a stream writes (N-58): a run frame is its summary and a revision,
+    // and the log keeps THAT, never the record by reference — a replay of 200
+    // events once held up to 200 whole records. Listeners in this process
+    // still receive the record itself; the wire form rides fourth.
+    const deps: WireFrameDeps = {
+      rev: (runId) => this.nextRunRev(runId),
+      liveness: (slug, state) => this.runLiveness(slug, state),
+      boardDone: (slug) => this.heldBoardDone(slug),
+    };
+    const wire = wireFrame(event, data, deps);
+    this.eventLog.push({ id, event, data: wire });
     if (this.eventLog.length > EVENT_BUFFER) this.eventLog.shift();
     for (const listener of this.listeners) {
-      try { listener(event, data, id); } catch { /* a dead client must not stop the others */ }
+      try { listener(event, data, id, wire); } catch { /* a dead client must not stop the others */ }
     }
-    this.nudgeInbox(event);
+    this.nudgeInbox(event, data);
     // A run that reads resolved has its trees swept now, not at the next boot (#333).
     if (event === 'run:state') this.noteRunResolved((data as { state?: RunState } | null)?.state);
   }
@@ -327,19 +492,14 @@ export abstract class ServiceLive extends ServiceBase {
    * single fetch. Debounced because a boarding run emits a burst and an inbox
    * that refetched per event would be the noisiest thing on the wire.
    */
-  private nudgeInbox(event: string): void {
-    if (event === 'inbox') {
-      // A direct `inbox` event — an ack, an issue draft, a gate answer landing
-      // — says the inbox changed. The debounced tick below is only the echo of
-      // a source event that has already moved the revision.
-      if (!this.inboxEcho) this.inboxRevision++;
-      return;
-    }
-    if (!INBOX_SOURCES.some((prefix) => event.startsWith(prefix))) return;
-    // The inbox's input revision moves at once, on every such event — the
-    // memo in `attention()` is keyed on it (#75) — while the client's refetch
-    // tick below stays debounced.
-    this.inboxRevision++;
+  private nudgeInbox(event: string, data: unknown): void {
+    // A direct `inbox` event moved its revision in `moveRevisions`; a `turn`
+    // event is its own tick.
+    if (event === 'inbox' || event === 'turn') return;
+    if (!movesInbox(event, data)) return;
+    // The inbox's input revision moved at once (`moveRevisions`) — the memo in
+    // `attention()` is keyed on it (#75) — while the client's refetch tick
+    // below stays debounced.
     if (this.inboxTimer) return;
     this.inboxTimer = setTimeout(() => {
       this.inboxTimer = null;
@@ -347,6 +507,16 @@ export abstract class ServiceLive extends ServiceBase {
       try { this.emit('inbox', { at: new Date().toISOString() }); } finally { this.inboxEcho = false; }
     }, 400);
     this.inboxTimer.unref?.();
+  }
+
+  /**
+   * Tell the page to read its inbox again WITHOUT saying the inbox changed
+   * (#681): a rebuild that has just landed is the current one, so its revision
+   * stays — the same echo the debounced tick above sends.
+   */
+  protected tellInbox(): void {
+    this.inboxEcho = true;
+    try { this.emit('inbox', { at: new Date().toISOString() }); } finally { this.inboxEcho = false; }
   }
 
   /**
@@ -512,6 +682,22 @@ export abstract class ServiceLive extends ServiceBase {
       default:
         break;
     }
+  }
+
+  /**
+   * A halt the SERVICE wrote on a stored run, with no runner to emit it — the
+   * identity park of a run no loop drives (steady-console phase 5, N-1, N-35):
+   * the page is told, and the halt is announced exactly as a runner's is,
+   * once per run and status (`notifiedRun`), in the composer's words.
+   */
+  protected announceStoredHalt(state: RunState): void {
+    this.emit('run:state', { state });
+    if (state.status !== 'halted' || this.notifiedRun.get(state.id) === state.status) return;
+    this.notifiedRun.set(state.id, state.status);
+    const said = haltedPushWords(state.slug, state.halt);
+    this.announce('halted', {
+      title: said.title, body: said.body, tag: tagFor('run', state.id, 'halted'),
+    }, { slug: state.slug, runId: state.id });
   }
 
   /**
@@ -1210,6 +1396,7 @@ export abstract class ServiceLive extends ServiceBase {
     // under its old revision; it is simply never removed.
     for (const key of [...this.qaModes.keys()]) if (key.startsWith(`${slug}#`)) this.qaModes.delete(key);
     this.lints.delete(slug);
+    this.boardTexts.delete(slug);
     for (const key of [...this.sessionPlans.keys()]) if (key.startsWith(`${slug}::`)) this.sessionPlans.delete(key);
     const record = this.store?.get(slug);
     if (record) this.search.update(record);
@@ -1611,19 +1798,28 @@ export abstract class ServiceLive extends ServiceBase {
     // 10× is structurally impossible, not merely unobserved. **Never quote it
     // as a measured fact.** See the P6 and P9 handoffs.
     //
-    // A read that TIMED OUT is not an answer (#44): it stays cached — so a busy
-    // machine is not asked again on every request — but only for
-    // `BOARD_RETRY_MS`, after which the next read tries the engine again. It
-    // used to be this revision's board until the plan next moved, which after
-    // lock writes stopped moving the revision could be hours.
+    // A read that TIMED OUT is not an answer (#44), nor one that died — a
+    // signal, an exit at 128 or above, exit 70, a spawn that never started
+    // (#497, steady-console phase 2): it stays cached — so a busy machine is
+    // not asked again on every request — but only for `BOARD_RETRY_MS`, after
+    // which the next read tries the engine again. It used to be this revision's
+    // board until the plan next moved, which after lock writes stopped moving
+    // the revision could be hours.
     const hit = this.boards.get(slug);
-    if (hit?.revision === record.revision && hit.settled?.timedOut
+    if (hit?.revision === record.revision && (hit.settled?.timedOut || hit.settled?.unreadable)
       && Date.now() - (this.boardTimeouts.get(slug) ?? 0) >= BOARD_RETRY_MS) this.boards.delete(slug);
     return this.cached(this.boards, slug, record.revision, async () => {
-      const started = Date.now();
+      // A closed plan whose kept board is current costs no engine call (N-59).
+      const kept = this.keptBoard(record);
+      if (kept) return kept;
+      const read = this.readStamp(record);
+      const started = read.from;
       const result = await run(this.engineOpts(), 'phase-graph.sh', [slug, '--memory-block']);
       const board = readMemoryBlock(result);
-      if (!board.error) this.rememberGoodBoard(slug, board);
+      // A plan list answered without this board is built again once it lands (#684).
+      this.boardsLanded = (this.boardsLanded ?? 0) + 1;
+      if (!board.error) this.rememberGoodBoard(slug, board, read);
+      else if (board.unreadable && !board.timedOut) this.boardTimeouts.set(slug, Date.now());
       else if (board.timedOut) {
         const now = Date.now();
         const good = this.lastGoodBoard(slug);
@@ -1631,8 +1827,10 @@ export abstract class ServiceLive extends ServiceBase {
         // What a person reconstructing a slow page needs: how long the read
         // really took (queue wait included — `ms` on `engine.command` is the
         // script alone), how loaded the machine was, and what the page got.
+        // …and which class of the pool the read queued in (N-59): a board
+        // read is a page read, the runner's own reads go ahead of it.
         log.warn('engine.board-timeout', {
-          slug, ms: now - started, runMs: result.ms, load: loadavg().map((l) => Math.round(l * 100) / 100),
+          slug, class: 'page', ms: now - started, runMs: result.ms, load: loadavg().map((l) => Math.round(l * 100) / 100),
           ...engineQueue(), served: good ? 'last-good' : 'empty', ...(good ? { ageMs: now - good.at } : {}),
         });
       }
@@ -1649,7 +1847,9 @@ export abstract class ServiceLive extends ServiceBase {
    * is: acting on an old board is how a finished phase gets boarded twice.
    */
   protected pageBoard(board: Board, slug: string): Board {
-    if (!board.timedOut) return board;
+    // …and so is one that died (#497): the page shows the last good board,
+    // marked stale, never the empty one.
+    if (!board.timedOut && !board.unreadable) return board;
     // The previous process's reading too (#96): a restart must not turn "the
     // board is slow" into "nothing is done".
     const good = this.lastGoodBoard(slug);
@@ -1743,8 +1943,29 @@ export abstract class ServiceLive extends ServiceBase {
     const args = phase == null
       ? [slug, '--qa-mode']
       : [slug, '--qa-mode', String(phase)];
-    return this.cached(this.qaModes, key, record.revision, async () =>
-      readQaMode(await run(this.engineOpts(), 'phase-graph.sh', args, { slug, revision: record.revision })));
+    // An unreadable `unknown` is not this revision's regime (#497): kept
+    // `BOARD_RETRY_MS` at most, the board's rule, then read again.
+    const hit = this.qaModes.get(key);
+    if (hit?.revision === record.revision && hit.settled?.unreadable
+      && Date.now() - (this.qaTimeouts.get(key) ?? 0) >= BOARD_RETRY_MS) this.qaModes.delete(key);
+    return this.cached(this.qaModes, key, record.revision, async () => {
+      // A closed plan's plan-level regime, kept and current, costs no engine
+      // call (N-59) — the board's rule (`keptBoard`).
+      const keeps = phase == null && this.isClosedPlan(slug);
+      const kept = keeps ? this.keptQaMode(record) : null;
+      if (kept) return kept;
+      const read = this.readStamp(record);
+      // A regime that will be kept is read fresh, never from the engine's
+      // revision cache: an answer cached from a read that started before a
+      // file moved would be kept as read after it.
+      const mode = readQaMode(await run(this.engineOpts(), 'phase-graph.sh', args, keeps ? undefined : { slug, revision: record.revision }));
+      if (mode.unreadable) this.qaTimeouts.set(key, Date.now());
+      else if (keeps) this.rememberQaMode(record, mode, read);
+      // The last regime the engine answered, for a build that cannot wait on
+      // the next read (`contextKnown`, #681).
+      if (phase == null && !mode.unreadable) this.lastQaModes.set(slug, mode);
+      return mode;
+    });
   }
 
   /**
@@ -1755,13 +1976,20 @@ export abstract class ServiceLive extends ServiceBase {
    * that has ASKED for the lint should get. `detail()` does not; see the note
    * there.
    */
-  async lint(slug: string): Promise<LintResult | null> {
+  async lint(slug: string, opts: { fresh?: boolean } = {}): Promise<LintResult | null> {
     const record = this.store?.get(slug);
     if (!record?.plan?.phased) return null;
     // A verdict that timed out or could not run is not an answer: cached for
     // `BOARD_RETRY_MS`, as the board's is (#44), then asked again. Converge and
     // Recover decide a stop about the plan on this read (control-tower phase 81,
     // #97), and a busy minute must not become the revision's answer.
+    //
+    // A verdict that RAN and is red lives `RED_LINT_TTL_MS` at most
+    // (steady-console phase 4, #487), then is asked again with no file changed:
+    // the revision moves only with the plan's and the handoffs' mtimes, so one
+    // spurious `VALIDATE FAIL` stayed the answer for Recover and Converge until
+    // somebody `touch`ed a handoff — the workaround #487 and #474 both wrote
+    // down. `fresh` asks again over a held red at once: Recover's press.
     // F36 is TOLD the workflow timeouts (control-tower phase 14, #40): learn the
     // ones this plan's `Waits on:` refs name before the lint reads them — once
     // per run id, bounded — and a newly learned one re-lints this revision.
@@ -1773,6 +2001,17 @@ export abstract class ServiceLive extends ServiceBase {
     const hit = this.lints.get(slug);
     if (hit?.revision === record.revision && (hit.settled?.timedOut || hit.settled?.crashed)
       && Date.now() - (this.lintTimeouts.get(slug) ?? 0) >= BOARD_RETRY_MS) this.lints.delete(slug);
+    else if (hit?.revision === record.revision && hit.settled && !hit.settled.ok) {
+      // When the held red landed: `knownLints` remembers it with its time —
+      // the same verdict, by identity; anything else is read as expired.
+      const known = this.knownLints.get(slug);
+      const landed = known?.lint === hit.settled ? known.at : 0;
+      if (opts.fresh || Date.now() - landed >= RED_LINT_TTL_MS) {
+        this.lints.delete(slug);
+        // The engine keys the same verdict by the same revision, for longer.
+        invalidate(slug, 'validate.sh');
+      }
+    }
     return this.cached(this.lints, slug, record.revision, async () => {
       const lint = readLint(await run(this.engineOpts(), 'validate.sh', [slug], { slug, revision: record.revision }));
       // Remembered past this revision only when it proved something (#44).
@@ -1838,11 +2077,22 @@ export abstract class ServiceLive extends ServiceBase {
       )));
   }
 
+  /**
+   * The board as the terminal draws it — `GET /api/plans/<slug>/board`, and
+   * the detail's `boardText` once read for the revision (N-59: the detail
+   * never waits for it).
+   */
   async boardText(slug: string): Promise<string> {
     const record = this.store?.get(slug);
     if (!record) return '';
-    return readBoardText(await run(this.engineOpts(), 'phase-graph.sh', [slug], { slug, revision: record.revision }));
+    const revision = record.revision;
+    const text = readBoardText(await run(this.engineOpts(), 'phase-graph.sh', [slug], { slug, revision }));
+    this.boardTexts.set(slug, { revision, text });
+    return text;
   }
+
+  /** Each plan's board text as last read, and for which revision — `detail()` carries it only for the current one. */
+  private readonly boardTexts = new Map<string, { revision: number; text: string }>();
 
   /** The boot prompt for a phase, copied verbatim from the engine. */
   async bootPrompt(slug: string, phase: number): Promise<string> {
@@ -1951,13 +2201,29 @@ export abstract class ServiceLive extends ServiceBase {
        * no person.
        */
       door?: PressDoor;
+      /**
+       * A delegate's approval (steady-console phase 26, #564): the grant it is
+       * made under. Read live from the engine and held to its scope — the
+       * delegate it names (`by`), its phases and class, its expiry, its
+       * revocation — and never through a run's lane (`session`), whatever
+       * name the press claims. A grant that reaches the gate opens it as
+       * `Door: delegated:<id>`; one that does not refuses, and the gate stays shut.
+       */
+      delegation?: string;
     },
-  ): Promise<{ ok: boolean; gate: GateStatus | null; detail: string; resumed?: boolean }> {
+  ): Promise<{ ok: boolean; gate: GateStatus | null; detail: string; resumed?: boolean; status?: number; delegation?: string }> {
     if (!this.flags.allowWrites) {
       return { ok: false, gate: null, detail: 'Writes are disabled. Restart with --allow-writes to enable them.' };
     }
     const record = this.store?.get(slug);
     if (!record || !this.root) return { ok: false, gate: null, detail: `No plan named ${slug}.` };
+    const delegation = opts.approve && typeof opts.delegation === 'string' ? opts.delegation.trim() : '';
+    if (delegation) {
+      const refused = await this.delegatedRefusal(slug, {
+        id: delegation, by: opts.by ?? '', cover: 'gates', phase, ...(opts.door ? { door: opts.door } : {}),
+      });
+      if (refused) return { ok: false, gate: null, status: 403, detail: `Refused: ${refused}. The gate stays shut.` };
+    }
     // A manual gate is a person's (#174) — and since phase 131 (#208) the test
     // is the press's DOOR, not its User-Agent: a session's token, the
     // supervisor's bearer or a chat act nobody confirmed is refused here with
@@ -1967,7 +2233,7 @@ export abstract class ServiceLive extends ServiceBase {
     const mode = this.ownerDoorMode();
     const person = isPersonDoor(opts.door, mode);
     const manual = gateKindOf(gateDetail?.gateCheck, gateDetail?.gated ?? false, this.gateVocab) === 'human';
-    if (opts.approve && !person && manual) {
+    if (opts.approve && !person && manual && !delegation) {
       log.warn('gate.approve-refused', { slug, phase, by: opts.by, via: opts.actor?.via ?? null, door: opts.door ?? null });
       return {
         ok: false,
@@ -1978,7 +2244,7 @@ export abstract class ServiceLive extends ServiceBase {
     }
     // With no owner key a press from this machine is taken as a person's, as it
     // always was — and the approval says so, so nobody reads more into it.
-    const unenrolled = opts.approve && manual && opts.door === 'local' && mode === 'unenrolled'
+    const unenrolled = opts.approve && manual && opts.door === 'local' && mode === 'unenrolled' && !delegation
       ? ' It came through the local door: this console has no owner key yet, so a press from this machine counts as a person\'s.'
       : '';
 
@@ -1988,14 +2254,15 @@ export abstract class ServiceLive extends ServiceBase {
         planWrite(
           {
             action: 'gate-approve' as const, slug, phase, by: opts.by, reason: opts.note, revoke: !opts.approve,
-            ...(person ? { door: 'console' as const } : {}),
+            ...(delegation ? { delegation } : person ? { door: 'console' as const } : {}),
           },
-          { root: this.root.path, docsDir: this.root.docsDir },
+          { root: this.root.path, docsDir: this.root.docsDir, noteMax: this.gateVocab.noteMax },
         ),
         { scriptsDir: this.flags.scriptsDir, root: this.root.path },
       );
     } catch (error) {
-      return { ok: false, gate: null, detail: (error as Error).message };
+      // A note over the one limit (#568) is the request's fault — refused, never cut.
+      return { ok: false, gate: null, detail: (error as Error).message, ...(error instanceof WriteError ? { status: 400 } : {}) };
     }
 
     // The write touched one file of one plan (`gate-status.md`, which moves
@@ -2006,7 +2273,17 @@ export abstract class ServiceLive extends ServiceBase {
     const gate = await this.gateStatus(slug, phase);
     this.gateRead(slug, phase, gate);
     const ok = opts.approve ? Boolean(gate?.clear) : outcome.ok;
-    log.info('gate.approve', { slug, phase, approve: opts.approve, ok, by: opts.by, code: outcome.code });
+    log.info('gate.approve', {
+      slug, phase, approve: opts.approve, ok, by: opts.by, code: outcome.code,
+      door: delegation ? `delegated:${delegation}` : opts.door ?? null, ...(delegation ? { delegation } : {}),
+    });
+    // Every use of a grant is recorded as what it is (#564): once, under the
+    // key the record's fold reads the same row by, so a restart writes no second line.
+    if (ok && delegation) {
+      this.delegationEvents().note(`used:${slug}:${delegation}:gate:${phase}:${new Date().toISOString().slice(0, 10)}`, 'gate.delegation-used', {
+        slug, id: delegation, delegate: opts.by ?? null, kind: 'gate', phase, door: opts.door ?? null,
+      });
+    }
     // Every Your turn item bound to this gate settles with it (#371): its
     // proof reads the gate's row, and the gate now reads clear.
     if (ok && opts.approve) {
@@ -2016,11 +2293,11 @@ export abstract class ServiceLive extends ServiceBase {
     }
     // A gate a person approved is Done on Your turn (turn-by-turn phase 5): a
     // gate writes no run journal line, so its settled record is kept here.
-    if (ok && opts.approve && person) {
+    if (ok && opts.approve && (person || delegation)) {
       this.recordSettled({
         item: inboxItemId({ kind: 'gate', slug, phase }), at: new Date().toISOString(), source: 'gate', outcome: 'passed',
         by: opts.by ?? opts.actor?.by ?? 'a person', title: `Open the gate on Phase ${phase} of ${slug}`,
-        what: 'Approved the gate', slug, phase,
+        what: delegation ? `Approved the gate under delegation ${delegation}` : 'Approved the gate', slug, phase,
       });
     }
 
@@ -2040,12 +2317,177 @@ export abstract class ServiceLive extends ServiceBase {
       ok,
       gate,
       ...(resumed ? { resumed } : {}),
+      ...(delegation && ok ? { delegation } : {}),
       detail: ok
         ? (opts.approve
-          ? `Gate approved for ${slug} phase ${phase}${resumed ? ' — the run is continuing' : ''}.${unenrolled}`
+          ? `Gate approved for ${slug} phase ${phase}${delegation ? ` by ${opts.by} under delegation ${delegation}` : ''}${resumed ? ' — the run is continuing' : ''}.${unenrolled}`
           : `Gate approval revoked for ${slug} phase ${phase} — the gate is back in force.`)
         : (outcome.stderr || outcome.stdout).trim() || 'The write did not change the gate.',
     };
+  }
+
+  /* ---------------------------------------------------------------- *
+   * Gate delegations (steady-console phase 26, #564, N-23)
+   * ---------------------------------------------------------------- */
+
+  private delegationRecord: DelegationEvents | null = null;
+
+  /** The once-only record of what happened to the grants — granted, used, revoked, expired, refused. */
+  delegationEvents(): DelegationEvents {
+    this.delegationRecord ??= new DelegationEvents(join(INSTANCE_STATE_DIR, 'gate-delegation-events.ndjson'));
+    return this.delegationRecord;
+  }
+
+  /**
+   * Why a delegate's press is refused, or null when its grant carries it — the
+   * one test the gate route, the card route and the supervisor's two tools
+   * share. The door first: a run's lane (`session`) never acts as a delegate,
+   * whatever name it claims, and the console's own door and a checker carry no
+   * delegation. Then the grant, read LIVE from the engine (a grant expires on
+   * the clock): it must be this plan's, live, name the delegate the press
+   * names, cover what is pressed and — for a gate — reach that phase's gate.
+   * A read that died is "could not be read", never "delegated". Every refusal
+   * is recorded (`gate.delegation-refused`).
+   */
+  async delegatedRefusal(
+    slug: string, press: { id: string; by: string; cover: string; door?: PressDoor; phase?: number; card?: string },
+  ): Promise<string | null> {
+    const why = await (async (): Promise<string | null> => {
+      if (press.door === 'session') return 'a lane of a run never acts as a delegate, whatever name it claims';
+      if (!press.door || press.door === 'checker' || press.door === 'console') {
+        return `the ${press.door ?? 'unnamed'} door carries no delegation — a delegate presses through this machine's console or the supervisor`;
+      }
+      if (!/^[0-9a-f]{12}$/.test(press.id)) return 'a delegation is named by its grant id: twelve hex characters';
+      if (!press.by.trim()) return 'a delegate\'s press names the delegate (`by`)';
+      const read = await readDelegations(this.engineOpts(), slug, press.cover === 'gates' ? press.phase : undefined);
+      if (read.kind === 'unreadable') return `${slug}'s delegations could not be read (${read.detail}) — a grant that cannot be read carries nothing`;
+      return delegationReaches(read.grants.find((grant) => grant.id === press.id), {
+        id: press.id, slug, by: press.by.trim(), cover: press.cover,
+      });
+    })();
+    if (why) {
+      this.delegationEvents().note(`refused:${slug}:${press.id}:${Date.now()}:${randomBytes(4).toString('hex')}`, 'gate.delegation-refused', {
+        slug, id: press.id, by: press.by, door: press.door ?? null, cover: press.cover,
+        ...(press.phase ? { phase: press.phase } : {}), ...(press.card ? { card: press.card } : {}), why,
+      });
+    }
+    return why;
+  }
+
+  /**
+   * Delegate a plan's manual gates — and, as `covers` says, its approval
+   * cards — to a named delegate until an expiry (steady-console phase 26,
+   * #564). A PERSON's press only: the router already refused an agent's door
+   * and asked the owner's fresh touch on a console with a key; here a press
+   * that is not a person's door is refused again, and `gate-approve.sh`
+   * refuses any door but the console's and a terminal on its own. A grant is
+   * immutable: wider or longer is a NEW grant.
+   */
+  async grantGateDelegation(
+    slug: string,
+    grant: { delegate: string; expires: string; phases?: number[]; class?: string; covers?: string[]; by?: string; actor?: Actor; door?: PressDoor },
+  ): Promise<{ ok: boolean; status: number; detail: string; grant?: Delegation }> {
+    if (!this.flags.allowWrites) return { ok: false, status: 403, detail: 'Writes are disabled. Restart with --allow-writes to enable them.' };
+    const record = this.store?.get(slug);
+    if (!record?.plan || !this.root) return { ok: false, status: 404, detail: `No plan named ${slug}.` };
+    if (!isPersonDoor(grant.door, this.ownerDoorMode())) {
+      this.delegationEvents().note(`refused:${slug}:grant:${Date.now()}:${randomBytes(4).toString('hex')}`, 'gate.delegation-refused', {
+        slug, delegate: grant.delegate, door: grant.door ?? null, why: 'a grant comes only through a person\'s door',
+      });
+      return { ok: false, status: 403, detail: `A delegation of ${slug}'s gates is a person's to grant — the ${grant.door ?? 'unnamed'} door grants nothing.` };
+    }
+    let outcome;
+    try {
+      outcome = await runWrite(
+        planWrite({
+          action: 'gate-delegate', slug, delegate: grant.delegate, expires: grant.expires,
+          ...(grant.phases?.length ? { phases: grant.phases } : {}), ...(grant.class ? { class: grant.class } : {}),
+          ...(grant.covers?.length ? { covers: grant.covers } : {}),
+          by: grant.by ?? grant.actor?.by, door: 'console',
+        }, { root: this.root.path, docsDir: this.root.docsDir }),
+        { scriptsDir: this.flags.scriptsDir, root: this.root.path },
+      );
+    } catch (error) {
+      return { ok: false, status: error instanceof WriteError ? 400 : 500, detail: (error as Error).message };
+    }
+    const id = /delegation ([0-9a-f]{12}) to /.exec(`${outcome.stdout ?? ''}`)?.[1];
+    if (!outcome.ok || !id) {
+      return { ok: false, status: outcome.code === 2 ? 400 : 409, detail: `${outcome.stderr || outcome.stdout}`.trim() || 'The grant was not written.' };
+    }
+    this.reread(slug);
+    const read = await readDelegations(this.engineOpts(), slug);
+    const made = read.kind === 'ok' ? read.grants.find((one) => one.id === id) : undefined;
+    if (made) foldDelegationEvents(this.delegationEvents(), slug, [made]);
+    return {
+      ok: true, status: 200, ...(made ? { grant: made } : {}),
+      detail: `Delegated ${slug}'s gates to ${grant.delegate}${made ? ` until ${made.expires}` : ''} (delegation ${id}).`,
+    };
+  }
+
+  /** End a grant — from any door: ending one only takes authority away. */
+  async revokeGateDelegation(
+    slug: string, id: string, opts: { by?: string; actor?: Actor; door?: PressDoor } = {},
+  ): Promise<{ ok: boolean; status: number; detail: string; grant?: Delegation }> {
+    if (!this.flags.allowWrites) return { ok: false, status: 403, detail: 'Writes are disabled. Restart with --allow-writes to enable them.' };
+    if (!this.store?.get(slug) || !this.root) return { ok: false, status: 404, detail: `No plan named ${slug}.` };
+    let outcome;
+    try {
+      outcome = await runWrite(
+        planWrite({
+          action: 'gate-delegate', slug, revokeDelegation: id, by: opts.by ?? opts.actor?.by,
+          ...(isPersonDoor(opts.door, this.ownerDoorMode()) ? { door: 'console' as const } : {}),
+        }, { root: this.root.path, docsDir: this.root.docsDir }),
+        { scriptsDir: this.flags.scriptsDir, root: this.root.path },
+      );
+    } catch (error) {
+      return { ok: false, status: error instanceof WriteError ? 400 : 500, detail: (error as Error).message };
+    }
+    if (!outcome.ok) {
+      const text = `${outcome.stderr || outcome.stdout}`.trim();
+      return { ok: false, status: /holds no delegation/.test(text) ? 404 : 409, detail: text || 'The grant was not ended.' };
+    }
+    this.reread(slug);
+    const read = await readDelegations(this.engineOpts(), slug);
+    const ended = read.kind === 'ok' ? read.grants.find((one) => one.id === id) : undefined;
+    if (ended) foldDelegationEvents(this.delegationEvents(), slug, [ended]);
+    return { ok: true, status: 200, ...(ended ? { grant: ended } : {}), detail: `Delegation ${id} of ${slug}'s gates is revoked.` };
+  }
+
+  /**
+   * Every grant of every plan, as the engine reads it now — Settings ▸
+   * Permissions' list. Reading is also when the record learns what happened
+   * since: a grant made in a person's terminal (granted), one past its expiry
+   * (expired), one ended (revoked) and each gate row a delegate wrote (used),
+   * each logged once. A plan whose grants cannot be read is named, never
+   * dropped and never read as holding none.
+   */
+  async gateDelegations(): Promise<{ grants: Delegation[]; unreadable: { slug: string; detail: string }[] }> {
+    const grants: Delegation[] = [];
+    const unreadable: { slug: string; detail: string }[] = [];
+    if (!this.store || !this.root) return { grants, unreadable };
+    const handoffs = this.root.handoffsDir ?? (this.root.docsDir ? join(this.root.docsDir, 'handoffs') : null);
+    if (!handoffs) return { grants, unreadable };
+    for (const record of this.store.list()) {
+      if (record.kind !== 'plan') continue;
+      const dir = join(handoffs, record.slug);
+      if (!existsSync(join(dir, 'gate-delegations.md'))) continue;
+      const read = await readDelegations(this.engineOpts(), record.slug);
+      if (read.kind === 'unreadable') { unreadable.push({ slug: record.slug, detail: read.detail }); continue; }
+      let uses: ReturnType<typeof delegatedRows> = [];
+      try { uses = delegatedRows(readFileSync(join(dir, 'gate-status.md'), 'utf8')); } catch { /* no gate rows yet */ }
+      foldDelegationEvents(this.delegationEvents(), record.slug, read.grants, uses);
+      grants.push(...read.grants);
+    }
+    return { grants, unreadable };
+  }
+
+
+  /** A plan's grants as the engine reads them now (the inbox's gate items, the Gate card). */
+  async planDelegations(slug: string, phase?: number): Promise<Delegation[] | null> {
+    const handoffs = this.root?.handoffsDir ?? (this.root?.docsDir ? join(this.root.docsDir, 'handoffs') : null);
+    if (!handoffs || !existsSync(join(handoffs, slug, 'gate-delegations.md'))) return [];
+    const read = await readDelegations(this.engineOpts(), slug, phase);
+    return read.kind === 'ok' ? read.grants : null;
   }
 
   /* ---------------------------------------------------------------- *
@@ -2516,17 +2958,53 @@ export abstract class ServiceLive extends ServiceBase {
     const [board, qaMode] = await Promise.all([this.board(record.slug), this.qaMode(record.slug)]);
     // The plan's runs ride along for the record-vs-board check (`healthIssues`
     // `record-ahead-of-board`): a run file is the only place a phase can read
-    // done while the board does not.
-    const source = this.root && record.plan?.phased
-      ? planRuns ?? listRuns(this.root.path, record.slug, this.liveRunIds())
-      : [];
-    const runs = source.map((run) => ({
-      id: run.id, status: run.status, phases: run.phases,
-      // …and its start-door answers, so plan health does not report as
-      // unanswered a command the operator already approved.
-      ...(run.verifyApprovals ? { verifyApprovals: run.verifyApprovals } : {}),
-    }));
+    // done while the board does not. From the run index (steady-console phase
+    // 6, N-56) — a summary per run, never a parse — unless the caller already
+    // holds the records (`detail()`).
+    if (!this.root || !record.plan?.phased) return { record, board, qaMode, runs: [] };
+    const runs = planRuns
+      ? planRuns.map((run) => ({
+        id: run.id, status: run.status, phases: run.phases,
+        // …and its start-door answers, so plan health does not report as
+        // unanswered a command the operator already approved.
+        ...(run.verifyApprovals ? { verifyApprovals: run.verifyApprovals } : {}),
+      }))
+      : runSummaries(this.root.path, record.slug);
     return { record, board, qaMode, runs };
+  }
+
+  /**
+   * A plan's context from what this console ALREADY knows, without a read of
+   * the engine (#681) — or `undefined` when no board of the plan was ever read
+   * (there is then nothing to show but the read itself).
+   *
+   * The board is this revision's when it has landed and proved something, else
+   * the last good one — this process's, or the one before the restart — marked
+   * stale with its age, `pageBoard`'s rule. The QA regime is this revision's
+   * when it has landed, else the last one the engine answered, else `unknown`,
+   * which raises no QA row: the reading a failed read has always given.
+   *
+   * For a build that answers a PAGE and may not wait: the inbox's. It was
+   * `await board()` for every plan, so the first Your turn after a restart
+   * waited for the engine to read all 213 of the hub's plans — 74.7 s — and
+   * every later one waited again each time a session wrote a handoff. Nothing
+   * that ACTS reads this: the healer, the runs and a press at a door keep
+   * reading the engine, and a stale board never resolves a run.
+   */
+  protected contextKnown(record: PlanRecord): PlanContext | undefined {
+    if (!this.root || !record.plan?.phased) return undefined;
+    const landed = this.settled(this.boards, record.slug, record.revision);
+    let board: Board | undefined = landed && !landed.timedOut && !landed.unreadable ? landed : undefined;
+    if (!board) {
+      const good = this.lastGoodBoard(record.slug);
+      if (!good) return undefined;
+      board = { ...good.board, stale: { at: good.at, ageMs: Math.max(0, Date.now() - good.at) } };
+    }
+    const regime = this.settled(this.qaModes, record.slug, record.revision);
+    const qaMode: QaMode = regime && !regime.unreadable
+      ? regime
+      : this.lastQaModes.get(record.slug) ?? this.keptQaMode(record) ?? { mode: 'unknown' };
+    return { record, board, qaMode, runs: runSummaries(this.root.path, record.slug) };
   }
 
   /** `context()` with the board a page shows (`pageBoard`) — the plan page, the list and the portfolio (#44). */
@@ -2591,10 +3069,52 @@ export abstract class ServiceLive extends ServiceBase {
     };
   }
 
-  async summaries(): Promise<PlanSummary[]> {
-    const records = this.store?.list() ?? [];
+  /**
+   * `GET /api/plans`. A plan the person hid is left out (steady-console phase 7,
+   * N-33, #611) unless `withHidden` asks for them, and then every plan comes
+   * and each hidden one carries `hidden: true` — the Plans toolbar's "N hidden"
+   * list reads exactly that.
+   */
+  async summaries(opts: { withHidden?: boolean } = {}): Promise<PlanSummary[]> {
+    const hidden = new Set(this.prefs.hiddenPlans ?? []);
+    const records = (this.store?.list() ?? []).filter((r) => opts.withHidden || !hidden.has(r.slug));
     const contexts = await Promise.all(records.map((r) => this.pageContext(r)));
-    return contexts.map((ctx) => this.toSummary(ctx)).sort((a, b) => b.activity - a.activity);
+    return contexts
+      .map((ctx) => (hidden.has(ctx.record.slug) ? { ...this.toSummary(ctx), hidden: true as const } : this.toSummary(ctx)))
+      .sort((a, b) => b.activity - a.activity);
+  }
+
+  /**
+   * The plan list from what this console ALREADY knows (steady-console phase
+   * 43, #684) — what `GET /api/plans` answers when the boards it waits on are
+   * slower than `INBOX_SOON_MS`: each plan on this revision's board when it
+   * has landed, else on its last good one, marked stale with its age; a plan
+   * whose board was never read is its roster row — its name, title and path,
+   * `progress: 'unknown'` and `boardPending: true`, never a 0 that was not
+   * read. No engine read starts here, and nothing here waits.
+   */
+  summariesKnown(opts: { withHidden?: boolean } = {}): PlanSummary[] {
+    const hidden = new Set(this.prefs.hiddenPlans ?? []);
+    const records = (this.store?.list() ?? []).filter((r) => opts.withHidden || !hidden.has(r.slug));
+    return records
+      .map((record) => {
+        const known = this.contextKnown(record);
+        const summary: PlanSummary = known ? this.toSummary(known) : this.rosterSummary(record);
+        return hidden.has(record.slug) ? { ...summary, hidden: true as const } : summary;
+      })
+      .sort((a, b) => b.activity - a.activity);
+  }
+
+  /** A plan no board of which was ever read: its roster row (#684). */
+  private rosterSummary(record: PlanRecord): PlanSummary {
+    const phased = record.plan?.phased === true;
+    const board: Board = {
+      phased, states: {}, done: [], inProgress: [], stuck: [], ready: [], waiting: [], blockedBy: {}, qa: {},
+      ...(phased ? { error: 'the board is being read' } : {}),
+    };
+    const runs = this.root && phased ? runSummaries(this.root.path, record.slug) : [];
+    const { engineError: _reading, ...summary } = this.toSummary({ record, board, qaMode: { mode: 'unknown' }, runs });
+    return phased ? { ...summary, boardPending: true } : summary;
   }
 
   async portfolio(): Promise<Portfolio> {
@@ -2700,9 +3220,15 @@ export abstract class ServiceLive extends ServiceBase {
     // second open, or a reload, has it immediately.
     const lint = this.pageLint(slug, record.revision);
 
-    const [batches, boardText, gitInfo] = await Promise.all([
+    // The board TEXT is not awaited either (steady-console phase 6, N-59): the
+    // terminal's board is a bash run of its own — 27 s on a 42-phase plan
+    // under `/bin/bash` 3.2 at load ~30 — and the page draws it only when its
+    // Source fold opens, from `GET /api/plans/<slug>/board`. The detail carries
+    // it when this revision's is already read, and otherwise leaves it out.
+    const knownText = this.boardTexts.get(slug);
+    const boardText = plan?.phased && knownText?.revision === record.revision ? knownText.text : undefined;
+    const [batches, gitInfo] = await Promise.all([
       this.sessionPlan(slug, model),
-      plan?.phased ? this.boardText(slug) : Promise.resolve(''),
       record.planPath ? lastCommit(this.root.path, record.planPath) : Promise.resolve({}),
     ]);
 
@@ -3001,7 +3527,7 @@ export abstract class ServiceLive extends ServiceBase {
       },
       batches,
       sizing: this.planSizing(rows, ctx.board, sizes),
-      boardText,
+      ...(boardText !== undefined ? { boardText } : {}),
       lint,
       handoffs: record.handoffs.map((h) => ({
         phase: h.phase, file: h.file, title: h.title, status: h.status, completed: h.completed,
@@ -3170,7 +3696,11 @@ export abstract class ServiceLive extends ServiceBase {
       known: this.toolsSeen,
     }, file);
     this.journalPolicy(scope, edit);
-    return this.policy(edit.slug ?? null);
+    // The answer says what it wrote (N-18): a caller that put the plan in the
+    // wrong place read a 200 and its own plan's view, and never learned the
+    // edit had landed in the machine's file instead.
+    const written = { scope, slug: scope === 'plan' ? edit.slug as string : null, file };
+    return { ...this.policy(edit.slug ?? null), written };
   }
 
   /**
@@ -3412,12 +3942,19 @@ export abstract class ServiceLive extends ServiceBase {
       // talking to an old API. Without something to test, that shows up as a
       // wall of 404s and error toasts instead of "restart me".
       autopilot: true,
-      // True once the server files on disk are newer than this process. The
-      // browser reloads from disk; this process cannot.
+      // True once a later revision than the one this process booted touched
+      // what the server loads — `viewer/server`, `viewer/shared`, `scripts`,
+      // `bin` — a git fact, with the files' mtimes only where git cannot
+      // answer (steady-console phase 11, N-44). The browser reloads from
+      // disk; this process cannot.
       serverStale: serverIsStale(),
       // This process's start, which is also its identity: a restart is over
       // for a page when the console answers with a different one.
       bootedAt: new Date(BOOTED_AT).toISOString(),
+      // The revision this process BOOTED — its copy's HEAD at start, read once
+      // (N-42, N-43). Not `distRev`, the client it serves: a client-only
+      // build moves that and leaves the process where it was.
+      bootRev: bootRev(),
       // Which client this server would serve right now — `dist` once a build
       // exists, else the legacy `web/`. Picked per request, so it can change
       // under a long-lived process; Settings reports it rather than leaving the

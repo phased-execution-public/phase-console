@@ -52,6 +52,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { SKILL_DIR } = await import('../server/config.ts');
 const { readOutcome } = await import('../server/runner/outcome.ts');
@@ -75,7 +76,7 @@ function scratch(prefix: string): string {
 
 /** Run one of the real scripts under `/bin/bash` — the runtime they ship for. */
 function sh(script: string, args: string[], env: Record<string, string> = {}): string {
-  return String(execFileSync('/bin/bash', [join(SCRIPTS, script), ...args], {
+  return String(execFileSync(vettedBash(), [join(SCRIPTS, script), ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {

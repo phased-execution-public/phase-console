@@ -173,3 +173,9 @@ test('a declared park is an errand and NEVER a plan-health row', () => {
     .map(([id]) => id);
   assert.deepEqual(healthy, ['plan-broken']);
 });
+
+test('verify-cancelled (steady-console phase 18, #476) reads `unknown` — a person cancelled it, a person re-checks it — as verify-timeout does', () => {
+  assert.ok((HALT_KINDS as readonly string[]).includes('verify-cancelled'));
+  assert.equal(HALT_KIND_SITUATION['verify-cancelled' as keyof typeof HALT_KIND_SITUATION], 'unknown');
+  assert.equal(HALT_KIND_SITUATION['verify-cancelled' as keyof typeof HALT_KIND_SITUATION], HALT_KIND_SITUATION['verify-timeout' as keyof typeof HALT_KIND_SITUATION]);
+});

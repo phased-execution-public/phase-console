@@ -42,7 +42,7 @@
  */
 
 /**
- * @typedef {'superseded'|'qa-failed'|'qa-pending'|'foreign-live'|'foreign-stale'
+ * @typedef {'superseded'|'qa-failed'|'qa-pending'|'identity-changed'|'foreign-live'|'foreign-stale'
  *   |'waiting-external'|'gated-manual'|'mcp-unavailable'|'resource-wall'
  *   |'blocked-declared'|'plan-broken'|'verify-red'|'done-unrecorded'|'work-in-progress'
  *   |'spawn-sdk-failed'|'never-started'|'unknown'} SituationId
@@ -54,6 +54,7 @@ export const SITUATIONS = Object.freeze(
     'superseded',
     'qa-failed',
     'qa-pending',
+    'identity-changed',
     'foreign-live',
     'foreign-stale',
     'waiting-external',
@@ -314,6 +315,9 @@ export const SITUATION_ACTOR = Object.freeze({
   // still a person's — that is what rung exhaustion and the errand are for.
   'qa-failed': 'machine',
   'qa-pending': 'machine',
+  // The login the run is bound to now answers somebody else (steady-console
+  // phase 5, N-1): a person's choice between two ways on, never a rung.
+  'identity-changed': 'person',
   'foreign-live': 'wait',
   'foreign-stale': 'machine',
   'waiting-external': 'wait',
@@ -390,6 +394,7 @@ export const SITUATION_LABELS = Object.freeze({
   superseded: 'Superseded',
   'qa-failed': 'QA failed',
   'qa-pending': 'QA pending',
+  'identity-changed': 'Login changed — a person chooses',
   'foreign-live': 'Another session is in it',
   'foreign-stale': 'Stale foreign claim',
   'waiting-external': 'Waiting on the outside',
@@ -419,6 +424,8 @@ export const SITUATION_BLURBS = Object.freeze({
     "The handoff is complete but the recorded QA verdict is fail, so dependents are held. The phase's own session is resumed with the report to fix what QA named and re-record; a fresh agent at a stronger model second; then an errand.",
   'qa-pending':
     "The handoff is complete but the plan gates on QA and no verdict is recorded. The phase's own session is resumed to dispatch the fresh-context QA subagent and record the verdict; then an errand. Dependents wait until it does.",
+  'identity-changed':
+    "The account the run is bound to now signs in as somebody else. A person chooses: continue on the new login, or move the run to the profile of the identity it started on. Nothing climbs it and no clock resumes the run; a pool account that already answers the new login's person lets the run go on by itself.",
   'foreign-live':
     'A live session that is not this run holds the phase lock. The autopilot stands down and re-evaluates when the session ends.',
   'foreign-stale':

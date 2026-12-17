@@ -157,6 +157,42 @@ that would actually be **served**. Re-measure with
 `bash .github/scripts/pack-and-assert.sh --keep` and read the file it names, rather than trusting
 this line — a bare `npm pack --dry-run` skips the emit and undercounts by the ~148 files it adds.
 
+## Upgrading to 9.1.0
+
+9.1.0 is a minor version (plan `steady-console`): `PE_API` stays 4, the skill's shape does not change,
+and nothing a 9.0 plan says changes meaning. What an operator, a script or a plan author notices
+first:
+
+- **The plugin's one install.** The three Claude config dirs share one plugin install (two are links
+  to `~/.claude/plugins`), so one `phase-console update-plugin` per realpath of `plugins/` moves it —
+  it pulls the marketplace clone, resets a clean clone behind the tip to it (`--tree`), refuses a hand
+  edit naming its paths, updates once per distinct `plugins/` dir and prunes cached versions older
+  than the one registered (`--if-behind` exits 0 when nothing is behind). Open sessions need
+  `/reload-plugins` to pick the new tree up; the prune drops the cache those sessions' hooks read.
+- **`bootRev`.** A process reports the commit it BOOTED (`bootRev`) apart from the client it serves
+  (`distRev`) — on `/api/state`, the registry row, the `shell` op's `copy=` line, `daemon.json` and
+  `/api/fleet/health`. `serverStale` is a git fact (`git diff --quiet <bootRev> HEAD -- viewer/server
+  viewer/shared scripts bin`). A process booted before this build has no `bootRev`: the doctor row
+  warns, and it is restarted by hand once. After an accepted update, the console asks every running
+  console on the same copy whose booted revision is not the copy's head to restart when idle — one
+  updater per copy, no `--all`.
+- **A console put under its unit.** `phase-console install <name> [--wait-minutes N]` writes the
+  launch unit with the console's own flags (the registry row's, else the live argv), waits for the
+  queue and the approval door to clear, SIGTERMs the old process, and proves a new `bootedAt` under
+  launchd or systemd before it exits 0 (75 = still busy, nothing written). A stopped console with no
+  unit raises one item naming the same road. Every service verb answers `--help`, and an unknown flag
+  is refused, never dropped.
+- **The two pages.** Settings ▸ Accounts is one strip page — five bays with their own addresses,
+  accounts grouped *Needs you* · *Can take work* · *Waits on its clock* · *Set aside*, each a strip
+  with its one standing badge, its meters on the row, and six folds when opened; *Sign out* is in the
+  Login fold. Sessions gains a **Repos** column — a lock per held repository, a pencil for an edit, a
+  dashed lock for a lapsed lease, a dotted token for another console's claim.
+- **The skill's new lints.** F55 `yarn-cwd-global`, F56 `shared-phase-too-wide`, F57
+  `amended-orphan` and F58 `mirror-in-build-phase` join the advisory family (all in
+  `scripts/lints.env`, each with `--explain`); `amend-plan.sh` takes `--blocks`, `--exit` and
+  `--verify`; the suite ledger counts each test file's declared top-level tests and fails a file whose
+  tests it never saw (the fourth TSV column).
+
 ## Upgrading to 9.0.0
 
 9.0.0 is a major version (plan `measured-console`) because the skill changes shape (`PE_API` 3), the

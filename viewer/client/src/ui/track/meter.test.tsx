@@ -67,6 +67,27 @@ describe('LoadMeter', () => {
     expect(screen.getByText('25%')).toBeInTheDocument();
   });
 
+  // Settings ▸ Accounts marks the line a spill never lands above (steady-console phase 28).
+  it('stands a mark past the track at its place in the whole, said, and drops the quarters when asked', () => {
+    const { container } = render(
+      <LoadMeter
+        value={38}
+        max={100}
+        label="work: 5-hour window"
+        quarters={false}
+        mark={{ at: 85, label: 'The floor: a spill never lands above 85 %' }}
+      />,
+    );
+    const meter = screen.getByRole('meter', { name: 'work: 5-hour window' });
+    const mark = container.querySelector<HTMLElement>('[data-meter-mark]')!;
+    expect(mark).toHaveAttribute('aria-hidden', 'true');
+    expect(mark).toHaveAttribute('title', 'The floor: a spill never lands above 85 %');
+    expect(mark.style.insetInlineStart).toBe('85%');
+    // The tick stands past the track, so the track does not clip; only the fill is inside it.
+    expect(meter.className).not.toMatch(/overflow-hidden/);
+    expect(meter.children).toHaveLength(2);
+  });
+
   it('is clean to axe', async () => {
     const { container } = render(
       <LoadMeter value={2.5} max={40} label="Ladder spend today" valueText="$2.50 of $40.00" reading="6%" />,

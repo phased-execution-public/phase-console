@@ -19,6 +19,7 @@
  * them. Since control-tower phase 137 the human-step ledger holds an item in
  * every group of Your turn (`seedTurn`), and the handled log one row.
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -96,7 +97,8 @@ function planMd(slug: string): string {
   const rows = phases
     .map(
       (t, i) =>
-        `| ${i + 1} | ${t} | ${i === 0 ? '—' : slug === 'tower' && i === 3 ? '1' : String(i)} | — | app | ${t.toLowerCase()} is done |`,
+        // The toured plan's third phase — the live lane — takes two repositories (design §5).
+        `| ${i + 1} | ${t} | ${i === 0 ? '—' : slug === 'tower' && i === 3 ? '1' : String(i)} | — | ${slug === 'tower' && i === 2 ? 'app, site' : 'app'} | ${t.toLowerCase()} is done |`,
     )
     .join('\n');
   const sections = phases
@@ -192,6 +194,29 @@ Phase ${blocks.join(' and ')} can start.
 `;
 }
 
+/** A person's own terminal, reported by the presence hook (`console.ts` posts it once the console is up). */
+export const TERMINAL_SESSION = 'e2e00000-0000-4000-8000-000000000002';
+
+/** The claim that terminal let lapse: twelve minutes past its lease, still on disk (design §5's dashed lock). */
+function seedLapsedClaim(box: ConsoleSandbox, anchor: number): void {
+  const dir = join(box.root, 'docs', 'handoffs', 'restart', '.locks');
+  mkdirSync(dir, { recursive: true });
+  const at = (min: number): number => Math.floor(anchor / 1000) - min * 60;
+  writeFileSync(
+    join(dir, 'phase-02.lock'),
+    [
+      'slug=restart',
+      'phase=2',
+      'owner=operator@fixture',
+      'host=fixture',
+      `claimed_at=${at(72)}`,
+      `lease_until=${at(12)}`,
+      'scope=hetzner',
+      `session=${TERMINAL_SESSION}`,
+    ].join('\n') + '\n',
+  );
+}
+
 export function seed(box: ConsoleSandbox, anchor: number): SeedInfo {
   const at = (min: number): string => new Date(anchor - min * 60_000).toISOString();
   const plans = Object.keys(TITLES);
@@ -199,6 +224,7 @@ export function seed(box: ConsoleSandbox, anchor: number): SeedInfo {
     writeFileSync(join(box.root, 'docs', 'plans', `${slug}.md`), planMd(slug));
     mkdirSync(join(box.root, 'docs', 'handoffs', slug), { recursive: true });
   }
+  seedLapsedClaim(box, anchor);
   const [, towerPhases] = TITLES.tower;
   writeFileSync(
     join(box.root, 'docs', 'handoffs', 'tower', 'phase-01-survey-the-estate.md'),
@@ -469,6 +495,7 @@ export function seed(box: ConsoleSandbox, anchor: number): SeedInfo {
     writeFileSync(join(dir, `run-${r.id}.json`), `${JSON.stringify(state, null, 2)}\n`);
   }
   seedIssues(box, anchor);
+  seedAccounts(box, anchor);
   const turn = seedTurn(box, anchor);
   return {
     anchor,
@@ -495,6 +522,134 @@ export const DESK_REPO = 'example/tower-issues';
  * a closed one fixed and a closed one merely closed, and one title long
  * enough to wrap on a phone.
  */
+/**
+ * Claude accounts in every standing the strip page draws that a registry can say
+ * (steady-console phase 28): ready (the machine login), at its limit, its login
+ * ending, a second registration of one login, set aside on a clock, retired,
+ * signed out and *Not used here* — and, in Pro, one paused (with the API keys in
+ * `seedUsage`). *In use* and *Signing in* need a live process, so the unit
+ * cases hold them. Each login is a fake one: an OAuth blob whose token means
+ * nothing anywhere, kept where the console reads a profile's — its config dir's
+ * `.credentials.json`, and on macOS the keychain item the stub `security` answers
+ * from `e2e-keychain.json`. The two names a credential goes by are computed
+ * here as `server/accounts/credentials.ts` computes them; `accounts.spec.ts`
+ * holds every strip's standing, so a drift shows as a wrong one.
+ */
+function seedAccounts(box: ConsoleSandbox, anchor: number): void {
+  const dir = join(box.stateHome, 'phase-console', 'accounts');
+  const HOUR = 60 * 60 * 1000;
+  const DAY = 24 * HOUR;
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+
+  interface Login {
+    id: string;
+    name: string;
+    email: string;
+    org: string;
+    /** The token the usage endpoint reads: `e2e-walled` answers a full window, `e2e-unread` a failure. */
+    token?: string | null;
+    /** The login's own end, when it is near. */
+    ends?: number;
+    entitlement?: Record<string, unknown>;
+    meta?: Record<string, unknown>;
+  }
+  const logins: Login[] = [
+    { id: 'research', name: 'Research', email: 'research@example.com', org: 'e2e1', token: 'e2e-walled' },
+    { id: 'research-laptop', name: 'Research laptop', email: 'research@example.com', org: 'e2e1' },
+    { id: 'pairing', name: 'Pairing', email: 'pairing@example.com', org: 'e2e2', ends: anchor + 2 * DAY },
+    {
+      id: 'staging',
+      name: 'Staging',
+      email: 'staging@example.com',
+      org: 'e2e3',
+      token: 'e2e-unread',
+      entitlement: {
+        state: 'cooling',
+        reason: 'usage limit hit',
+        at: new Date(anchor - HOUR).toISOString(),
+        by: 'live-wall',
+        until: new Date(anchor + 3 * HOUR).toISOString(),
+      },
+    },
+    {
+      id: 'ci-runner',
+      name: 'CI runner',
+      email: 'ci@example.com',
+      org: 'e2e4',
+      token: 'e2e-unread',
+      entitlement: {
+        state: 'retired',
+        class: 'org-policy',
+        reason: 'organization policy blocks this credential',
+        at: new Date(anchor - 26 * HOUR).toISOString(),
+        by: 'classifier',
+      },
+    },
+    { id: 'old-laptop', name: 'Old laptop', email: 'old@example.com', org: 'e2e5', token: null },
+    {
+      id: 'sandbox',
+      name: 'Sandbox',
+      email: 'sandbox@example.com',
+      org: 'e2e6',
+      meta: { notUsed: { at: new Date(anchor - 2 * DAY).toISOString(), by: 'operator' } },
+    },
+  ];
+
+  const keychain: Record<string, unknown> = {};
+  const credentials: Record<string, unknown> = {};
+  const registry = logins.map((login, i) => {
+    const config = join(dir, login.id, 'config');
+    mkdirSync(config, { recursive: true });
+    const orgId = `00000000-0000-4000-8000-0000000${login.org}`;
+    writeFileSync(
+      join(config, '.claude.json'),
+      `${JSON.stringify({
+        oauthAccount: { emailAddress: login.email, organizationName: 'Example Org', organizationUuid: orgId },
+      })}\n`,
+    );
+    const service = `Claude Code-credentials-${sha(config).slice(0, 8)}`;
+    if (login.token !== null) {
+      const blob = {
+        claudeAiOauth: {
+          accessToken: login.token ?? `e2e-${login.id}-access`,
+          refreshToken: `e2e-${login.id}-refresh`,
+          expiresAt: anchor + 365 * DAY,
+          ...(login.ends ? { refreshTokenExpiresAt: login.ends } : {}),
+          scopes: ['user:inference', 'user:profile'],
+          subscriptionType: 'max',
+        },
+      };
+      keychain[service] = blob;
+      writeFileSync(join(config, '.credentials.json'), `${JSON.stringify(blob)}\n`, { mode: 0o600 });
+    }
+    if (login.entitlement) {
+      const locator =
+        process.platform === 'darwin' ? `keychain:${service}` : `file:${join(config, '.credentials.json')}`;
+      const fingerprint = sha(locator).slice(0, 16);
+      credentials[fingerprint] = { fingerprint, ids: [], walls: {}, entitlement: login.entitlement };
+    }
+    return {
+      id: login.id,
+      kind: 'profile',
+      name: login.name,
+      createdAt: new Date(anchor - (30 - i) * DAY).toISOString(),
+      ...login.meta,
+    };
+  });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, 'accounts.json'),
+    `${JSON.stringify({ version: 2, accounts: registry }, null, 2)}\n`,
+    {
+      mode: 0o600,
+    },
+  );
+  writeFileSync(join(dir, 'learned.json'), `${JSON.stringify({ version: 1, credentials, orgs: {} })}\n`, {
+    mode: 0o600,
+  });
+  writeFileSync(join(box.stateHome, 'e2e-keychain.json'), `${JSON.stringify(keychain)}\n`, { mode: 0o600 });
+}
+
 
 function seedIssues(box: ConsoleSandbox, anchor: number): void {
   const at = (min: number): string => new Date(anchor - min * 60_000).toISOString();
@@ -503,7 +658,13 @@ function seedIssues(box: ConsoleSandbox, anchor: number): void {
   const prior = existsSync(config)
     ? (JSON.parse(readFileSync(config, 'utf8')) as Record<string, unknown>)
     : {};
-  writeFileSync(config, `${JSON.stringify({ ...prior, issueRepos: [DESK_REPO] }, null, 2)}\n`);
+  // One seeded plan is hidden from this console (steady-console phase 7, N-33), so the
+  // tour's `plans` stop can show the *N hidden* control. `external` is the one no spec
+  // needs listed: `halts.spec.ts` opens its run by address, which a hidden plan still answers.
+  writeFileSync(
+    config,
+    `${JSON.stringify({ ...prior, issueRepos: [DESK_REPO], hiddenPlans: ['external'] }, null, 2)}\n`,
+  );
 
   type Row = [number, string, string[], string, number, number?];
   const rows: Row[] = [

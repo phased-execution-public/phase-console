@@ -182,6 +182,19 @@ test('Sessions stays inside main, and every row’s way in wins its tap on a pho
   expect(await escapes(page, touch)).toEqual([]);
   await shoot(page, info.project.name, 'sessions-page');
 
+  // The live lane's row, opened, says what it holds (design §5): per repository
+  // the phase lock and its branch, and who is queued behind — within the page.
+  const lane = page.locator('[data-session-row^="lane:"]').first();
+  await expect(lane.locator('[data-repo]').first()).toBeVisible();
+  await lane.locator('button[aria-expanded="false"]').first().click();
+  const holdings = page.getByTestId('repos-holdings').first();
+  await expect(holdings).toContainText('tower phase 3');
+  await expect(holdings).toContainText('site');
+  await still(page);
+  expect(await escapes(page, touch)).toEqual([]);
+  await holdings.scrollIntoViewIfNeeded();
+  await shoot(page, info.project.name, 'sessions-holdings');
+
   if (info.project.name !== PHONE) return;
   const links = page.locator('main a[href^="#/"]');
   const lost: string[] = [];

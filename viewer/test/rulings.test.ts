@@ -21,6 +21,7 @@ import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
@@ -51,7 +52,7 @@ test('a line written by phase-outcome.sh reads back whole, with a content-derive
   const file = ledger();
   // The real script, under the real target runtime — the two halves of this
   // feature meet at exactly one byte format and nothing else pins the join.
-  execFileSync('/bin/bash', [
+  execFileSync(vettedBash(), [
     join(SCRIPTS, 'phase-outcome.sh'), 'demo', '5', 'ruling',
     '--kind', 'deviation', '--what', 'kept the old field',
     '--why', 'a reader predating it still exists', '--cost-if-wrong', 'one dead branch',
@@ -74,7 +75,7 @@ test('a line written by phase-outcome.sh reads back whole, with a content-derive
 
 test('the id bash stamps is the id the console derives, and the stamped one is what is believed', () => {
   const file = ledger();
-  const run = (what: string, at: string, extra: string[] = []) => execFileSync('/bin/bash', [
+  const run = (what: string, at: string, extra: string[] = []) => execFileSync(vettedBash(), [
     join(SCRIPTS, 'phase-outcome.sh'), 'demo', '5', 'ruling', '--what', what, ...extra,
   ], { env: { ...process.env, PE_RULINGS_FILE: file, PE_NOW: at } });
 
@@ -99,7 +100,7 @@ test('the id bash stamps is the id the console derives, and the stamped one is w
 
 test('a deferral carries who it is for — the bash default included — and only a readable addressee', () => {
   const file = ledger();
-  const write = (args: string[], at: string) => execFileSync('/bin/bash', [
+  const write = (args: string[], at: string) => execFileSync(vettedBash(), [
     join(SCRIPTS, 'phase-outcome.sh'), 'demo', '5', 'ruling', '--kind', 'deferral', ...args,
   ], { env: { ...process.env, PE_RULINGS_FILE: file, PE_NOW: at } });
 
@@ -127,14 +128,14 @@ test('a deferral carries who it is for — the bash default included — and onl
 
 test('a decision key rides along when it is one of the manifest keys, and is dropped when it is not', () => {
   const file = ledger();
-  execFileSync('/bin/bash', [
+  execFileSync(vettedBash(), [
     join(SCRIPTS, 'phase-outcome.sh'), 'demo', '5', 'ruling', '--what', 'the window is the cap', '--needs', 'waits',
   ], { env: { ...process.env, PE_RULINGS_FILE: file, PE_NOW: '2026-08-10T21:10:03Z' } });
   assert.equal(readRulings(file)[0].decisionKey, 'waits');
 
   // The script refuses a key outside the vocabulary; a line written by some
   // other hand carrying one is read without it rather than trusted.
-  assert.throws(() => execFileSync('/bin/bash', [
+  assert.throws(() => execFileSync(vettedBash(), [
     join(SCRIPTS, 'phase-outcome.sh'), 'demo', '5', 'ruling', '--what', 'x', '--needs', 'lock',
   ], { env: { ...process.env, PE_RULINGS_FILE: file }, stdio: 'pipe' }));
   writeFileSync(file, line({ ...RULING, decisionKey: 'not-a-key' }));

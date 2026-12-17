@@ -40,6 +40,7 @@ import {
 import {
   contextLine, contextOf, forecastLine, forecastSessions, sessionsPerPhaseOf, shippedContextModel, weightLine,
 } from '../server/analysis/sizing-model.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SCRIPTS = join(SKILL_DIR, 'scripts');
 const REFERENCES = join(SKILL_DIR, 'references');
@@ -214,7 +215,7 @@ function sessionPlanOf(fixture: string, args: string[], env: Record<string, stri
     mkdirSync(join(root, 'docs', 'handoffs', fixture), { recursive: true });
     copyFileSync(join(SKILL_DIR, 'tests', 'fixtures', 'plans', `${fixture}.md`), join(root, 'docs', 'plans', `${fixture}.md`));
     const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('PE_') && key !== 'DOCS_ROOT'));
-    return execFileSync('/bin/bash', [join(SCRIPTS, 'phase-graph.sh'), fixture, '--session-plan', ...args], {
+    return execFileSync(vettedBash(), [join(SCRIPTS, 'phase-graph.sh'), fixture, '--session-plan', ...args], {
       env: { ...clean, ...env, DOCS_ROOT: root }, encoding: 'utf8',
     });
   } finally {

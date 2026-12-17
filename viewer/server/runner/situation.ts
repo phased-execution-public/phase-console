@@ -34,7 +34,8 @@ import {
   actorFor, classifyExitSaid, isSituation, parseSituationKey, protectedPathOf, refusalCauseOf, situationKey, situationLabel,
 } from '../../shared/situation-model.js';
 import { subKindOfNeed } from '../../shared/decisions-model.js';
-import type { PhaseRecord, RunState } from './state.ts';
+import { qaVerdictGiven } from '../../shared/plan-vocab.js';
+import { owesVerification, type PhaseRecord, type RunState } from './state.ts';
 import { shell } from '../shell.ts';
 
 export {
@@ -133,6 +134,13 @@ export type PhaseEvidence = {
      */
     reopened?: { failed: string[] } | null;
     /**
+     * The console still OWES this phase its §Verification
+     * (`PhaseRecord.reverify`, read through `owesVerification`) — the cause:
+     * `verify-timeout` for a pass its own clock cut twice (#690),
+     * `verify-cancelled` for one a person cancelled (#476).
+     */
+    owed?: string | null;
+    /**
      * How this PHASE stopped, when it stopped for a phase-level reason
      * (`PhaseRecord.halt`). Read in preference to the run's halt: since the
      * halt-kind split a verification failure settles the phase and leaves the
@@ -193,8 +201,9 @@ export type PhaseEvidence = {
   /**
    * A registry hit for this phase: the session the phase's lock names (Phase
    * 5), or — with NO lock at all — a live session in the repository that could
-   * be about to work it (`peer: true`, REG-3), so `foreign-live` is reachable
-   * from presence alone. Null when the registry knows nothing either way.
+   * be about to work it (`peer: true`, REG-3). The peer is a FACT the summary
+   * names, never a situation (steady-console phase 8, N-4): admission queues
+   * behind it. Null when the registry knows nothing either way.
    */
   registry: { live: boolean; sessionId?: string; owner?: string; peer?: true; pid?: number; cwd?: string } | null;
   qa: { mode: string; result?: string } | null;
@@ -555,6 +564,7 @@ export function recordEvidence(record: PhaseRecord): NonNullable<PhaseEvidence['
     ...(record.turns != null ? { turns: record.turns } : {}),
     ...(record.mcpDegraded?.length ? { mcpDegraded: record.mcpDegraded.map((d) => d.id) } : {}),
     ...(record.reopened ? { reopened: { failed: record.reopened.failed } } : {}),
+    ...(owesVerification(record) ? { owed: record.reverify!.cause } : {}),
     ...(record.spawnFallback ? { spawnFallback: { detail: record.spawnFallback.detail, done: record.spawnFallback.done } } : {}),
   };
 }
@@ -731,6 +741,33 @@ export function blockerSubKind(text: string, refs: string[] = []): BlockerSubKin
 }
 
 /**
+ * A §Verification its own clock cut twice (control-tower phase 83, #95). Not
+ * red: the console retried it at twice the limit already, and whether the limit
+ * is short or the suite hangs is a person's to judge. `unknown`'s empty rung
+ * list hands it to them at once, rather than spend a session on a suite no
+ * session can make faster. One sentence, two arms: 10b, and a board that reads
+ * the phase done while its proof is owed (#690).
+ */
+function clockCutSituation(rec: PhaseEvidence['record']): Situation {
+  return situation('unknown', [
+    `§Verification timed out — ${rec?.verification?.timedOut ?? 1} command(s) ran past their limit twice; `
+      + 'raise the phase\'s `Verify timeout:` or look for a hang, then Re-check',
+  ]);
+}
+
+/**
+ * A §Verification a person cancelled while it ran (steady-console phase 18,
+ * #476): not a red and not a clock's cut — the proof is owed, and the
+ * person's Re-check runs it again.
+ */
+function cancelledSituation(): Situation {
+  return situation('unknown', [
+    '§Verification was cancelled by a person while a command ran — not a red, and nothing was charged; '
+      + 'Re-check runs it again',
+  ]);
+}
+
+/**
  * The classifier. Pure. Walks `SITUATIONS` in order; the first situation whose
  * evidence holds wins. See the module comment for why the order is what it is.
  */
@@ -760,6 +797,20 @@ export function classifySituation(e: PhaseEvidence): Situation {
     return situation('work-in-progress', ['a session of this console is running the phase right now']);
   }
 
+  /* The login the run is bound to changed identity (steady-console phase 5,
+   * N-1): a person's choice — continue on the new login, or move — and never
+   * a rung. Above every arm after a live lane of this console (the drive loop
+   * owns that one): without it the hub's P14 read `never-started` under an
+   * identity park, `reboard-fresh` resumed the run on the changed login, and
+   * it parked again 151 times. Above the board's `done` too, so a done phase
+   * with a QA verdict owed raises no second ask beside the park's errand. */
+  if (haltKind === 'identity-changed') {
+    return situation('identity-changed', [
+      haltReason || 'the account this run is bound to now signs in as somebody else',
+      'a person chooses: continue on the new login, or move to the profile of the identity the run started on',
+    ]);
+  }
+
   /* 1–2. QA verdicts on a phase the board reads done, then superseded. */
   if (e.board === 'done') {
     // …unless this run RE-OPENED it (control-tower phase 62, #68): the board is
@@ -771,6 +822,14 @@ export function classifySituation(e: PhaseEvidence): Situation {
         `failed: ${rec.reopened.failed.join(', ').slice(0, 200) || 'a command'}`,
       ], 'reopened');
     }
+    // …nor when the console OWES it a §Verification its own clock cut twice
+    // (#690): the park marks that proof owed, and the board is reading the
+    // handoff it is about. The same ask as 10b below — a person's limit or
+    // hang, then Re-check — never `superseded`, and never the §Verification
+    // park arm under 7, whose note pattern a timeout's note also matches.
+    if (rec?.owed === 'verify-timeout') return clockCutSituation(rec);
+    // …and one a person cancelled (#476): the same ask, in its own words.
+    if (rec?.owed === 'verify-cancelled') return cancelledSituation();
     // `on`, not "anything but off". `waived` is a gate the operator RELEASED —
     // the verdicts stay recorded and reported, they simply stop holding
     // dependents — so a done phase under a waiver is settled work like any
@@ -781,8 +840,12 @@ export function classifySituation(e: PhaseEvidence): Situation {
       if (e.qa.result === 'fail') {
         return situation('qa-failed', ['the board reads done', `QA is ${e.qa.mode} and the recorded verdict is fail`]);
       }
-      if (!e.qa.result || e.qa.result === 'pending' || e.qa.result === 'unknown') {
-        return situation('qa-pending', ['the board reads done', `QA is ${e.qa.mode} and no verdict is recorded`]);
+      // Any word but a given verdict is a review still owed (#570): `-` (the
+      // row nobody filled — its reviewer died with a checkpointed session),
+      // `none`, `pending`, `unknown`. It fell through to `superseded` and the
+      // healer read "nothing to climb" over a dependent held for ever.
+      if (!qaVerdictGiven(e.qa.result)) {
+        return situation('qa-pending', ['the board reads done', `QA is ${e.qa.mode} and no verdict is recorded${e.qa.result ? ` (the row reads ${e.qa.result})` : ''}`]);
       }
     }
     return situation('superseded', ['the board reads done — whatever the record says, the work is recorded']);
@@ -809,20 +872,14 @@ export function classifySituation(e: PhaseEvidence): Situation {
     // Debris over nothing: the lock is not the story; fall through.
   }
 
-  /* 4b. Nobody has claimed it, and somebody is in the repository (REG-3): a live
-   * session the registry shows here, holding no lock, working this very phase —
-   * or uncorrelated and still inside its claim window (`peersInRepository`
-   * drops it once the window shuts). The first minutes of every hand session
-   * look exactly like this, and the ladder must not climb into a tree a person
-   * is standing in — `foreign-live` has no rung, which is the point: wait,
-   * never fight. */
-  if (!e.lock && e.registry?.peer && e.registry.live) {
-    return situation('foreign-live', [
-      `no lock is held, but the session registry shows a live Claude session in this repository`
-        + ` (${e.registry.sessionId?.slice(0, 8) ?? 'unnamed'}${e.registry.pid ? `, pid ${e.registry.pid}` : ''}${e.registry.cwd ? `, in ${e.registry.cwd}` : ''})`,
-      'it may be about to claim this phase — a lane boarded beside it would share its working tree',
-    ]);
-  }
+  /* A live session in the repository that holds NO lock (REG-3's peer) is not a
+   * situation (steady-console phase 8, N-4). It used to be `foreign-live` from
+   * presence alone, and that park — no rung, no item — held a run behind a
+   * person's terminal in the root three times on 12-06. The wait is the
+   * QUEUE's: admission already holds the phase behind the scheduler's `session`
+   * holder, bounded by the session's inferred lease, and the boarding
+   * belt-check asks again. So the phase classifies by its own evidence, and the
+   * peer stays a fact in `summariseEvidence`. Only a lock makes `foreign-live`. */
 
   /* 5. A DECLARED external wait — the park machinery owns it. A wait whose
    * BUDGET already ran out is not one: `waiting-external-timeout` supersedes
@@ -1064,11 +1121,9 @@ export function classifySituation(e: PhaseEvidence): Situation {
    * is short or the suite hangs is a person's to judge. `unknown`'s empty rung
    * list hands it to them at once, rather than spend a session on a suite no
    * session can make faster. */
+  if (haltKind === 'verify-cancelled') return cancelledSituation();
   if (haltKind === 'verify-timeout' || (rec?.verification?.timedOut && haltKind !== 'verify-failed')) {
-    return situation('unknown', [
-      `§Verification timed out — ${rec?.verification?.timedOut ?? 1} command(s) ran past their limit twice; `
-        + 'raise the phase\'s `Verify timeout:` or look for a hang, then Re-check',
-    ]);
+    return clockCutSituation(rec);
   }
 
   /* 11. Red verification. */

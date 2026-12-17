@@ -150,7 +150,10 @@ test('service composes plans, detail and portfolio', { skip: !available && 'no s
   assert.equal(detail!.summary.slug, withGraph.slug);
   assert.equal(detail!.phases.length, withGraph.phases);
   assert.equal(detail!.route.nodes.length, withGraph.phases);
-  assert.ok(detail!.boardText.includes('Phase graph'));
+  // The terminal's board is read on its own (steady-console phase 6, N-59):
+  // the detail never waits for it, and carries it once this revision's is read.
+  assert.ok((await service.boardText(withGraph.slug)).includes('Phase graph'));
+  assert.ok((await service.detail(withGraph.slug))!.boardText?.includes('Phase graph'));
 
   // The lint is no longer part of what a plan-detail READ waits for.
   //

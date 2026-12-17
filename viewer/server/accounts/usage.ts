@@ -185,6 +185,14 @@ export type TokenAnswer =
 export type UsagePollerOptions = {
   resolveToken: (accountId: string) => Promise<TokenAnswer>;
   onUpdate?: (accountId: string, usage: AccountUsage, meta: UsageMeta) => void;
+  /**
+   * A poll answered another identity for this account than the last one it
+   * read (steady-console phase 5, N-35): the facade reads the account afresh,
+   * which tells the service — and a run bound to the old identity parks within
+   * this poll, not at its next boarding. Dropping the meters was all a poll's
+   * notice did.
+   */
+  onIdentity?: (accountId: string) => void;
   /** Does this account have a live session right now? Drives cadence. */
   isActive?: (accountId: string) => boolean;
   fetchFn?: typeof fetch;
@@ -352,6 +360,9 @@ export class UsagePoller {
     this.cache.delete(accountId);
     this.failures.delete(accountId);
     log.info('accounts.identity-changed', { account: accountId, dropped });
+    try { this.opts.onIdentity?.(accountId); } catch (error) {
+      log.warn('accounts.identity-change-failed', { account: accountId, error: (error as Error).message });
+    }
     return true;
   }
 

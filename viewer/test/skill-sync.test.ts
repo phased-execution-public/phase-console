@@ -65,6 +65,7 @@ import {
   CONSOLE_REPO_KEY, DEFAULT_ISSUE_SEVERITY, ISSUE_BUDGETS, ISSUE_LABELS, ISSUE_REPO_AUTO, ISSUE_SEVERITIES,
   ISSUE_SEVERITY_LABEL_PREFIX, ISSUE_SEVERITY_MEANINGS, ISSUE_SEVERITY_REQUIRED_FOR, ISSUE_TYPES,
 } from '../shared/issues-model.js';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = (rel: string) => readFileSync(`${root}${rel}`, 'utf8');
@@ -287,6 +288,9 @@ const mode2Section = (): string => {
   return mode2;
 };
 
+/** Whitespace folded and the markdown emphasis dropped — what a sentence SAYS. */
+const flat = (text: string): string => text.replace(/[`*]/g, '').replace(/\s+/g, ' ');
+
 
 test('references/plan-format.md shows the Issues: line and the per-phase bullet as examples', () => {
   // Phase 2 wrote the directive's grammar; an author still needs to SEE the two
@@ -294,6 +298,59 @@ test('references/plan-format.md shows the Issues: line and the per-phase bullet 
   const doc = read('references/plan-format.md');
   assert.match(doc, /\*\*Issues:\*\* (?:off|draft|file)\b/, 'no plan-wide `**Issues:** <word>` example');
   assert.match(doc, /- \*\*Issues:\*\* (?:off|draft|file)\b/, 'no per-phase `- **Issues:** <word>` example');
+});
+
+test('references/plan-format.md states the push shapes the grammar reads (steady-console phase 9, N-2)', () => {
+  // fleet-zero-2026-12's row was read for no phase: one comma-joined clause
+  // under `deny, except …`, its branch written before the verb. An author
+  // writes a row that the console can read only if the doc says what it reads.
+  const doc = flat(read('references/plan-format.md'));
+  const from = doc.indexOf('How permission.destructive reads a push');
+  assert.ok(from >= 0, 'plan-format.md lost §How `permission.destructive` reads a push');
+  const section = doc.slice(from, doc.indexOf('Later answers never edit this table', from));
+  assert.match(section, /A clause is read item by item/, 'never says a clause is read item by item');
+  assert.match(section, /own phase list scopes that item alone/, 'never says an item\'s phases scope it alone');
+  assert.match(section, /A LEADING list \(Phases 4\/17 —\) still scopes every item/, 'never says a leading list scopes the clause');
+  assert.match(section, /deny, except, deny except and except what … names: at the head of a clause/, 'never names the openers');
+  assert.match(section, /the \(exact\) run-branch push\(es\)/, 'never names the run branch written before its verb');
+  assert.match(section, /the hub main push in Phases 24 and 28 is the trunk for those phases alone/, 'never names a trunk written before its verb');
+});
+
+test('references/plan-format.md states the verify environment a mirror and an export give a line (steady-console phase 19)', () => {
+  // #515, #516, #524: the baseline paragraph and F52 say where a line runs
+  // and what it reads there. A plan author reads these sentences, not
+  // verify.ts, so they are held here.
+  const doc = flat(read('references/plan-format.md'));
+  const from = doc.indexOf('A red the phase inherited is not its own.');
+  assert.ok(from >= 0, 'plan-format.md lost the baseline paragraph');
+  const section = doc.slice(from, doc.indexOf('The pass goes on past a red that is not the phase\'s own', from));
+  assert.match(section, /a superproject's checkout holds each submodule its lines enter, at its boarding head/, 'never says a superproject is exported with the submodules its lines enter');
+  assert.match(section, /a run mirror's mount stands in the mirror's layout/, 'never says a mount\'s export stands in the mirror\'s layout');
+  assert.doesNotMatch(section, /is measured before boarding/, 'still says a superproject is measured before boarding');
+  assert.match(section, /gitignored in its repository, absent from the run's checkout and present at the same place in the shared one, is environment/, 'never says a gitignored file only the shared checkout holds is environment');
+  assert.match(section, /worktreeinclude with the console's worktreeCopyEnv on/, 'never names the .worktreeinclude remedy');
+  assert.match(section, /A reader of docs\/ runs at the docs root in any run mirror/, 'never says a docs reader runs at the docs root');
+  assert.match(doc, /A line that reads the shared checkout ON PURPOSE .* ends # shared-root, and F52 leaves it be/, 'F52 never names the # shared-root marker');
+  assert.match(flat(read('scripts/lints.env')), /trailing # shared-root, and F52 leaves it alone/, 'lints.env F52 never names the # shared-root marker');
+});
+
+test('references/plan-format.md states the order a baseline line runs in and the # port-bound marker (steady-console phase 20)', () => {
+  // #428, #430, #696, #697: the runner's pre-boot comment and this paragraph
+  // carry one ordering contract; a plan author marks a line that binds a port.
+  const doc = flat(read('references/plan-format.md'));
+  const from = doc.indexOf('A red the phase inherited is not its own.');
+  assert.ok(from >= 0, 'plan-format.md lost the baseline paragraph');
+  const section = doc.slice(from, doc.indexOf('What a red is compared by', from));
+  assert.match(section, /The order a baseline line runs in: a reused line is not run; an ordinary line runs beside the session/, 'never states the ordering contract');
+  assert.match(section, /asks for urgent: false — and when it has not started by the verdict, its request is withdrawn and it is deferred/, 'never says a heavy line the verdict began before is deferred');
+  assert.match(section, /only when the verdict's own run of it is red on its final attempt/, 'never says when a deferred heavy line is measured');
+  assert.match(section, /A port-bound line never runs beside a live session of the run in its repository/, 'never states the port-bound rule');
+  assert.match(section, /trailing comment is # port-bound, with its ports if you know them \(# port-bound 3100-3106\)/, 'never names the # port-bound marker');
+  assert.match(section, /five minutes or less it runs BEFORE the boarding/, 'never says a cheap port-bound line runs before the boarding');
+  assert.match(section, /deferred and runs FIRST in the verdict's pass/, 'never says a long port-bound line runs first in the verdict');
+  assert.match(section, /A partial's next attempt boards while the baseline goes on/, 'never says a partial boards beside its baseline');
+  assert.match(section, /otherwise holds only the Setup lines that start a service/, 'never says which Setup lines key a reuse');
+  assert.doesNotMatch(section, /is measured before boarding/, 'a superproject is not measured before boarding');
 });
 
 /* ------------------------------------------------------------------ *
@@ -1203,6 +1260,19 @@ test('turn-by-turn phase 12: the references and SKILL.md document what 7.1 gave 
   assert.ok(read('references/conventions.md').includes('`run` with `--run-act <act>`'), 'conventions lists `run` among the blocker short forms');
 });
 
+test('steady-console phase 23, #511: F54 errand-due-missing is the engine\'s, catalogued, and the references say it', () => {
+  const graph = read('scripts/phase-graph.sh');
+  const line = graph.split('\n').find((l) => l.includes('printf') && l.includes('F54'));
+  assert.ok(line && line.includes('errand-due-missing'), 'phase-graph.sh prints F54 by name');
+  assert.ok(/_advise F54 errand_due_advisories/.test(graph), 'F54 rides the advisory family, never the gate');
+  assert.match(read('scripts/lints.env'), /^F54 errand-due-missing advisory$/m, 'lints.env catalogues F54 as an advisory');
+  for (const file of ['references/plan-format.md', 'references/scripts.md']) {
+    const text = read(file);
+    assert.ok(text.includes('F54') && text.includes('errand-due-missing'), `${file} names F54 as \`errand-due-missing\``);
+  }
+  assert.ok(read('references/plan-format.md').includes('due: phase:<slug>/N'), 'plan-format.md says the fix for an after-row');
+});
+
 /* ------------------------------------------------------------------ *
  * The lean skill's shape (measured-console phase 3): a core a session holds whole, a file per mode
  * that a re-attach after compaction keeps whole, the catalogue behind the engine's own --help.
@@ -1245,7 +1315,7 @@ test('no reference names a viewer/ path — a session needs the rule, not the co
 });
 
 test('every --help line of the engine has a home in the script index', () => {
-  const help = execFileSync('/bin/bash', [`${root}scripts/phase-graph.sh`, '--help'], { encoding: 'utf8' });
+  const help = execFileSync(vettedBash(), [`${root}scripts/phase-graph.sh`, '--help'], { encoding: 'utf8' });
   const modes = [...help.matchAll(/^ {2}(--[a-z][a-z0-9-]*)/gm)].map((m) => m[1]);
   assert.ok(modes.length >= 50, `parsed only ${modes.length} modes out of --help`);
   const index = read(SCRIPT_INDEX);

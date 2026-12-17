@@ -117,7 +117,9 @@ import {
   HeadsUpAct,
   HeldLine,
   SentAct,
+  HoldFold,
   TaskAct,
+  TakeBackAct,
   UndoAct,
   formBox,
   type SentPress,
@@ -225,9 +227,27 @@ export function cardWordsOf(
       : item.personStatus;
   const readiness =
     record || !item.readiness
-      ? readinessOf({ state: item.record === 'projected' ? null : state, dueWhen: record?.dueWhen ?? null })
+      ? readinessOf({
+          state: item.record === 'projected' ? null : state,
+          dueWhen: record?.dueWhen ?? null,
+          // A person's snooze and hold (steady-console phase 25, #561 and N-27).
+          snoozeUntil: record?.snoozeUntil ?? null,
+          heldUntil: record?.heldUntil ?? null,
+        })
       : item.readiness;
   return { type, personStatus, readiness };
+}
+
+/**
+ * Did a person put the item off (steady-console phase 25, N-27) — held until a
+ * ref, or snoozed until a moment still ahead? Its card then offers *Take it
+ * back now*.
+ */
+export function putOffOf(
+  record: Pick<HumanStepRecord, 'heldUntil' | 'snoozeUntil'> | undefined,
+): 'held' | 'snoozed' | null {
+  if (record?.heldUntil) return 'held';
+  return Date.parse(record?.snoozeUntil ?? '') > Date.now() ? 'snoozed' : null;
 }
 
 /** Is the act's answer a secret or a code — so its check takes no note, and the card draws no field for one. */
@@ -904,6 +924,7 @@ export function ItemCard({
     actions: rowActions,
     options,
     supervisor: Boolean(item.supervisor),
+    putOff: putOffOf(record),
   });
   const pressable = rowActions.filter((action) => !action.flag);
   // One of the row's own presses is on its way (`busy` is `${rowId}:${verb}`).
@@ -1086,6 +1107,8 @@ export function ItemCard({
     onDeny?: (note: string | undefined) => void;
     approveLabel?: string;
     denyLabel?: string;
+    noteMultiline?: boolean;
+    noteMax?: number;
   } {
     const yesOption = options.find((option) => !option.flag && saysYes(option));
     const noOption = options.find((option) => !option.flag && saysNo(option));
@@ -1111,6 +1134,10 @@ export function ItemCard({
           ? {
               onApprove: (note) => pressRow(yesRow, yesRow.says ? note : undefined),
               approveLabel: approveLabelOf(yesRow.label),
+              // A gate's note is kept whole (steady-console phase 26, #568): a
+              // counted box, and Approve off over the one limit the server says.
+              ...(yesRow.says?.multiline ? { noteMultiline: true } : {}),
+              ...(typeof yesRow.says?.max === 'number' ? { noteMax: yesRow.says.max } : {}),
             }
           : {}),
         ...(noRow
@@ -1157,13 +1184,24 @@ export function ItemCard({
         return <UndoAct busy={extra.busy === 'undo'} onUndo={() => void extra.undo()} pinned={inPanel} />;
       case 'got-it':
         return <HeadsUpAct done={seen} onGotIt={markSeen} pinned={inPanel} />;
+      case 'take-back':
+        return (
+          <TakeBackAct
+            held={Boolean(record?.heldUntil)}
+            busy={verbs.busy === 'snooze'}
+            onTakeBack={() => verbs.hold(null)}
+            pinned={inPanel}
+          />
+        );
       case 'check':
         return (
           <TaskAct
             redo={move.redo}
+            slug={item.slug}
             verbs={{
               check: verbs.check,
               snooze: verbs.snooze,
+              hold: (until) => verbs.hold(until),
               cannot: verbs.cannot,
               decline: (reason) =>
                 held.hold(
@@ -1209,6 +1247,15 @@ export function ItemCard({
             />
             {/* *Hand it to the AI* is the decision's own way out; only a choice the AI cannot take keeps *I can't do this*. */}
             {handOff ? null : cannotAct}
+            {/* A ledger decision a person holds until something lands (steady-console phase 25, N-27). */}
+            {ledger && (
+              <HoldFold
+                slug={item.slug}
+                busy={verbs.busy === 'snooze'}
+                onHold={(ref) => verbs.hold(ref)}
+                onError={(words) => toast(words, 'warn', 8000)}
+              />
+            )}
           </>
         );
       case 'grant':
@@ -1304,10 +1351,14 @@ export function ItemCard({
     children?: ReactNode;
   } {
     const grant = pressable.find((action) => action.verb === 'grant');
+    // A permission errand a plan bullet raised has no rule to grant; its yes is
+    // the check its proof runs (steady-console phase 25, #444).
+    const check = grant ? undefined : pressable.find((action) => action.verb === 'check');
     const deny = pressable.find((action) => action.verb === 'deny');
     const convert = pressable.find((action) => action.verb === 'convert');
     return {
       ...(grant ? { onApprove: () => pressRow(grant), approveLabel: approveLabelOf(grant.label) } : {}),
+      ...(check ? { onApprove: () => pressRow(check), approveLabel: check.label } : {}),
       ...(deny ? { onDeny: (note) => pressRow(deny, note), denyLabel: denyLabelOf(deny.label) } : {}),
       ...(convert
         ? {

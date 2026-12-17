@@ -23,6 +23,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { SLUG, call, harness } from './turn-harness.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { SKILL_DIR } = await import('../server/config.ts');
 type HumanStep = import('../server/human-steps.ts').HumanStep;
@@ -84,7 +85,7 @@ test('GB-2 — a gate approved outside the console settles its items on the roun
     (h.svc as unknown as { reread: (slug: string) => void }).reread(SLUG);
     const four = gateStep(h, 4, 'E-2');
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(PE_|CLAUDE)/.test(key)));
-    const run = spawnSync('/bin/bash', [join(SKILL_DIR, 'scripts', 'gate-approve.sh'), SLUG, '4', '--by', 'ai-session', '--note', 'notes written'], {
+    const run = spawnSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'gate-approve.sh'), SLUG, '4', '--by', 'ai-session', '--note', 'notes written'], {
       env: { ...env, DOCS_ROOT: h.root }, encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);

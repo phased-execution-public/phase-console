@@ -140,6 +140,14 @@ export const WARN_PCT = 80;
 export const ALERT_PCT = 95;
 
 /**
+ * How far, in percentage points, a reading of a braked account's window must
+ * fall under the reading that engaged the brake to release it (steady-console
+ * phase 10, #565 — `brakeReleaseOf`'s `dropped`): a window that went from 96 to
+ * 70 was reset or refunded, even while it still reads over `WARN_PCT`.
+ */
+export const BRAKE_RELEASE_DROP_PCT = 20;
+
+/**
  * A meter at or past this, in percent, IS a wall: the poller stops asking an
  * account with a live session about it more often than an idle one, and a
  * session's own `rate_limit_event` at this utilization counts as a wall hit
@@ -254,6 +262,23 @@ export const AUTH_STATES = Object.freeze(
 );
 
 /**
+ * How long before a LOGIN's own end its account reads `expiring` and a person
+ * is told. The end is the refresh token's expiry (`refreshTokenExpiresAt`),
+ * about four weeks after the sign-in. Read on this machine on 2026-12-03: a
+ * login signed in that day carried an end 28.7 days ahead; two logins whose
+ * access tokens were issued a minute apart carried ends 80 minutes apart, so
+ * the end is not set by the last renewal; and six profiles held a login the
+ * CLI had emptied, each with a stamp 6 to 36 days past. The keep-alive renews
+ * access tokens — only a new sign-in moves this clock. Five days: long enough
+ * for a run left alone over a long weekend, short enough that the word is not
+ * on the row for half the login's life. Shared since steady-console phase 27,
+ * so the server's `expiring` and an account's `login-ending` standing
+ * (`shared/account-standing.js`) read one number; `server/accounts/keep-alive.ts`
+ * re-exports it.
+ */
+export const LOGIN_END_WARN_MS = 5 * 24 * 3_600_000;
+
+/**
  * What an account's METER can say, whatever its buckets (control-tower phase
  * 13, #33) — so every registered account gets a bar, and a broken login is
  * drawn as broken rather than absent. The bar drew only accounts with buckets,
@@ -359,6 +384,27 @@ export const LEAVE_KINDS = Object.freeze(/** @type {const} */ (['usage', 'creden
 export const CREDENTIAL_CLASSES = Object.freeze(
   /** @type {const} */ (['org-policy', 'auth', 'billing', 'certificate']),
 );
+
+/**
+ * What each credential class means to the person reading an account's row, and
+ * what mends it — one sentence each, drawn beside the class word (#541).
+ *
+ * `org-policy` says two things on purpose. The API returns the same kind
+ * (`oauth_org_not_allowed`) for an organisation that has switched subscription
+ * access off AND for a subscription it cannot bill; measured 2026-10-27, when
+ * its own sentence beside that kind spoke of a past-due payment. A row that
+ * only said "policy" sent its reader to the wrong place.
+ * @type {Readonly<Record<CredentialClass, string>>}
+ */
+export const CREDENTIAL_CLASS_MEANINGS = Object.freeze({
+  'org-policy':
+    'The API reports this for an organisation that has switched subscription access off, and also for a subscription it cannot bill. Look at the plan’s payment as well as its policy.',
+  auth: 'The API no longer takes this login or token. Signing in again, or replacing the token, mends it.',
+  billing:
+    'The API will not bill this credential: the balance is spent or a payment failed. Mend that with the provider.',
+  certificate:
+    'Something between this machine and the API answered with a certificate of its own. It is the network path, not the account, and it reopens on the next good reading.',
+});
 
 /**
  * The credential classes whose refusal is a statement about the ORGANISATION

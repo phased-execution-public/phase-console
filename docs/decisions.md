@@ -171,7 +171,7 @@ shipped default — the console deciding in your name is something you can see, 
 | `external-block` | `waits` | — | An external clock: the row's window, the cap told to the session; no watch ref means refused. | `phase.waiting` |
 | `lock-block` | `waits` | `window` | A peer holds the scope: queue behind it and name it; never force-release a live session. | `phase.queued` |
 | `unknown-block` | `ambiguity` | never — pinned | A block whose key the manifest lacks: always an errand, as a defect report. | `phase.errand` |
-| `entitlement-wall` | `accounts` | — | An organisation refuses the account: retire it for the run, switch by rank, break the circuit by orgId. | `run.account-retired` |
+| `entitlement-wall` | `accounts` | — | An organisation refuses the account: retire it for the run, switch by rank, break the circuit by orgId. A login that now answers somebody else (`identity-changed`) is a person's choice of the two ways on — continue on the new login, or move to the identity the run started on — unless an account of the run's pool already answers the new login's person. | `run.account-retired` |
 | `resource-wall` | `accounts` (the budget wall: `budgets`) | — | A usage or budget wall: the `accounts` row's `onLimit` and the `budgets` row's ceilings. | `phase.live-wall` |
 | `resume-on-restart` | `resume.on-restart` | `continue` | A console restart stopped the run: the run's own answer — continue, hold, or ask. | `phase.resume-automatic` |
 | `qa-exhausted` | `qa.exhausted` | `waive` | The QA round budget is spent: waive naming the policy, halt, or hand the verdict to the owner ([QA gating](qa-gating.md)). | `phase.qa-waived` |

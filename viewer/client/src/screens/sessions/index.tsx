@@ -43,6 +43,7 @@ import {
   isSortId,
   kindCounts,
   kindOf,
+  repoCounts,
   situationWords,
   sortRows,
   type SessionFilters,
@@ -79,25 +80,29 @@ function SessionsList() {
   const [prefs, setPrefs] = usePrefs();
   const everything = useEverything('sessions');
 
-  // The words are a question asked a moment ago; the kind is a view left set.
+  // The words and the repository are a question asked a moment ago; the kind is a view left set.
   const [query, setQuery] = useState('');
+  const [repo, setRepo] = useState('');
   const filters: SessionFilters = useMemo(
-    () => ({ query, kind: kindOf(prefs.sessionsKind) }),
-    [query, prefs.sessionsKind],
+    () => ({ query, kind: kindOf(prefs.sessionsKind), repo }),
+    [query, prefs.sessionsKind, repo],
   );
   const sort: SessionSortId = isSortId(prefs.sessionsSort) ? prefs.sessionsSort : 'activity';
   const group = groupOf(prefs.sessionsGroup);
   // Counted over everything, never over what a filter left: a kind that read
   // 0 because another is chosen would say this machine runs none of them.
   const counts = useMemo(() => kindCounts(rows), [rows]);
+  const repos = useMemo(() => repoCounts(rows), [rows]);
   const shown = useMemo(() => sortRows(applyFilters(rows, filters), sort), [rows, filters, sort]);
 
   const onFilters = (patch: Partial<SessionFilters>) => {
     if (patch.kind !== undefined) setPrefs({ sessionsKind: patch.kind });
     if (patch.query !== undefined) setQuery(patch.query);
+    if (patch.repo !== undefined) setRepo(patch.repo);
   };
   const clear = () => {
     setQuery('');
+    setRepo('');
     setPrefs({ sessionsKind: '' });
   };
 
@@ -135,7 +140,7 @@ function SessionsList() {
       </>
     ) : undefined;
 
-  const narrowed = Boolean(filters.kind || query.trim());
+  const narrowed = Boolean(filters.kind || query.trim() || repo);
 
   return (
     <Page title="Sessions" lead={lead || undefined} actions={actions} data-testid="sessions-list">
@@ -166,6 +171,7 @@ function SessionsList() {
               onGroup={(next) => setPrefs({ sessionsGroup: next === 'kind' })}
               everything={everything}
               counts={counts}
+              repos={repos}
               total={rows.length}
               shown={shown.length}
               onClear={clear}

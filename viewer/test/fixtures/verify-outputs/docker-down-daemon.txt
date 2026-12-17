@@ -1,0 +1,3 @@
+Cannot connect to the Docker daemon at unix:///work/.docker/run/docker.sock. Is the docker daemon running?
+verify:local: could not start the ephemeral services
+task: Failed to run task "verify:local": exit status 201

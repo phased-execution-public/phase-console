@@ -1,6 +1,6 @@
 {
   "note": "type errors each viewer/test file may still carry — npm run typecheck:test; lowered by --write, never raised",
-  "total": 1569,
+  "total": 1552,
   "files": {
     "client/src/lib/ladder.ts": 2,
     "client/src/lib/status-vocab.ts": 1,
@@ -13,7 +13,7 @@
     "test/approvals.test.ts": 1,
     "test/attempt-liveness.test.ts": 3,
     "test/attempts.test.ts": 2,
-    "test/auto-recovery.test.ts": 79,
+    "test/auto-recovery.test.ts": 78,
     "test/baseline-concurrent.test.ts": 6,
     "test/baseline-in-flight.test.ts": 2,
     "test/baseline-not-a-verdict.test.ts": 1,
@@ -85,7 +85,6 @@
     "test/landing-engine.test.ts": 1,
     "test/landscape.test.ts": 3,
     "test/lane-harness.ts": 2,
-    "test/lane-keeps.test.ts": 7,
     "test/lane-verbs.test.ts": 6,
     "test/launch-options.test.ts": 2,
     "test/license-files.test.ts": 1,
@@ -203,12 +202,11 @@
     "test/suite-timeout.test.ts": 1,
     "test/summary-unknown.test.ts": 1,
     "test/supervisor-chat-harness.ts": 1,
-    "test/supervisor-escalate.test.ts": 4,
     "test/supervisor-face.test.ts": 3,
     "test/supervisor-model.test.ts": 1,
     "test/supervisor-replay-route.test.ts": 4,
     "test/supervisor-routes.test.ts": 1,
-    "test/supervisor-turn.test.ts": 3,
+    "test/supervisor-turn.test.ts": 2,
     "test/sw-push.test.ts": 1,
     "test/switch-forecast.test.ts": 8,
     "test/switch-headroom.test.ts": 8,
@@ -253,7 +251,7 @@
     "test/verify-timeout.test.ts": 4,
     "test/verify-waiver.test.ts": 4,
     "test/verify-watch.test.ts": 6,
-    "test/verifying-lane.test.ts": 2,
+    "test/verifying-lane.test.ts": 1,
     "test/void-rung.test.ts": 7,
     "test/wait-chains.test.ts": 6,
     "test/wait-count-raise.test.ts": 1,
@@ -266,7 +264,6 @@
     "test/worktree-git-config.test.ts": 1,
     "test/worktree-mirror.test.ts": 2,
     "test/worktree.test.ts": 14,
-    "test/wrapup-keeps-lane.test.ts": 3,
     "test/wrapup-wip.test.ts": 2
   }
 }

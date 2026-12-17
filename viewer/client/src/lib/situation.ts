@@ -29,6 +29,7 @@ export type SituationId =
   | 'superseded'
   | 'qa-failed'
   | 'qa-pending'
+  | 'identity-changed'
   | 'foreign-live'
   | 'foreign-stale'
   | 'waiting-external'

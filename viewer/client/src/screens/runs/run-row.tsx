@@ -336,6 +336,9 @@ function QueueMarkLines({ run, at }: { run: RunState; at: string }) {
   const lines = Object.values(run.phases ?? {})
     .filter((record) => record && record.status !== 'done' && record.status !== 'skipped')
     .flatMap((record) => queueMarks(record!.queueControl).map((mark) => ({ phase: record!.phase, mark })))
+    // A withdrawal is the waits' line, with its age (steady-console phase 22,
+    // #483) — on a slim row and a whole one alike, so it is said once.
+    .filter(({ mark }) => mark.key !== 'withdrawn')
     .sort((a, b) => a.phase - b.phase);
   if (!lines.length) return null;
   return (

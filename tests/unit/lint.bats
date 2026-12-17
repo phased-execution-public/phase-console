@@ -121,6 +121,17 @@ PLAN
   assert_contains "$output" "F52 phase 1: verification-shared-checkout"
 }
 
+@test "F52: a line marked # shared-root reads the shared checkout on purpose and is left alone (#515)" {
+  _shared_plan "task -d $BATS_TEST_TMPDIR/work/apps/api drift:trade  # shared-root"
+  run pg shared --lint
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "F52"
+  # …and only the marker exempts: the same line unmarked is named.
+  _shared_plan "task -d $BATS_TEST_TMPDIR/work/apps/api drift:trade"
+  run pg shared --lint
+  assert_contains "$output" "F52 phase 1: verification-shared-checkout"
+}
+
 # --------------------------------------------------------------------------
 # F49 amendment-malformed (measured-console phase 30) — ADVISORY
 # --------------------------------------------------------------------------
@@ -244,4 +255,95 @@ _under() {  # _under <locale assignment> <args…> — the engine under one loca
   [ -z "$output" ]
   run _under LC_ALL=en_US.UTF-8 nbsp-fence --model-policy 2
   [ -z "$output" ]
+}
+
+# --------------------------------------------------------------------------
+# F55 yarn-cwd-global (#529)
+# --------------------------------------------------------------------------
+
+@test "F55: a yarn --cwd line into a Yarn 2+ project from an unpinned directory is named; the plain twin is not" {
+  setup_docs yarn-cwd yarn-cwd
+  mkdir -p "$DOCS_ROOT/sub"
+  printf '{"packageManager": "yarn@4.1.0"}\n' > "$DOCS_ROOT/sub/package.json"
+  run pg yarn-cwd --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'F55 phase 1: yarn-cwd-global — `yarn --cwd sub verify:local` runs Yarn in `sub`, whose package.json pins yarn@4.1.0'
+  assert_contains "$output" 'set the phase'"'"'s `- **Verify in:**` to `sub`'
+  refute_contains "$output" "F55 phase 2"
+}
+
+@test "F55: silent when the line's own directory pins the same version, and when the target pins Yarn 1" {
+  setup_docs yarn-cwd yarn-cwd
+  mkdir -p "$DOCS_ROOT/sub"
+  printf '{"packageManager": "yarn@4.1.0"}\n' > "$DOCS_ROOT/sub/package.json"
+  printf '{"packageManager": "yarn@4.1.0"}\n' > "$DOCS_ROOT/package.json"
+  run pg yarn-cwd --lint
+  refute_contains "$output" "F55"
+  rm "$DOCS_ROOT/package.json"
+  printf '{"packageManager": "yarn@1.22.19"}\n' > "$DOCS_ROOT/sub/package.json"
+  run pg yarn-cwd --lint
+  refute_contains "$output" "F55"
+}
+
+# --------------------------------------------------------------------------
+# F56 shared-phase-too-wide (#527)
+# --------------------------------------------------------------------------
+
+@test "F56: a shared-checkout phase wider than either ceiling is named; the one-repository phases are not" {
+  setup_docs shared-wide shared-wide
+  run pg shared-wide --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'F56 phase 1: shared-phase-too-wide — the phase names 11 repositories (the ceiling is 3)'
+  assert_contains "$output" 'one, two, three, four, five, six, seven, eight, nine, ten, eleven'
+  assert_contains "$output" 'F56 phase 2: shared-phase-too-wide — the phase carries 26 §Verification commands (the ceiling is 25)'
+  refute_contains "$output" "F56 phase 3"
+  refute_contains "$output" "F56 phase 4"
+  refute_contains "$output" "F56 phase 5"
+}
+
+@test "F56: silent under a resolved worktree isolation" {
+  setup_docs shared-wide shared-wide
+  awk 'index($0, "### Phase 1 ") == 1 { print; print "- **Isolation:** worktree"; next } { print }' \
+    "$DOCS_ROOT/docs/plans/shared-wide.md" > "$DOCS_ROOT/docs/plans/shared-wide.md.new"
+  mv "$DOCS_ROOT/docs/plans/shared-wide.md.new" "$DOCS_ROOT/docs/plans/shared-wide.md"
+  run pg shared-wide --lint
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "F56 phase 1"
+  assert_contains "$output" "F56 phase 2"
+}
+
+# --------------------------------------------------------------------------
+# F57 amended-orphan (#673)
+# --------------------------------------------------------------------------
+
+@test "F57: an amended phase nothing depends on is named, and one with a dependent is not (#673)" {
+  setup_docs amendable amendable
+  run pe_amend amendable --title "Orphan" --size S --repos repoA --depends 2
+  [ "$status" -eq 0 ]
+  run pg amendable --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "F57 phase 3: amended-orphan"
+  assert_contains "$output" "amend-plan.sh amendable --blocks <N>"
+  # A second amendment with --blocks 2: phase 2 now waits on the NEW phase,
+  # so the new one is not an orphan — while the first amendment still is.
+  run pe_amend amendable --title "Tail" --size S --repos repoA --depends - --blocks 2
+  [ "$status" -eq 0 ]
+  run pg amendable --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "F57 phase 3: amended-orphan"
+  refute_contains "$output" "F57 phase 4"
+}
+
+# --------------------------------------------------------------------------
+# F58 mirror-in-build-phase (#698)
+# --------------------------------------------------------------------------
+
+@test "F58: a build phase carrying a whole-repo mirror another phase also carries is named; tier full and scoped lines are not" {
+  setup_docs mirrors mirrors
+  run pg mirrors --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'F58 phase 1: mirror-in-build-phase — `task verify:local` runs verify:local, the whole repository of `apps/backend`, which phase 2 also carries'
+  assert_contains "$output" 'F58 phase 2: mirror-in-build-phase — `npm test` runs npm test, the whole repository of `apps/backend`, which phase 1 also carries'
+  refute_contains "$output" "F58 phase 3"
+  refute_contains "$output" "F58 phase 4"
 }

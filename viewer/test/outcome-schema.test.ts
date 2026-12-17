@@ -29,6 +29,7 @@ import { RUN_ACTS } from '../shared/verb-model.js';
 import { HUMAN_STEP_KINDS } from '../shared/human-step-model.js';
 import { outcomeFromStructured, readOutcome, reconcileOutcome, type PhaseOutcome } from '../server/runner/outcome.ts';
 import { buildArgv } from '../server/runner/spawn.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const REPO = join(import.meta.dirname, '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'phase-outcome.sh');
@@ -74,7 +75,7 @@ test('OS-1 every outcome file the bats suites make the script write validates ag
       ...calls.map((_, i) => `mkdir -p "$ROOT/${i}"`),
       body,
     ].join('\n'));
-    execFileSync('/bin/bash', [script], { stdio: 'ignore', timeout: 300_000 });
+    execFileSync(vettedBash(), [script], { stdio: 'ignore', timeout: 300_000 });
     let written = 0;
     const bad: string[] = [];
     calls.forEach((call, i) => {

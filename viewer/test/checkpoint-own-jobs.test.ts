@@ -16,6 +16,17 @@
  *       session-less re-verification
  * CK-4  a watchdog park whose condition cannot succeed as a watch (an
  *       unexpanded `$L`) parks with NO ref and says why
+ *
+ * Steady-console phase 15 (N-12, zarekar P5): the local budget alone never
+ * ends a session whose own work is alive (`ownLiveWork`).
+ *
+ * CK-5  past `stallLocalJobMs` with the session's own `local_agent` open: no
+ *       checkpoint — ONE `phase.own-work-kept {tasks, pids, ageMs}`, a nudge in
+ *       THIS wait although an earlier wait spent the record's, the card stays
+ *       `overBudget`; the tick after the agent ends, the park applies with
+ *       `reverify {cause: checkpoint}`
+ * CK-6  a pid the session announced (`$!`) and still alive keeps it the same way
+ * CK-7  a background Bash that is itself a wait, and a `Monitor`, keep nothing
  */
 
 // Redirects XDG_STATE_HOME/XDG_CONFIG_HOME before anything resolves them.
@@ -23,6 +34,8 @@ import './state-sandbox.ts';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+
+import { spawn as spawnProcess } from 'node:child_process';
 
 import { Runner } from '../server/runner/runner.ts';
 import { EXTERNAL_PARK_GRACE_MS } from '../server/runner/runner-core.ts';
@@ -146,6 +159,121 @@ test('CK-4: a watchdog park whose condition cannot succeed as a watch — the se
     const record = instance.current()!.phases['1'];
     assert.deepEqual(record.watch ?? [], [], 'no ref armed that could never land');
     assert.match(record.parkReason ?? '', /cannot succeed as a watch \(it carries a shell variable or substitution \(\$\)/);
+    held.release();
+    await instance.wait();
+  } finally { r.cleanup(); }
+});
+
+/* ------------------------------------------------------------------ *
+ * CK-5 … CK-7 — the session's own live work (steady-console phase 15, N-12)
+ * ------------------------------------------------------------------ */
+
+function watched(r: ReturnType<typeof stubbedPlan>) {
+  const held = heldSession(r);
+  const c = clock();
+  const events: { event: string; data: Record<string, unknown> }[] = [];
+  const instance = new Runner({
+    scriptsDir: r.scripts, spawn: held.spawn, now: c.now,
+    verificationText: () => '`true`',
+    mintedCmdRefs: () => true,
+    onEvent: (event, data) => events.push({ event, data }),
+  });
+  const journalled = (name: string) => events.filter((e) => e.event === 'run:journal' && e.data.event === name)
+    .map((e) => (e.data.data ?? {}) as Record<string, unknown>);
+  return { held, c, instance, journalled };
+}
+
+test('CK-5 (N-12): past the local budget, a wait over the session\'s own agent is not checkpointed — kept once, nudged in this wait, the card left for a person; the tick after the agent ends, the park applies', async () => {
+  const r = stubbedPlan();
+  const { held, c, instance, journalled } = watched(r);
+  try {
+    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] } as never);
+    await held.inSession;
+    // An earlier wait of the phase spends the record's first local nudge.
+    held.say(call('w1', 'until grep -q BUILD_DONE /tmp/p5/build.log 2>/dev/null; do sleep 10; done'));
+    c.wind(11 * MINUTE);
+    await instance.tickLiveness();
+    assert.equal(journalled('phase.auto-nudged').length, 1, 'the earlier wait was nudged');
+    held.say({ kind: 'tool-result', id: 'w1', ok: true });
+    c.wind(4 * MINUTE);
+    await instance.tickLiveness();
+    // Its own QA agent, in the background — then a wait on the QA's sentinel.
+    held.say({ kind: 'background', op: 'started', taskId: 'task-qa', taskType: 'local_agent', description: 'Independent QA of phase 5', toolUseId: 'toolu_qa' });
+    held.say(call('w2', 'until grep -q QA_DONE /tmp/p5/qa.log 2>/dev/null; do sleep 10; done'));
+    c.wind(46 * MINUTE);
+    await instance.tickLiveness();
+    let record = instance.current()!.phases['1']!;
+    assert.equal(record.status, 'running', 'not checkpointed: its own agent is alive');
+    const kept = journalled('phase.own-work-kept');
+    assert.equal(kept.length, 1);
+    assert.deepEqual(kept[0]!.tasks, ['Independent QA of phase 5']);
+    assert.deepEqual(kept[0]!.pids, []);
+    assert.ok(Number(kept[0]!.ageMs) >= 45 * MINUTE);
+    assert.equal(journalled('phase.auto-nudged').length, 2, 'a nudge in THIS wait, although an earlier one spent the record\'s');
+    assert.equal(record.stall?.signal, 'external-wait');
+    assert.equal(record.stall?.overBudget, true, 'the card stays, over its budget, for a person');
+
+    c.wind(2 * MINUTE);
+    await instance.tickLiveness();
+    assert.equal(journalled('phase.own-work-kept').length, 1, 'once per wait, not once per tick');
+    assert.equal(journalled('phase.auto-nudged').length, 2, 'and one nudge');
+    assert.equal(instance.current()!.phases['1']!.status, 'running');
+
+    // The agent reports; the tick after, nothing of the session's own is alive.
+    held.say({ kind: 'background', op: 'ended', taskId: 'task-qa', status: 'completed' });
+    c.wind(MINUTE);
+    await instance.tickLiveness();
+    record = instance.current()!.phases['1']!;
+    assert.equal(record.status, 'waiting', 'parked as before');
+    assert.equal(record.reverify?.cause, 'checkpoint');
+    held.release();
+    await instance.wait();
+  } finally { r.cleanup(); }
+});
+
+test('CK-6 (N-12): a pid the session announced and still alive keeps the wait the same way; once it is gone the park applies', async () => {
+  const r = stubbedPlan();
+  const { held, c, instance, journalled } = watched(r);
+  const job = spawnProcess('sleep', ['60'], { stdio: 'ignore' });
+  try {
+    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] } as never);
+    await held.inSession;
+    held.say(call('bg', 'npm run e2e > /tmp/p6/e2e.log 2>&1 & echo $!'));
+    held.say({ kind: 'tool-result', id: 'bg', ok: true, detail: String(job.pid) });
+    held.say(call('w', 'until grep -q E2E_DONE /tmp/p6/e2e.log 2>/dev/null; do sleep 10; done'));
+    c.wind(46 * MINUTE);
+    await instance.tickLiveness();
+    assert.equal(instance.current()!.phases['1']!.status, 'running');
+    assert.deepEqual(journalled('phase.own-work-kept').map((line) => line.pids), [[job.pid]]);
+    job.kill('SIGKILL');
+    await new Promise((done) => job.once('exit', done));
+    c.wind(MINUTE);
+    await instance.tickLiveness();
+    assert.equal(instance.current()!.phases['1']!.status, 'waiting', 'nothing of its own alive: parked');
+    held.release();
+    await instance.wait();
+  } finally {
+    try { job.kill('SIGKILL'); } catch { /* gone */ }
+    r.cleanup();
+  }
+});
+
+test('CK-7 (N-12): a background Bash that is itself a wait, and a Monitor, keep nothing — the park applies at the budget', async () => {
+  const r = stubbedPlan();
+  const { held, c, instance, journalled } = watched(r);
+  try {
+    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] } as never);
+    await held.inSession;
+    held.say({ kind: 'tool', id: 'poll', name: 'Bash', summary: 'until [ -f /tmp/p7/done ]; do sleep 30; done' });
+    held.say({ kind: 'background', op: 'started', taskId: 'task-poll', taskType: 'local_bash', toolUseId: 'poll', description: 'wait for the build',
+      summary: 'until [ -f /tmp/p7/done ]; do sleep 30; done' } as StreamEvent);
+    held.say({ kind: 'tool-result', id: 'poll', ok: true });
+    held.say({ kind: 'background', op: 'started', taskId: 'task-mon', taskType: 'local_bash', tool: 'Monitor', toolUseId: 'mon', description: 'watch the log' });
+    held.say(call('w', 'until grep -q BUILT /tmp/p7/build.log 2>/dev/null; do sleep 10; done'));
+    c.wind(46 * MINUTE);
+    await instance.tickLiveness();
+    assert.equal(journalled('phase.own-work-kept').length, 0, 'a poll and a monitor are waits, not work');
+    assert.equal(instance.current()!.phases['1']!.status, 'waiting', 'the park applies at the budget');
     held.release();
     await instance.wait();
   } finally { r.cleanup(); }

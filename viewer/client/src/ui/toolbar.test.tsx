@@ -62,6 +62,22 @@ async function closeLayer(name: string) {
 }
 
 describe('on a desk', () => {
+  // Settings ▸ Accounts keeps *Add an account* on the bar (steady-console phase 28).
+  it('keeps the page’s primary act on the bar, before Everything, at a desk and on a phone', () => {
+    for (const phone of [false, true]) {
+      media.phone = phone;
+      const { container, unmount } = render(
+        <Toolbar {...everySlot({ action: <button type="button">Add an account</button> })} />,
+      );
+      expect(screen.getByRole('button', { name: 'Add an account' })).toBeInTheDocument();
+      const order = slotsIn(container);
+      expect(order).toContain('action');
+      if (!phone) expect(order.indexOf('action')).toBe(order.indexOf('everything') - 1);
+      unmount();
+    }
+    media.phone = false;
+  });
+
   it('draws the seven slots in the grammar’s order', () => {
     const { container } = render(<Toolbar {...everySlot()} />);
     expect(slotsIn(container)).toEqual([...TOOLBAR_SLOTS]);

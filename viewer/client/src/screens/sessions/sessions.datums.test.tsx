@@ -22,7 +22,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ForeignSession, TerminalSession } from '@/data/api';
+import type { ForeignSession, LockRow, TerminalSession } from '@/data/api';
 
 // A lane's tasks are read from its run once its row is opened; the ledger
 // counts presses, not fetches, so the run answers nothing here.
@@ -84,7 +84,27 @@ const FOREIGN = {
   turns: 3,
   presence: 'live',
   waiting: { since: at(2), kind: 'permission', note: 'Claude needs your permission' },
+  // Which terminal (N-25), and the repository it has edited with no claim.
+  tty: 'ttys003',
+  pid: 22334,
+  holds: { scope: ['aws'], basis: 'touched', evidence: [] },
 } as unknown as ForeignSession;
+
+/** The lane's own claim, with a phase of another plan queued behind it. */
+const LOCK = {
+  slug: 'alpha',
+  phase: 3,
+  phaseTitle: 'Server B',
+  owner: 'autopilot/run-1',
+  holderKind: 'autopilot',
+  runId: 'run-1',
+  scope: ['app'],
+  branch: 'pe/alpha',
+  presence: 'live',
+  lapsed: false,
+  leaseUntil: NOW + 72 * MIN,
+  blocking: [{ slug: 'beta', phase: 2, runId: 'run-2' }],
+} as unknown as LockRow;
 
 beforeEach(() => {
   localStorage.clear();
@@ -106,7 +126,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 function mount(): SessionRow[] {
-  const rows = sessionRows({ lanes: [LANE], terminals: [PTY], foreign: [FOREIGN], now: NOW });
+  const rows = sessionRows({ lanes: [LANE], terminals: [PTY], foreign: [FOREIGN], locks: [LOCK], now: NOW });
   const client = new QueryClient({
     ...queryClientConfig,
     defaultOptions: { queries: { ...queryClientConfig.defaultOptions?.queries, retry: false } },
@@ -171,6 +191,10 @@ const LEDGER: Datum[] = [
   { name: 'the shell’s clock', row: 'shell', presses: 0, find: /1 minute ago|a minute ago|1m ago/ },
   { name: 'the other session’s name', row: 'foreign', presses: 0, find: foreignLabel(FOREIGN) },
   { name: 'the summons and its kind', row: 'foreign', presses: 0, find: 'needs your permission' },
+  // The repositories each works in and holds (design §5), and which terminal is yours.
+  { name: 'what the lane holds', row: 'lane', presses: 0, find: /app, locked/ },
+  { name: 'what the other session edited', row: 'foreign', presses: 0, find: /aws, edited, not locked/ },
+  { name: 'which terminal', row: 'foreign', presses: 0, find: 'ttys003, pid 22334' },
   // One press: the row opened in place.
   { name: 'the shell’s note', row: 'shell', presses: 1, find: 'ended' },
   { name: 'when the shell began', row: 'shell', presses: 1, find: /30 minutes ago/ },
@@ -178,6 +202,11 @@ const LEDGER: Datum[] = [
   { name: 'since when it has waited', row: 'foreign', presses: 1, find: /It needs your permission since/ },
   { name: 'the other session’s conversation', row: 'foreign', presses: 1, find: 'f-77' },
   { name: 'the lane’s verbs', row: 'lane', presses: 1, find: 'Open the run' },
+  { name: 'the lane’s claim', row: 'lane', presses: 1, find: 'alpha phase 3' },
+  { name: 'the claim’s branch', row: 'lane', presses: 1, find: 'pe/alpha' },
+  { name: 'how long the lease has', row: 'lane', presses: 1, find: '1h left' },
+  { name: 'who is queued behind it', row: 'lane', presses: 1, find: 'beta phase 2' },
+  { name: 'what the other session holds', row: 'foreign', presses: 1, find: 'no lock' },
   // Two presses: the Inspector.
   { name: 'what the shell is', row: 'shell', presses: 2, find: 'What it is' },
   { name: 'the shell’s standing, in words', row: 'shell', presses: 2, find: 'Exited with an error' },

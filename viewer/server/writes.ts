@@ -19,12 +19,16 @@ import {
 } from '../shared/plan-vocab.js';
 import { DECISION_KEYS } from '../shared/decisions-model.js';
 import { LANDING_STATES } from '../shared/landing-model.js';
+import { log } from './log.ts';
 import { shell } from './shell.ts';
+import { vettedBash, withVettedShell } from './vetted-bash.ts';
+import { GATES_ENV_FALLBACK, noteChars } from './analysis/gates.ts';
+import { DELEGATION_COVERS } from '../shared/door-model.js';
 
 export type WriteAction =
   | 'new-plan' | 'new-handoff' | 'qa-record' | 'gate-approve' | 'lock-claim' | 'lock-release'
   | 'close-plan' | 'reopen-plan' | 'open-editor' | 'qa-mode' | 'decisions-promote' | 'decisions-answer'
-  | 'landing-record' | 'wait-budget';
+  | 'landing-record' | 'wait-budget' | 'gate-delegate';
 
 export type WriteRequest = {
   action: WriteAction;
@@ -66,6 +70,25 @@ export type WriteRequest = {
    * #218).
    */
   door?: 'console';
+  /**
+   * A delegate's approval (steady-console phase 26, #564): the grant it is made
+   * under, as `gate-approve.sh --delegation`. Only `Service.approveGate` sets
+   * it, once the grant is read live and reaching the gate; the row's Door then
+   * reads `delegated:<id>`.
+   */
+  delegation?: string;
+  /**
+   * `gate-delegate` — a delegation granted (`delegate`, `expires`, and the
+   * optional `phases`, `class`, `covers`) or ended (`revokeDelegation`). Only
+   * `Service.grantGateDelegation` / `revokeGateDelegation` set them, after the
+   * door check: a grant goes through the console's door only for a person's press.
+   */
+  delegate?: string;
+  expires?: string;
+  phases?: number[];
+  class?: string;
+  covers?: string[];
+  revokeDelegation?: string;
   path?: string;
   /**
    * The QA directive to write (`qa-mode`): `on`/`off` for the plan (no
@@ -115,6 +138,14 @@ export type WriteOutcome = {
   code: number;
   stdout: string;
   stderr: string;
+  /**
+   * The write was killed at its ceiling (steady-console phase 45, #663). A
+   * killed script has written neither stream, so without this the event said
+   * nothing at all.
+   */
+  timedOut?: boolean;
+  /** The shell's own words when the script did not exit by itself (`timed out after 20000ms`). */
+  error?: string;
 };
 
 const SLUG = /^[a-z0-9][a-z0-9-]{1,63}$/;
@@ -130,6 +161,30 @@ const OWNER = /^[\w.@+-]{1,64}\/[\w.@+-]{1,64}$/;
 /** `active` is deliberately absent: reopening is its own action, not a status. */
 const CLOSE_STATUS: readonly string[] = CLOSED_PLAN_STATUSES;
 const REASON_MAX = 200;
+/** A grant's id, as gate-approve.sh stamps it: twelve hex characters. */
+const GRANT_ID = /^[0-9a-f]{12}$/;
+/** An expiry gate-approve.sh takes: `Nd`, a UTC date, or a UTC instant to the minute or the second. */
+const EXPIRES = /^(?:[1-9][0-9]{0,2}d|\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?Z)?)$/;
+/** A grant's class: one word of a gate's `Gate-check: manual <text>`. */
+const CLASS_WORD = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+/**
+ * The ONE limit on a gate approval's note (#568): `GATE_NOTE_MAX` from
+ * `scripts/gates.env`, counted in characters as the script counts them, and a
+ * longer note REFUSED here — never cut. The text is otherwise whole: its line
+ * breaks are the person's paragraphs, and the script keeps them in the note's
+ * own file.
+ */
+export function gateNote(raw: unknown, max: number = GATES_ENV_FALLBACK.noteMax): string {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') throw new WriteError('A gate note is text.');
+  if (raw.includes('\u0000')) throw new WriteError('A gate note cannot hold a NUL character.');
+  const chars = noteChars(raw);
+  if (chars > max) {
+    throw new WriteError(`The note is ${chars} characters, over the limit of ${max} — shorten it; a note is never cut.`);
+  }
+  return raw.trim() ? raw : '';
+}
 
 /**
  * One line, no `#`, no runaway length — the same shape `close-plan.sh` enforces
@@ -188,16 +243,34 @@ export const GATE_DOOR_CONSOLE_ENV: Readonly<Record<string, string>> = Object.fr
   CLAUDECODE: '',
 });
 
+/**
+ * The environment of a DELEGATE's approval through the console (steady-console
+ * phase 26, #564): no door named and every session marker emptied — the
+ * console has already read the grant live and reaching the gate, and the
+ * row's Door reads `delegated:<id>`, never a person's.
+ */
+export const GATE_DELEGATE_ENV: Readonly<Record<string, string>> = Object.freeze({
+  PE_GATE_DOOR: '',
+  PE_OWNER: '',
+  PE_OUTCOME_FILE: '',
+  PE_SESSION_KIND: '',
+  CLAUDECODE: '',
+});
+
 export type WritePlan = {
   script: string;
   args: string[];
   description: string;
   /** Extra environment for the script, over the process's own. */
   env?: Record<string, string>;
+  /** The work-state file this write leaves, when it is not its script's usual one (`MIRRORED_FILES`). */
+  mirror?: MirroredFile;
+  /** The write's ceiling when it is not the usual 20 s — the landing record's is longer (#663). */
+  timeoutMs?: number;
 };
 
 /** Translate a request into the exact script invocation, or refuse it. */
-export function planWrite(request: WriteRequest, opts: { root: string; docsDir?: string }): WritePlan {
+export function planWrite(request: WriteRequest, opts: { root: string; docsDir?: string; noteMax?: number }): WritePlan {
   switch (request.action) {
     case 'new-plan': {
       const slug = requireSlug(request.slug);
@@ -265,22 +338,87 @@ export function planWrite(request: WriteRequest, opts: { root: string; docsDir?:
       if (by && !GATE_BY.test(by)) {
         throw new WriteError('Who approved must be 1-64 characters: letters, digits, spaces, dots, @, + or dashes.');
       }
-      const note = cleanReason(request.reason);
+      // The whole note (#568): the one limit, refused over it, never cut.
+      const note = gateNote(request.reason, opts.noteMax);
       const args = [slug, String(phase)];
       if (by) args.push('--by', by);
       if (note) args.push('--note', note);
       if (request.revoke) args.push('--revoke');
+      const delegation = (request.delegation ?? '').trim();
+      if (delegation) {
+        if (!GRANT_ID.test(delegation)) throw new WriteError('A delegation is named by its grant id: twelve hex characters.');
+        if (request.revoke) throw new WriteError('A revoke needs no delegation: closing a gate is anybody\'s.');
+        if (!by) throw new WriteError('A delegate\'s approval names the delegate (`by`).');
+        args.push('--delegation', delegation);
+      }
       return {
         script: 'gate-approve.sh',
         args,
         description: request.revoke
           ? `Revoke the phase ${phase} gate approval on ${slug}`
-          : `Approve the phase ${phase} gate on ${slug}${by ? ` as ${by}` : ''}`,
+          : `Approve the phase ${phase} gate on ${slug}${by ? ` as ${by}` : ''}${delegation ? ` under delegation ${delegation}` : ''}`,
         // The door is stated, never inherited: the console's own environment
         // may carry a session's markers (a console started from inside a
         // Claude Code session) or a stray `PE_GATE_DOOR`, and neither is a
         // fact about THIS press. A person's press clears them and names the
-        // console; anything else names no door at all.
+        // console; a delegate's press — its grant already read live and
+        // reaching the gate — clears them and names NO door, so the row says
+        // `delegated:<id>` and never a person's; anything else names no door.
+        env: delegation ? GATE_DELEGATE_ENV : request.door === 'console' ? GATE_DOOR_CONSOLE_ENV : { PE_GATE_DOOR: '' },
+      };
+    }
+
+    case 'gate-delegate': {
+      // A delegation of a plan's manual gates (steady-console phase 26, #564):
+      // granted through the console's door for a PERSON's press only — the
+      // script refuses any other door and writes nothing — or ended from any.
+      const slug = requireSlug(request.slug);
+      const by = (request.by ?? '').trim();
+      if (by && !GATE_BY.test(by)) {
+        throw new WriteError('Who granted it must be 1-64 characters: letters, digits, spaces, dots, @, + or dashes.');
+      }
+      const revoke = (request.revokeDelegation ?? '').trim();
+      if (revoke) {
+        if (!GRANT_ID.test(revoke)) throw new WriteError('A delegation is named by its grant id: twelve hex characters.');
+        return {
+          script: 'gate-approve.sh',
+          args: [slug, '--revoke-delegation', revoke, ...(by ? ['--by', by] : [])],
+          description: `End delegation ${revoke} of ${slug}'s gates`,
+          mirror: 'gate-delegations.md',
+          env: request.door === 'console' ? GATE_DOOR_CONSOLE_ENV : { PE_GATE_DOOR: '' },
+        };
+      }
+      const delegate = (request.delegate ?? '').trim();
+      if (!GATE_BY.test(delegate)) {
+        throw new WriteError('The delegate is named: 1-64 characters — letters, digits, spaces, dots, @, + or dashes.');
+      }
+      const expires = (request.expires ?? '').trim();
+      if (!EXPIRES.test(expires)) {
+        throw new WriteError('A delegation needs an expiry: `7d`, a UTC date (2026-12-20) or instant (2026-12-20T18:00Z).');
+      }
+      const args = [slug, '--delegate', delegate, '--expires', expires];
+      if (request.phases?.length) {
+        if (!request.phases.every((phase) => Number.isInteger(phase) && phase >= 1 && phase <= 999)) {
+          throw new WriteError('A delegation\'s phases are whole numbers between 1 and 999.');
+        }
+        args.push('--phases', [...new Set(request.phases)].join(','));
+      }
+      const cls = (request.class ?? '').trim();
+      if (cls) {
+        if (!CLASS_WORD.test(cls)) throw new WriteError('A delegation\'s class is one word of the gate\'s text.');
+        args.push('--class', cls);
+      }
+      if (request.covers?.length) {
+        const unknown = request.covers.filter((word) => !(DELEGATION_COVERS as readonly string[]).includes(word));
+        if (unknown.length) throw new WriteError(`A delegation covers ${DELEGATION_COVERS.join(', ')} — not ${unknown.join(', ')}.`);
+        args.push('--covers', [...new Set(request.covers)].join(','));
+      }
+      if (by) args.push('--by', by);
+      return {
+        script: 'gate-approve.sh',
+        args,
+        description: `Delegate ${slug}'s gates to ${delegate} until ${expires}`,
+        mirror: 'gate-delegations.md',
         env: request.door === 'console' ? GATE_DOOR_CONSOLE_ENV : { PE_GATE_DOOR: '' },
       };
     }
@@ -508,16 +646,79 @@ export async function runWrite(
   if (plan.args.includes('--git')) throw new WriteError('refusing to run a script with --git');
 
   const command = `${plan.script} ${plan.args.join(' ')}`;
-  const run = await shell('bash', [join(opts.scriptsDir, plan.script), ...plan.args], {
+  // The vetted bash by path and a named locale (#509, N-53): a write that died
+  // in the locale restore may have written, and it is never run twice.
+  const run = await shell(vettedBash(), [join(opts.scriptsDir, plan.script), ...plan.args], {
     channel: 'engine',
     intent: plan.script,
-    timeout: 20_000,
+    timeout: plan.timeoutMs ?? 20_000,
     cwd: opts.root,
     capture: { keep: 4 * 1024 * 1024, mode: 'head' },
-    env: { ...process.env, ...(plan.env ?? {}), DOCS_ROOT: opts.root, NO_COLOR: '1', TERM: 'dumb' },
+    env: withVettedShell({ ...process.env, ...(plan.env ?? {}), DOCS_ROOT: opts.root, NO_COLOR: '1', TERM: 'dumb' }),
   });
   const code = run.code ?? 1;
-  return { ok: code === 0, command, code, stdout: run.stdout, stderr: run.stderr };
+  // 🔴 THE CONSOLE COMMITS WHAT IT WRITES (steady-console phase 22, N-52). A
+  // Gate press and a landing record left `gate-status.md` and `landing.md`
+  // untracked in the docs root, and zarekar.com's sessions read them, six
+  // handoffs running, as "another session's". Started, never awaited: the
+  // press answers the moment its write lands, and the commit's outcome is the
+  // log line `writes.mirror-file`.
+  const file = plan.mirror ?? MIRRORED_FILES[plan.script];
+  const slug = plan.args[0];
+  if (code === 0 && file && slug) {
+    const pending = mirrorFile({ scriptsDir: opts.scriptsDir, root: opts.root, slug, file, script: plan.script })
+      .catch(() => undefined)
+      .finally(() => { inFlight.delete(pending); });
+    inFlight.add(pending);
+  }
+  return {
+    ok: code === 0, command, code, stdout: run.stdout, stderr: run.stderr,
+    ...(run.timedOut ? { timedOut: true } : {}),
+    ...(run.error ? { error: run.error.message } : {}),
+  };
+}
+
+/**
+ * The work-state file each console write leaves in the docs root — the two
+ * `phase-lock.sh mirror-file` commits (N-52). The lock files are `mirror`'s.
+ */
+export type MirroredFile = 'gate-status.md' | 'gate-delegations.md' | 'landing.md';
+
+export const MIRRORED_FILES: Readonly<Record<string, MirroredFile>> = Object.freeze({
+  'gate-approve.sh': 'gate-status.md',
+  'phase-landing.sh': 'landing.md',
+});
+
+/** The `mirror-file` commits still running — awaited by `mirrorsSettled` (a test, a shutdown). */
+const inFlight = new Set<Promise<unknown>>();
+
+/** Resolves once every `mirror-file` commit started so far has finished. */
+export async function mirrorsSettled(): Promise<void> {
+  while (inFlight.size) await Promise.allSettled([...inFlight]);
+}
+
+/**
+ * Commit one work-state file the console wrote, ALONE, in the docs root:
+ * `phase-lock.sh <slug> mirror-file <file>` — a pathspec-only commit inside
+ * the root's critical section, never pulled, never pushed (N-52). Logged
+ * `writes.mirror-file {script, file, ok, detail}`; never throws.
+ */
+export async function mirrorFile(opts: {
+  scriptsDir: string; root: string; slug: string; file: MirroredFile; script: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const run = await shell(vettedBash(), [join(opts.scriptsDir, 'phase-lock.sh'), opts.slug, 'mirror-file', opts.file], {
+    channel: 'engine',
+    intent: 'phase-lock.sh',
+    // The critical section waits up to 30 s for another writer, and a commit
+    // runs the docs root's hooks: bounded, and nobody waits on it.
+    timeout: 90_000,
+    cwd: opts.root,
+    env: withVettedShell({ ...process.env, DOCS_ROOT: opts.root, NO_COLOR: '1', TERM: 'dumb' }),
+  });
+  const said = `${run.stdout ?? ''}`.trim().split('\n')[0] || `${run.stderr ?? ''}`.trim().split('\n')[0] || '';
+  const ok = (run.code ?? 1) === 0 && !/^UNMIRRORED/.test(said);
+  log.info('writes.mirror-file', { script: opts.script, file: opts.file, ok, detail: said.slice(0, 300) });
+  return { ok, detail: said };
 }
 
 /**

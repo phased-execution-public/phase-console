@@ -1,0 +1,49 @@
+FAIL ./broken.test.js
+  ● Test suite failed to run
+
+    Cannot find module './missing-helper' from 'broken.test.js'
+
+    > 1 | require("./missing-helper");
+        |                            ^
+      2 |
+
+      at Resolver._throwModNotFoundError (/home/dev/.npm/_npx/node_modules/jest-resolve/build/resolver.js:427:11)
+      at Object.<anonymous> (broken.test.js:1:28)
+
+FAIL ./sum.test.js
+  ● invoice › rounds the tax
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 0.3
+    Received: 0.30000000000000004
+
+      1 | describe('invoice', () => {
+    > 2 |   test('rounds the tax', () => { expect(0.1 + 0.2).toBe(0.3); });
+        |                                                    ^
+      3 |   test('names the customer', () => { expect('Ada').toBe('Ada'); });
+      4 | });
+      5 | test('totals the lines', () => { expect([1, 2].length).toBe(3); });
+
+      at Object.toBe (sum.test.js:2:52)
+
+  ● totals the lines
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 3
+    Received: 2
+
+      3 |   test('names the customer', () => { expect('Ada').toBe('Ada'); });
+      4 | });
+    > 5 | test('totals the lines', () => { expect([1, 2].length).toBe(3); });
+        |                                                        ^
+      6 |
+
+      at Object.toBe (sum.test.js:5:56)
+
+Test Suites: 2 failed, 2 total
+Tests:       2 failed, 1 passed, 3 total
+Snapshots:   0 total
+Time:        0.223 s
+Ran all test suites.

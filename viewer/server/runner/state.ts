@@ -46,16 +46,18 @@ import {
   type CheckoutState, type IsolationMode, type SettleStrategy,
 } from '../../shared/worktree-model.js';
 import { consoleRunsDir, isRunSidecar, journalFile, runDeltaFile, runDir, runFile } from './run-paths.ts';
+import { countRead } from '../read-meter.ts';
+import { latestRunId, noteRunRemoved, noteRunWritten, useRunParser } from './run-index.ts';
 import type { BudgetFact, BudgetKind } from '../../shared/budget-model.js';
 import { adoptionHeld } from '../crash-ledger.ts';
 import type { LandingProof, WorktreeRefusal } from './worktree.ts';
 import type { HolderEta } from './scheduler.ts';
-import type { CiNotRun } from '../watch-refs.ts';
+import { declaredBackstop, type CiNotRun } from '../watch-refs.ts';
 import { pidAlive, pidHoldsWork, processState, type ProcessState } from '../pid.ts';
 import { autoResolveSuperseded } from './supersede.ts';
 import type { PermissionProfile } from './approvals.ts';
 import type { RecordedWall } from '../permissions/walls.ts';
-import type { PermissionMode } from './spawn.ts';
+import type { LingeringSession, PermissionMode } from './spawn.ts';
 // Type-only, so nothing is imported at runtime and the pair that would
 // otherwise be a cycle (`rulings.ts` needs `runDir` from here) never forms one.
 import type { LaneLiveness, PhaseSuspect, StallState } from './liveness.ts';
@@ -190,6 +192,13 @@ export function retireSettledErrands(state: RunState, journal: DeclarationSink =
     const status = state.phases[key]?.status;
     if (!status || !(SETTLED_WELL as readonly string[]).includes(status)) continue;
     const errand = slot.errand;
+    // A QA ask is ABOUT a done phase (steady-console phase 5, #570): the phase
+    // reading done is not its answer, a verdict is — and the healer's sweep
+    // dissolves it on one (`qaVerdictGiven`). Retired here, a review owed
+    // vanished from Your turn the first time the board was reconciled, and
+    // the run parked with nobody asked. A skipped phase is owed nothing.
+    const asks = String(errand.situation ?? '').split(':')[0];
+    if (status === 'done' && (asks === 'qa-pending' || asks === 'qa-failed')) continue;
     delete slot.errand;
     journal('phase.errand-cleared', { reason: status, situation: errand.situation, since: errand.at }, Number(key));
     retired.push(Number(key));
@@ -431,6 +440,12 @@ function axisStale(
   return stored?.kind !== derived.kind;
 }
 
+/** One process a cut §Verification line left alive (steady-console phase 18, #480). */
+export type VerifySurvivor = { pid: number; command: string; ports: number[] };
+
+/** CI's verdict on one §Verification line (`VerifyRun.ci`). */
+export type VerifyCi = { check: string; id: number; url: string | null; sha: string; repo: string; conclusion: string };
+
 export type VerifyRun = {
   command: string;
   ok: boolean;
@@ -484,6 +499,14 @@ export type VerifyRun = {
    */
   proven?: { tree: string; at: string; session?: string; paperwork: string[] };
   /**
+   * CI's verdict stands for this line (steady-console phase 47, #699): the
+   * plan marked it `# ci: <check>`, the console's setting takes CI's verdict,
+   * and the check run `id` (`url`) concluded `conclusion` on exactly `sha` of
+   * `repo` — the phase's head. The line did not run here. Never inherited: a
+   * red one is the phase's own (`splitReds`).
+   */
+  ci?: VerifyCi;
+  /**
    * The command failed on the MACHINE, not on the work (control-tower phase 89,
    * #41's 2026-09-25 comment): a runtime exit 127, a line naming a
    * `PRECONDITION`, or a connection refused to a loopback port the phase's own
@@ -512,6 +535,23 @@ export type VerifyRun = {
    * Metro holding its stdout passed.
    */
   stragglers?: { pid: number; comm?: string }[];
+  /**
+   * What a CUT line left alive after the ladder (steady-console phase 18,
+   * #480): a recorded descendant still there (same pid and start time), or
+   * whatever still listens on a port the tree held — named, never silently
+   * left holding a port the retry would meet. A cut row with one on a port
+   * is not retried.
+   */
+  survivors?: VerifySurvivor[];
+  /**
+   * The fixed TCP ports the line's process tree listened on while it ran
+   * (steady-console phase 20, #428) — sampled once it is up and every 30 s
+   * (`listeners()` ∩ the line's descendants), below `EPHEMERAL_PORT_FLOOR`
+   * (a port the kernel picked for `listen(0)` collides with nothing), sorted. What `portBoundOf`
+   * reads back off the ledger: a line that binds ports never runs beside a
+   * live session of its run in its repository.
+   */
+  ports?: number[];
   /**
    * The phase tier ran this line in its SELECTED form (measured-console phase
    * 15, `runner/verify-select.ts`): `command` is still the line as the plan
@@ -621,6 +661,19 @@ export function applyVerifyWaiver(state: RunState, waiver: VerifyWaiver): Verify
   return entry;
 }
 
+/**
+ * Take a waiver back (steady-console phase 26): the (phase, line) entry is
+ * removed, so the line runs again at the phase's next verification. Returns
+ * the entry it removed, or null when that line was not waived.
+ */
+export function removeVerifyWaiver(state: RunState, phase: number, fp: string): VerifyWaiver | null {
+  const list = state.verifyWaivers ?? [];
+  const at = list.findIndex((entry) => entry.phase === phase && entry.fp === fp);
+  if (at < 0) return null;
+  const [removed] = list.splice(at, 1);
+  return removed ?? null;
+}
+
 export type VerifySummary = {
   ok: boolean;
   reason: string;
@@ -643,7 +696,22 @@ export type VerifySummary = {
    * here so that when §Verification then fails for the obvious downstream
    * reason, the record already says the database never came up.
    */
-  setup?: { ok: false; command: string; output: string };
+  setup?: {
+    ok: false; command: string; output: string;
+    /**
+     * Why the MACHINE stopped it (steady-console phase 17, #470) — the Docker
+     * engine did not answer (`DOCKER_DOWN`): the command was never started, or
+     * it said so itself. The lines that need it read `environment` too.
+     */
+    environment?: string;
+  };
+  /**
+   * The lines that ran AFTER a red the pass did not call the phase's own
+   * (steady-console phase 17, #422): an inherited or unproven red no longer
+   * stops the pass, so every line after it is run and judged. Absent when the
+   * pass went on past nothing.
+   */
+  continued?: { after: string; lines: number }[];
   /**
    * `{repo, branch, head}` of every repository this verification compared
    * against — the one it ran in first, then the scoped ones, the ones a command
@@ -727,6 +795,12 @@ export type InheritedRed = {
   candidates?: number[];
   /** A `wip` red: the uncommitted paths that were the only difference from a tree it was green on. */
   paths?: string[];
+  /**
+   * A person's word (steady-console phase 17, #566): the red named no failing
+   * test, its output differed from the baseline's, and nothing could tell the
+   * two apart — so a person was asked, and this is who called it inherited.
+   */
+  by?: string;
 };
 
 /**
@@ -745,6 +819,74 @@ export type OwedRed = {
   how: 'charged' | 'commit' | 'wip' | 'wip-red';
   paths?: string[];
 };
+
+/** How many verdicts in a row may leave one line unverified before a person hears of it (N-32). */
+export const UNVERIFIED_STREAK = 3;
+
+/**
+ * One §Verification line the run's verdicts keep leaving unverified — see
+ * `RunState.unverifiedLines`. `first` is where its first red of the streak was
+ * read: the phase's `baseline`, or its `verdict`.
+ */
+export type UnverifiedLine = {
+  command: string;
+  phases: number[];
+  first: { phase: number; at: string; source: 'baseline' | 'verdict' };
+  /** When the streak reached {@link UNVERIFIED_STREAK} and was told — once. */
+  raised?: string;
+};
+
+/** What one verdict said of a line, for the streak: unverified (inherited or unproven), or settled. */
+export type UnverifiedReading = {
+  command: string; state: 'unverified' | 'settled';
+  /** For an unverified line: whether its red was first read on the baseline. */
+  source?: 'baseline' | 'verdict';
+};
+
+/**
+ * Count one verdict into the run's unverified-line streaks (N-32). A line this
+ * verdict left inherited or unproven extends its streak when the phase is not
+ * already in it (a re-verify of the same phase counts once); a line it settled
+ * — green, charged, waived — drops its streak. Returns the lines whose streak
+ * reached {@link UNVERIFIED_STREAK} with THIS verdict and were never told: the
+ * caller raises them, once each. A line the verdict says nothing about keeps
+ * its streak as it was — "consecutive" counts the verdicts that ran it.
+ */
+export function countUnverified(
+  state: RunState, phase: number, at: string, readings: UnverifiedReading[], fold: (command: string) => string,
+): UnverifiedLine[] {
+  const lines = { ...(state.unverifiedLines ?? {}) };
+  const raised: UnverifiedLine[] = [];
+  for (const reading of readings) {
+    const key = fold(reading.command);
+    if (!key) continue;
+    if (reading.state === 'settled') { delete lines[key]; continue; }
+    const was = lines[key];
+    if (was?.phases.includes(phase)) continue;
+    const line: UnverifiedLine = was
+      ? { ...was, phases: [...was.phases, phase] }
+      : { command: reading.command, phases: [phase], first: { phase, at, source: reading.source ?? 'verdict' } };
+    if (!line.raised && line.phases.length >= UNVERIFIED_STREAK) {
+      line.raised = at;
+      raised.push(line);
+    }
+    lines[key] = line;
+  }
+  if (Object.keys(lines).length) state.unverifiedLines = lines;
+  else delete state.unverifiedLines;
+  return raised;
+}
+
+/** Drop the streak of every line a person's terminal ran green (N-32, #517). True when one was dropped. */
+export function settleUnverified(state: RunState, command: string, fold: (command: string) => string): boolean {
+  const key = fold(command);
+  if (!state.unverifiedLines?.[key]) return false;
+  const lines = { ...state.unverifiedLines };
+  delete lines[key];
+  if (Object.keys(lines).length) state.unverifiedLines = lines;
+  else delete state.unverifiedLines;
+  return true;
+}
 
 /**
  * A phase's COMMITTED work-in-progress is red (control-tower phase 89, #127):
@@ -824,6 +966,16 @@ export type VerifyBaseline = {
   /** The working tree the baseline describes — a git tree object; null when git could not name it. */
   tree: string | null;
   head: string | null;
+  /**
+   * The head of every repository the baseline's clean export checked out, by
+   * its path in the export — `''` the repository itself, `<rel>` each
+   * submodule of a superproject its lines enter (steady-console phase 19,
+   * #524). Given for a baseline measured on a clean export of a SUPERPROJECT
+   * (`{ '': head }` alone when its lines enter no submodule); absent for one
+   * measured in place, or on any other repository's export. A re-measure
+   * exports these heads again, and refuses a superproject baseline without them.
+   */
+  heads?: Record<string, string>;
   commands: {
     command: string;
     /** A member of this `&&` chain, run alone because the chain was red. */
@@ -848,7 +1000,25 @@ export type VerifyBaseline = {
      * inherited from it.
      */
     unreached?: string[];
-    from: 'reused' | 'measured';
+    /**
+     * `remeasured` (steady-console phase 17, #479): the baseline line could not
+     * run (`environment`), so the verdict measured it again, once, on a clean
+     * export of the boarding head — never a second time.
+     *
+     * `deferred` (steady-console phase 20): not measured yet, and OWED — a
+     * port-bound line that is long or never measured (#428), measured first in
+     * the verdict's pass; or a heavy line that had not started when the verdict
+     * began (#696), measured only if the verdict's run of it is red on its final
+     * attempt. Its `ok`/`code` say nothing (`true`/`0`); no red is ever
+     * inherited from it. A phase that never reaches its verdict leaves it owed.
+     */
+    from: 'reused' | 'measured' | 'remeasured' | 'deferred';
+    /**
+     * The line binds machine ports (`portBoundOf`, steady-console phase 20,
+     * #428): never run beside a live session of the run in its repository —
+     * measured before the boarding when it is cheap, else deferred.
+     */
+    portBound?: { by: 'marker' | 'history' | 'e2e-lead'; ports?: number[] };
     /**
      * A measured red, run ONCE and never retried (control-tower phase 105,
      * #190): the one recorded retry is the verdict's alone.
@@ -859,6 +1029,14 @@ export type VerifyBaseline = {
      * any plan's of this console (`slug`), with its age when it was reused.
      */
     by?: { phase: number; run: string; at: string; slug?: string; ageMs?: number };
+    /**
+     * A reused line found only when its turn came (verify-slowness item 9):
+     * `landed` — a run of its key reached the ledgers while it waited for its
+     * seat or the load; `twin` — another baseline of this console was
+     * measuring the same key right then, and this one waited for that run
+     * instead of running it a second time.
+     */
+    late?: 'landed' | 'twin';
   }[];
   /**
    * Measured BESIDE the session, in a clean checkout of the boarding head
@@ -957,6 +1135,23 @@ export type PhaseLanding = {
   /** When the landing last moved. */
   at: string;
   /** Why it parked or degraded, in one sentence, for the run page. */
+  note?: string;
+  /**
+   * Ledger rows whose last write failed, retry included (steady-console phase
+   * 45, #663): the run's next landing step writes each again, and a later
+   * row written for the same repository supersedes it. The ledger never
+   * loses a row unseen.
+   */
+  unwritten?: LandingRowWrite[];
+};
+
+/** One `phase-landing.sh record` row, as the landing engine writes it. */
+export type LandingRowWrite = {
+  repo: string;
+  state: LandingState;
+  ref?: string;
+  sha?: string;
+  pr?: string;
   note?: string;
 };
 
@@ -1128,6 +1323,15 @@ export type PhaseRecord = {
    * names the id it is about rather than being cleared.
    */
   sessionGone?: { sessionId: string; at: string; reason: string };
+  /**
+   * The session that recorded its outcome and was still alive past the
+   * linger grace after its input closed (steady-console phase 15, #503): the
+   * attempt settled without it and the reaper holds its leader to the
+   * background ceiling (`until`). Ended — and this cleared — before the phase
+   * boards again or runs its §Verification (`endLingering`), and never the
+   * cause of a `session-live` refusal of its own conversation.
+   */
+  lingering?: LingeringSession & { sessionId?: string };
   startedAt?: string;
   endedAt?: string;
   note?: string;
@@ -1230,7 +1434,33 @@ export type PhaseRecord = {
    * when no child of the run holds work, so a console crash leaves no phantom.
    */
   qaSession?: { round: number; report: string; verb?: string; sessionId?: string; startedAt: string };
-  lint?: { ok: boolean; summary: string; crashed?: boolean };
+  /**
+   * The post-finish lint this phase was charged with (steady-console phase 4):
+   * `ok` false only for a red charged to it — its own handoff or the plan's
+   * structure — with the counted lines kept in `issues` (#487: at most 20, each
+   * at most 300 characters). A red that named only other phases' handoffs reads
+   * `ok` here and is a `lintWarning` on each of them (#510).
+   */
+  lint?: {
+    ok: boolean; summary: string; crashed?: boolean; issues?: string[];
+    /** The session's own whole-plan lint at the same key, taken for this one (steady-console phase 48, #685). */
+    reused?: boolean;
+  };
+  /**
+   * The post-finish lint was KILLED AT ITS LIMIT and waits for the load to
+   * fall under the guard before its one retry (steady-console phase 48, #685):
+   * when, how long it ran (`ms`) and the load it ran at (the one-minute
+   * average the engine's ceiling scales by, on `cores`). Set only while the phase waits; the stall kind
+   * `lint-unfinished` is its item.
+   */
+  lintHeld?: { at: string; ms: number | null; load: number; cores: number };
+  /**
+   * Another phase's finish read a lint that named THIS phase's handoff (#510):
+   * when, whose finish, and the lines — never this phase's failure, never a
+   * person's item; this phase's own Stop hold and its own finish catch it.
+   * Cleared by the next post-finish lint that no longer names this phase.
+   */
+  lintWarning?: { at: string; by: number; lines: string[] };
   /**
    * The one continuation this phase is allowed when its session exits without
    * writing a handoff — recorded so a second attempt cannot happen by accident,
@@ -1352,6 +1582,33 @@ export type PhaseRecord = {
   parkedUntil?: string;
   /** The session's own words for what it is waiting on. */
   parkReason?: string;
+  /**
+   * The phase waits on the ENGINE, not on the world (steady-console phase 3,
+   * #504): its boot prompt could not be read three times in a row, so the
+   * boarding gave its provisional lock back and parked it `waiting` on the next
+   * step of the engine-busy series, its `queueSince` kept. `waits` counts such
+   * parks in a row (`ENGINE_BUSY_MAX_WAITS` of them halt `plan-unreadable`);
+   * a boarding whose prompt reads clears it. Never a declared wait's resume.
+   */
+  engineWait?: { at: string; until: string; waits: number; why: string; code: number | null; error: string };
+  /**
+   * Mail a failed boarding claimed for its boot prompt (steady-console phase 3,
+   * #504): `deliverBoot` marks a message delivered as it hands it over, so a
+   * boarding that stopped before its prompt was read would otherwise lose it.
+   * The phase's next boot prompt carries it, ahead of any newer mail; cleared
+   * once a prompt that carries it is composed.
+   */
+  heldBootMail?: string;
+  /**
+   * This phase was WAITING IN THE QUEUE when the console went away (steady-
+   * console phase 3, #553) — stamped by the shutdown checkpoint, read and
+   * cleared by the next boot's re-adoption, which puts the phase back in the
+   * queue the way it was boarding: `as` a ladder or person hint (kept on the
+   * record), a park that was ending (`waiting` again, its window past), a
+   * recovery (its hint written here), or a board-ready phase. Never climbed by
+   * the ladder on the way: the restart withdrew it, nothing was tried.
+   */
+  requeue?: { at: string; intent: string; as: 'hint' | 'park' | 'recovery' | 'ready'; since?: string; reserving?: true };
   /** Machine-ish refs for the external things being waited on (`gh:…#run/N`, `lock:slug/N`). */
   watch?: string[];
   /**
@@ -1993,6 +2250,18 @@ export type PhaseRecord = {
     retryRecycledAt?: string;
     retryParkedAt?: string;
     /**
+     * The clock the retry-storm park set (steady-console phase 10, #530) — with
+     * `retryParkedAt` and `parkedFrom`, what tells the park still standing from
+     * a later one (`onRetryStormPark`). An early release moves it with the park.
+     */
+    retryParkUntil?: string;
+    /**
+     * The park's release, once (#530): `probe` — the connectivity probe heard
+     * the API, so the clock was brought to now; `clock` — its time ran out and
+     * the loop boarded it. `was` is the clock it had.
+     */
+    retryReleased?: { at: string; by: 'probe' | 'clock'; was: string };
+    /**
      * The LOCAL-job ladder's own rung, for the same reason `retryRecycles` has
      * one: a nudge sent because the session was silent and a nudge sent
      * because it is watching its own suite are two different sentences on two
@@ -2032,14 +2301,18 @@ export type PhaseRecord = {
    * 48, #69): when, why — the console shut down or restarted (`shutdown`),
    * the run was stopped (`stop`), or a checkpoint still read `verifying` at
    * boot because the process died mid-run (`crash`) — and how much of it ran.
+   * Since #690 also a pass its OWN clock cut twice (`verify-timeout`): the
+   * park writes it, so no reconcile that reads the record afterwards can
+   * close it on the board's word.
    *
    * While it is set the phase is owed its proof. Reconcile never closes the
    * record on the board's word (the board reads `done` from the moment the
    * handoff landed, which is exactly what the verification was checking), a
    * run is never called finished over it, and the next drive re-runs the
    * §Verification before anything else is decided about the phase
-   * (`phase.reverify-after-restart`). The re-verification consumes it; a cut
-   * that happens again writes it again.
+   * (`phase.reverify-after-restart`). A person's Re-check re-runs it at once,
+   * and a Retry keeps it (#658). The re-verification consumes it; a cut that
+   * happens again writes it again.
    */
   reverify?: {
     at: string;
@@ -2051,12 +2324,39 @@ export type PhaseRecord = {
      * (`checkpointJobsBlock`) and never by the console's own re-verification
      * (`owesVerification` says which is which).
      */
-    cause: 'shutdown' | 'stop' | 'crash' | 'checkpoint';
+    cause: 'shutdown' | 'stop' | 'crash' | 'checkpoint' | 'verify-timeout' | 'verify-cancelled';
     ran?: number;
     notRun?: number;
     /** `checkpoint` only: what the killed job was waiting to produce (the wait chain's key). */
     jobs?: string[];
   };
+  /**
+   * The git configuration the phase's session planted in its trees (#272),
+   * when the spawn door halted it `run-tree-config` (steady-console phase 22,
+   * #460): each guarded entry with its value and the config file it stands in.
+   * The record reads `parked` while it is set; ONE Your-turn item names each
+   * entry with *Remove it and retry* and *It is mine — retry* (the run verb
+   * `tree-config`), and either press clears it as the phase boards again. A
+   * confirmed entry stays in its file, so the next session's baseline holds it
+   * and it is not flagged again.
+   */
+  plantedConfig?: { tree: string; key: string; value: string; file: string }[];
+  /**
+   * The orphaned `index.lock`s a `run-tree-locked` halt met (steady-console
+   * phase 45, #682): `movable` when nothing holds the lock and it is older than
+   * this console's boot — the ones the run verb `tree-lock` offers to move
+   * aside. Cleared when the phase boards again.
+   */
+  treeLocks?: { path: string; tree: string; mtime: string; movable: boolean }[];
+  /**
+   * A person's answers to the steps this phase's sessions raised (steady-console
+   * phase 22, #578), newest last, the last ten kept — recorded the moment each
+   * is answered, so every re-board's prompt carries them: a deferred call
+   * resumed after a restart, a board-at-boundary, a fresh boot in place of a
+   * resume. Without it, a session booted fresh never saw the answer and asked
+   * again.
+   */
+  answeredSteps?: AnsweredStep[];
   /**
    * The limit this phase's §Verification commands ran under (control-tower
    * phase 83, #95): each command's, and `ms` their sum — the bound the restart
@@ -2091,8 +2391,34 @@ export type PhaseRecord = {
    * ranks right after a person's re-board (`boardingOrder`), and its scope is
    * held against every sibling whose scope meets it — in the very pass its lane
    * was released in, too. Written by the outcome arms (`partial`, `waiting-external`, `resumeAfterWrapup`) and, since measured-console phase 13 (#417), by an attempt that ends undeclared — a usage wall, a cap, a checkpoint; spent at boarding.
+   *
+   * Since steady-console phase 14 a keep stands on FACTS, and records which
+   * (#469 #451): `paths` (its own uncommitted files), `jobs` (the processes
+   * its last session left running, `SessionReaper.liveJobsOf`) and `probed`
+   * (a file its `cmd:` probe names, or a sibling of the probed stem, written
+   * inside one of its session windows) — a probe of the machine (a socket, a
+   * URL) names none and keeps nothing; and `wrapup` — a `partial --reason
+   * context|budget` keeps whatever the three read (§Architecture 6). A keep
+   * whose only fact was jobs is dropped the tick they have all ended
+   * (`phase.lane-unkept`, #475), and a person lets any keep go with the lane
+   * verb `unkeep`; `tree` is the checkout it holds, which the
+   * `lane-kept-overdue` item names once the phase's wait budget has ended.
    */
-  keepsLane?: { at: string; reason: string; sessionId: string | null; paths: number; watch?: string };
+  /**
+   * The parents a PERSON boarded this phase on before their §Verification
+   * verdict was in (steady-console phase 14, N-30): the drive loop holds a
+   * dependent until its direct dependencies' verdicts land
+   * (`phase.dependency-held {reason: 'verdict'}`), and a person's re-board
+   * outranks that hold — it boards, journals `phase.boarded-unverified
+   * {parents}`, and its boot prompt says so. Spent at boarding.
+   */
+  boardedUnverified?: number[];
+  keepsLane?: {
+    at: string; reason: string; sessionId: string | null; paths: number; watch?: string; tree?: string;
+    jobs?: { pid: number; command: string; startedAt: string | null }[];
+    probed?: string[];
+    wrapup?: true;
+  };
   /**
    * Commits this phase's sessions made that no push has carried to `origin`
    * yet (measured-console phase 12, #397): each tree of the session's scope on
@@ -2100,7 +2426,13 @@ export type PhaseRecord = {
    * session ends (`Runner.noteUnpushed`). Shown on the phase — the Run view and
    * Your turn's heads-up — until a push lands, when the next read deletes it.
    */
-  unpushed?: { at: string; trees: { repo: string; branch: string; ahead: number; tracked: boolean }[] };
+  unpushed?: {
+    at: string;
+    /** The session's root the trees are relative to (steady-console phase 25, #562) — what a re-read joins them to. */
+    root?: string;
+    /** Each tree's HEAD at the read rides as `head`: its arrival on `origin/<branch>` lands it (`rereadUnpushed`). */
+    trees: { repo: string; branch: string; ahead: number; tracked: boolean; head?: string; outOfScope?: true }[];
+  };
   /**
    * What this phase's newest RESUMED session said its resume cost, from its
    * own `SessionStart` (CLI 2.1.251+; measured-console phase 12, A10): how
@@ -2299,9 +2631,16 @@ export type RungRecord = {
    * `environment` for an ending the machine caused (a refused credential, no
    * network, a zero-turn transient), which neither consumes the rung nor
    * spends a rung cap — and `never-ran` for a `withdrawn` one. Absent on a
-   * record an older console settled, which reads as `merit` (#36).
+   * record an older console settled, which reads as `merit` (#36). `guard`
+   * (steady-console phase 5, #514) is a `withdrawn` one a guard refused.
    */
   cause?: RungCause;
+  /**
+   * On a `withdrawn` record, the run-level halt kind that withdrew it
+   * (steady-console phase 5, N-34): `countedRungs` counts a streak of them,
+   * per rung key and halt kind, the way it counts interruptions.
+   */
+  haltKind?: string;
   /**
    * Re-armed, and by whom: an operator's Retry (`by: 'operator'`) forgives a
    * phase's interruptions and environment records; a usable account arriving
@@ -2813,6 +3152,9 @@ export type FreezeRef = { at: string; by: string; escalateAt?: string };
 
 /** One live session, as the checkpoint records it. */
 /** One of the console's own verification lanes — see `RunState.verifying`. */
+/** One lane holding its place without a session (`RunState.places`). */
+export type LanePlaceView = { phase: number; since: string; for: 'verification' | 'baseline' };
+
 export type VerifyingLane = {
   phase: number;
   /** Which pass: the phase's verdict, its baseline at boarding, or a wrap-up's fast gate. */
@@ -2821,15 +3163,34 @@ export type VerifyingLane = {
   command: string;
   index: number;
   total: number;
-  /** When the PASS started, and when this command did. */
+  /**
+   * When the PASS started, and when this command did — stamped when the
+   * command is named and again when its process is up (steady-console phase
+   * 18, #476), so a seat it waited for is not counted as time it ran.
+   */
   startedAt: string;
   commandStartedAt: string;
   /** The clean checkout it runs in, when it is not the working tree. */
   exported?: boolean;
-  /** The console's own pid — the process whose children the commands are. */
-  pid: number;
+  /**
+   * The running command's own pid (steady-console phase 18, #476) — absent
+   * until its process is up. A record written before that phase holds the
+   * console's pid here and no `consolePid`; `liveVerifying` reads it so.
+   */
+  pid?: number;
+  /** The console's own pid — the process whose children the commands are (#476). */
+  consolePid?: number;
+  /** The command is named and its process is not up yet — a heavy-job seat, a probe — since then (#476). */
+  queuedSince?: string;
+  /** The command's own limit, and where it came from: the plan's word, its measured history, or the default (#476). */
+  limitMs?: number;
+  limitSource?: VerifyLimitSource;
+  /** The clock outside this machine the command waits on, as `inTurnWait` reads it (#476) — the split-behind-a-gate advice. */
+  externalWait?: string;
   /** The pass is in its `Setup:` preamble — `command` is the bring-up command (control-tower phase 105). */
   stage?: 'setup';
+  /** The line's attempt when it is a retry (2) — `commandStartedAt` is the retry's own start (#657). */
+  attempt?: number;
   /**
    * The running command's own process, as `(pid, procStartedAt)` — the fact a
    * reader that does not know the run is live can still check (#173): a lane
@@ -3495,6 +3856,15 @@ export type RunState = {
    * (`pruneStreak`, `resetStreak`); a charge that named nothing has none.
    */
   failureRoots?: { phase: number; key: string; label: string }[];
+  /**
+   * The §Verification lines this run's verdicts left UNVERIFIED in a row
+   * (steady-console phase 17, N-32): folded command → the phases whose verdict
+   * read it inherited or unproven, consecutively, and when and where its first
+   * red was read. A verdict that reads the line green, charges it, or waives it
+   * drops the entry; at {@link UNVERIFIED_STREAK} phases it raises one
+   * `run.verify-inherited-streak` and one Your turn heads-up (`raised`).
+   */
+  unverifiedLines?: Record<string, UnverifiedLine>;
   createdAt: string;
   updatedAt: string;
   activePhase: number | null;
@@ -3532,6 +3902,16 @@ export type RunState = {
    * readers treat as over.
    */
   verifying?: Record<string, VerifyingLane>;
+  /**
+   * The lanes holding their PLACE without a session (steady-console phase 47,
+   * #674, #677), keyed by phase like `children`: the session ended and the
+   * phase only waits for, or runs, the console's own §Verification or
+   * baseline, so its seat went back (`Scheduler.holdPlace`) while it keeps its
+   * scope and its order. Written by `holdLanePlace`; removed when a session
+   * takes a seat on the lane again (`reseatLane`), when the lane ends, and with
+   * the loop. A surface reads such a lane `PLACE_WORDS` — "verifying, no session".
+   */
+  places?: Record<string, LanePlaceView>;
   /**
    * The lane's beat (control-tower phase 105, #173): stamped when a lane's
    * lock is claimed and at every refresh of it, with the identity of the
@@ -3587,6 +3967,18 @@ export type RunState = {
      * #140) — what lets the park LIFT when the phase it was about completes.
      */
     approvalId?: string;
+    /**
+     * A `plan-lint` halt's problem lines (steady-console phase 4, #487): every
+     * line the verdict counted, at most 20 of at most 300 characters, the
+     * charged ones first — the same lines as the phase's `lint.issues`.
+     */
+    issues?: string[];
+    /**
+     * When the convergence loop said, once, that it will not heal this halt
+     * (steady-console phase 5, N-1): a press-only halt's `run.heal-refused`
+     * is journalled once per halt, and this stamp is what makes it once.
+     */
+    healRefused?: string;
   } | null;
   /**
    * A pause that has been asked for but not yet reached.
@@ -4630,6 +5022,26 @@ export function journalOf(state: RunState): DeclarationSink {
   };
 }
 
+/** One answer a person gave to a phase's own step (#578) — what the next session is told. */
+export type AnsweredStep = {
+  id: string;
+  title: string;
+  /** The option's id and label, when the step offered options. */
+  option?: string;
+  label?: string;
+  /** The person's own words, redacted as the ledger keeps them. */
+  note?: string;
+  at: string;
+  by: string;
+};
+
+/** Keep `answer` on the record, replacing an earlier answer to the same step, the last ten kept. */
+export function rememberAnsweredStep(record: { answeredSteps?: AnsweredStep[] }, answer: AnsweredStep): void {
+  const kept = (record.answeredSteps ?? []).filter((entry) => entry.id !== answer.id);
+  kept.push(answer);
+  record.answeredSteps = kept.slice(-10);
+}
+
 /** What `consumeDeclaration` spent — the payload of `phase.declaration-consumed`. */
 export type DeclarationSpend = {
   why: DeclarationConsumer;
@@ -4737,6 +5149,39 @@ export function consumeDeclaration(
 /** The journal event written when a declaration is recorded as evidence and NOT acted on (WAI-8). */
 export const DECLARATION_REFUSED_EVENT = 'phase.declaration-refused';
 
+/** The journal event written when a declaration is acted on and NOT charged to its cap (#539). */
+export const DECLARATION_UNCOUNTED_EVENT = 'phase.declaration-uncounted';
+
+/** The errand a phase parked at its declarations cap stands on — a person's Retry clears it (#539). */
+export const DECLARATION_CAP_SITUATION = 'unknown:declaration-cap';
+
+/**
+ * Did the CONSOLE ask for this declaration (steady-console phase 5, #539)?
+ * The context wrap-up steer tells a session to commit, hand off and declare
+ * `partial --reason context`; charged to the ledger like any other word, the
+ * console's own request walked a re-boarded session — its ledger carried
+ * forward at the cap — into a refusal the console caused, and parked the run
+ * (measured: phase 17, run cf8f2712ffc5, twice in one morning). So a
+ * `partial` whose reason reads context, declared by the very session the
+ * steer was DELIVERED to (`record.contextWrapup`), is acted on and not
+ * counted. One steer buys one such declaration: the mark is stamped
+ * `answeredAt`, so a session that repeats it is counted from then on.
+ * Answers the declaring session's id, or null when the charge stands.
+ */
+export function consoleAskedDeclaration(
+  record: PhaseRecord, status: OutcomeStatus,
+  declared: { reason?: string | null; sessionId?: string | null },
+  now = Date.now(),
+): string | null {
+  if (status !== 'partial' || !/^\s*context\b/i.test(declared.reason ?? '')) return null;
+  const mark = record.contextWrapup;
+  if (!mark?.delivered || !mark.sessionId || mark.answeredAt) return null;
+  const by = declared.sessionId ?? record.sessionId ?? null;
+  if (by !== mark.sessionId) return null;
+  mark.answeredAt = new Date(now).toISOString();
+  return by;
+}
+
 /** What `chargeDeclaration` decided about one more declaration of one word. */
 export type DeclarationCharge = {
   status: OutcomeStatus;
@@ -4806,12 +5251,27 @@ export function chargeDeclaration(
  */
 /**
  * Does the CONSOLE owe this phase a §Verification — one a shutdown, a stop or
- * a crash cut (`reverify`, control-tower phase 48)? Not a checkpoint's killed
- * job (control-tower phase 89): that debt is the next SESSION's, read by its
- * brief, and must never send the phase into a session-less re-verification.
+ * a crash cut (`reverify`, control-tower phase 48), or one its own clock cut
+ * twice (`verify-timeout`, #690)? Not a checkpoint's killed job (control-tower
+ * phase 89): that debt is the next SESSION's, read by its brief, and must
+ * never send the phase into a session-less re-verification.
  */
 export function owesVerification(record: Pick<PhaseRecord, 'reverify'>): boolean {
   return Boolean(record.reverify) && record.reverify!.cause !== 'checkpoint';
+}
+
+/**
+ * Put an owed proof back when the pass that spent it reached no verdict
+ * (#690): no new `verification` on the record, not `done`, and no newer mark
+ * (a cut that repeated writes its own). A board that would not answer, a
+ * locked tree or a throw ends a pass before any command runs — the proof is
+ * then exactly as owed as it was, and the next reconcile must still decline it.
+ */
+export function restoreUnspentProof(
+  record: PhaseRecord, owed: NonNullable<PhaseRecord['reverify']>, before: PhaseRecord['verification'],
+): void {
+  if (record.reverify || record.status === 'done' || record.verification !== before) return;
+  record.reverify = owed;
 }
 
 export function prepareReboard(record: PhaseRecord): void {
@@ -4838,6 +5298,9 @@ export function prepareReboard(record: PhaseRecord): void {
   delete record.stall;
   delete record.idleAttempts;
   delete record.verifyingSince;
+  // What the last session planted is that attempt's park (#460): a phase that
+  // boards again — removed, confirmed, or retried by any door — owes no item.
+  delete record.plantedConfig;
   // A fresh attempt verifies itself; an owed re-verification goes with the old
   // one. A checkpoint's killed job is owed by the NEXT session and stays until
   // its brief has named it (control-tower phase 89).
@@ -4881,9 +5344,23 @@ export type ResetBy = 'operator' | 'console';
  */
 export function resetForRetry(
   record: PhaseRecord,
-  { by, override, journal }: { by: ResetBy; override?: RetryOverride; journal: DeclarationSink },
+  { by, override, journal, keepOwed }: {
+    by: ResetBy; override?: RetryOverride; journal: DeclarationSink;
+    /**
+     * The Retry doors' (#658): a proof the console OWES survives the reset.
+     * "A fresh attempt verifies itself" holds only when one boards, and on a
+     * phase the board reads done none does — the drive tick's reconcile closed
+     * the reset record first, "not verified by this run", over a verification
+     * that was cut or never finished. Kept, the drive re-runs the proof before
+     * anything else (`phase.reverify-after-restart`). A send-back does not ask
+     * for it: its follow-up session boards and verifies itself.
+     */
+    keepOwed?: boolean;
+  },
 ): DeclarationSpend | null {
+  const owed = keepOwed && owesVerification(record) ? record.reverify : undefined;
   prepareReboard(record);
+  if (owed) record.reverify = owed;
   // An operator's Retry of a phase parked on a declared wall takes the wall
   // down as a FENCE too (control-tower phase 6, #19): its siblings read why.
   const walled = by === 'operator'
@@ -4943,10 +5420,10 @@ export function resetForRetry(
  * The directory fsync is best-effort (not every platform permits it); rename
  * already covers the torn-write case on its own.
  */
-export function saveRun(state: RunState): void {
+export function saveRun(state: RunState, opts: { full?: boolean } = {}): void {
   const started = performance.now();
   try {
-    writeRun(state);
+    writeRun(state, opts.full === true);
   } finally {
     const ms = performance.now() - started;
     persistTiming.saves++;
@@ -4968,7 +5445,7 @@ export function takePersistTiming(): { saves: number; meanMs: number | null; max
   return saves ? { saves, meanMs: Math.round((totalMs / saves) * 100) / 100, maxMs: Math.round(maxMs * 100) / 100 } : { saves: 0, meanMs: null, maxMs: null };
 }
 
-function writeRun(state: RunState): void {
+function writeRun(state: RunState, forceFull = false): void {
   state.updatedAt = new Date().toISOString();
   // The write half of the dual-write. Every run reaches disk through here, so
   // no file can carry a lifecycle that disagrees with its status — whichever of
@@ -4979,20 +5456,168 @@ function writeRun(state: RunState): void {
   mkdirSync(dir, { recursive: true });
   state.persistModel = PERSIST_MODEL;
   const last = persisted.get(target);
+  // A copy behind what this process last wrote to the file is STALE (#466):
+  // it keeps the record's operator edits before it is written.
+  const stale = last && (state.persistGen ?? 0) < last.gen ? keepStoredEdits(state, target, last) : [];
   // Monotonic per FILE, not per object: two copies of one run saved in turn
   // never write a generation the base already holds.
   state.persistGen = Math.max(state.persistGen ?? 0, last?.gen ?? 0) + 1;
   const parts = recordParts(state);
+  const edits = editsMoved(state, parts, last, state.persistGen);
   const now = Date.now();
   // A full write: the first this process makes, one past `persistFullEveryMs`,
   // a status change (so a reader of the base alone — a script, another console —
   // sees every transition at once), or a delta grown past its cap.
-  const full = !last || !existsSync(target) || now - last.fullAt >= persistFullEveryMs
+  const full = forceFull || !last || !existsSync(target) || now - last.fullAt >= persistFullEveryMs
     || parts.get('top:status') !== last.parts.get('top:status') || last.deltaBytes >= PERSIST_DELTA_MAX_BYTES;
-  if (full) writeRunFull(state, target, dir, parts, now);
-  else writeRunDelta(state, target, parts, last);
+  if (full) writeRunFull(state, target, dir, parts, now, edits);
+  else writeRunDelta(state, target, parts, last, edits);
   pendingSaves.delete(target);
   runsGen++;
+  // The run index takes the save from memory — never a re-parse (steady-console phase 6).
+  noteRunWritten(state);
+  if (stale.length) {
+    const journal = journalOf(state);
+    for (const one of stale) {
+      try { journal(PERSIST_STALE_EVENT, { field: one.field, kept: one.kept, dropped: one.dropped }, one.phase); } catch { /* the record already holds the kept value */ }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Operator edits a stale copy never undoes (steady-console phase 16, #466)
+ * ------------------------------------------------------------------ */
+
+/**
+ * The fields an operator's edit writes: what `applySettings` writes (every key
+ * of `RUN_SETTING_KEYS` in `runner-core.ts`, and the three it writes beside
+ * them), what `switchAccountRun` writes (`accountId`, `accounts`,
+ * `accountChoice`), what the note verbs write (`notes`), what the verify
+ * waiver writes (`verifyWaivers`) — and per phase what a queue verb writes
+ * (`queueControl`). A copy of a run that is behind the stored record never
+ * puts an older value of one of these back (`writeRun`, `run.persist-stale`).
+ */
+export const OPERATOR_EDIT_FIELDS = Object.freeze({
+  run: Object.freeze([
+    'model', 'effort', 'permissionMode', 'autonomy', 'phaseBudgetUsd', 'runBudgetUsd', 'maxConsecutiveFailures',
+    'maxParallel', 'onlyPhases', 'phaseOptions', 'skills', 'mcpServers', 'mcpPolicy', 'permissionProfile',
+    'accountId', 'onLimit', 'modelPolicy', 'gitMode', 'openPr', 'isolation', 'settle', 'priority', 'startAfter',
+    'reviewEachPhase', 'reviewerPolicy', 'ultracode', 'ultraReview', 'qaModel', 'qaEffort', 'qaMaxRounds',
+    'approvalTimeoutMinutes', 'cacheTtlAb', 'keepWarmSec', 'subagentModel', 'bashMaxOutput',
+    'humanStepMode', 'compaction', 'compactionWindow',
+    'ladderPerRunRungs', 'ladderPerPhaseRungs', 'baseBranch', 'maxConcurrentPerRepo', 'worktreeRetention',
+    'landing', 'conflictPolicy', 'messaging', 'issuesMode', 'resumeOnRestart', 'relay', 'accounts',
+    'autoRecover', 'qaFixStrategy', 'qaRoundBudgetUsd',
+    'accountChoice', 'notes', 'verifyWaivers',
+  ] as const satisfies readonly (keyof RunState)[]),
+  phase: Object.freeze(['queueControl'] as const satisfies readonly (keyof PhaseRecord)[]),
+});
+
+/**
+ * Bring a copy a runner holds up to the stored record, IN PLACE (#466): every
+ * top-level field and every phase record takes the record's value, and the
+ * objects keep their identity, so whatever holds the run or one of its phase
+ * records reads the record from now on. For an IDLE runner's copy that another
+ * writer moved past (`writeStoredRun`): the record is the truth for a run no
+ * loop is driving.
+ */
+export function adoptRecord(target: RunState, record: RunState): void {
+  const fresh = structuredClone(record);
+  const into = target as unknown as Record<string, unknown>;
+  for (const key of Object.keys(into)) if (key !== 'phases' && !(key in fresh)) delete into[key];
+  const phases = (target.phases ??= {});
+  Object.assign(target, fresh, { phases });
+  const incoming = fresh.phases ?? {};
+  for (const phase of Object.keys(phases)) if (!(phase in incoming)) delete phases[phase];
+  for (const [phase, next] of Object.entries(incoming)) {
+    const mine = phases[phase] as unknown as Record<string, unknown> | undefined;
+    if (!mine) { phases[phase] = next; continue; }
+    for (const key of Object.keys(mine)) if (!(key in next)) delete mine[key];
+    Object.assign(mine, next);
+  }
+}
+
+/** The journal line a stale save writes per operator-editable field it did not put back. */
+export const PERSIST_STALE_EVENT = 'run.persist-stale';
+
+type StaleField = { field: string; phase?: number; kept: unknown; dropped: unknown };
+
+/** What this process last wrote of each operator-editable field, and the generation that moved it. */
+type EditsMoved = { since: number; moved: Map<string, number>; phaseJson: Map<string, string> };
+
+/**
+ * The generation at which each operator-editable field last CHANGED in this
+ * process's writes of the file — `top:<field>` and `phase:<n>:<field>`. The
+ * first write this process makes moves every field (it knows no history), so a
+ * copy older than that write is treated as behind on all of them.
+ */
+function editsMoved(state: RunState, parts: Map<string, string>, last: PersistedRun | undefined, gen: number): EditsMoved {
+  const moved = new Map(last?.edits.moved ?? []);
+  const phaseJson = new Map<string, string>();
+  for (const key of OPERATOR_EDIT_FIELDS.run) {
+    const part = `top:${key}`;
+    if (!last || parts.get(part) !== last.parts.get(part)) moved.set(part, gen);
+  }
+  const seen = new Set<string>();
+  for (const [phase, record] of Object.entries(state.phases ?? {})) {
+    if (!record) continue;
+    const unchanged = last !== undefined && parts.get(`phase:${phase}`) === last.parts.get(`phase:${phase}`);
+    for (const key of OPERATOR_EDIT_FIELDS.phase) {
+      const id = `phase:${phase}:${key}`;
+      seen.add(id);
+      const json = record[key] === undefined ? undefined : JSON.stringify(record[key]);
+      if (json !== undefined) phaseJson.set(id, json);
+      if (unchanged) continue;
+      if (!last || json !== last.edits.phaseJson.get(id)) moved.set(id, gen);
+    }
+  }
+  // A phase field the previous write held and this one does not has moved too.
+  for (const id of last?.edits.phaseJson.keys() ?? []) if (!seen.has(id)) moved.set(id, gen);
+  return { since: last?.edits.since ?? gen, moved, phaseJson };
+}
+
+/**
+ * A copy behind the stored record keeps the record's operator edits (#466).
+ *
+ * The idle runner of a run waiting on a clock held its own copy while an
+ * operator's edit went to the file; its next save wrote that copy whole and the
+ * old pool, account and queue mark were back with no line saying so. Here the
+ * stored record is re-read, and every operator-editable field a later write
+ * MOVED since the copy's generation, where the copy disagrees, is carried into
+ * the copy: the stored value stands, and `run.persist-stale {field, kept,
+ * dropped}` says so. A field no later write moved is the copy's own work —
+ * newer than anything stored — and is written as the copy has it.
+ */
+function keepStoredEdits(state: RunState, target: string, last: PersistedRun): StaleField[] {
+  const stored = readRunFile(target);
+  if (!stored) return [];
+  const behind = state.persistGen ?? 0;
+  const movedSince = (id: string) => (last.edits.moved.get(id) ?? last.edits.since) > behind;
+  const out: StaleField[] = [];
+  const copy = state as unknown as Record<string, unknown>;
+  const record = stored as unknown as Record<string, unknown>;
+  for (const key of OPERATOR_EDIT_FIELDS.run) {
+    if (!movedSince(`top:${key}`)) continue;
+    const ours = copy[key];
+    const theirs = record[key];
+    if (isDeepStrictEqual(ours ?? null, theirs ?? null)) continue;
+    if (theirs === undefined) delete copy[key];
+    else copy[key] = structuredClone(theirs);
+    out.push({ field: key, kept: theirs ?? null, dropped: ours ?? null });
+  }
+  const phases = new Set([...Object.keys(state.phases ?? {}), ...Object.keys(stored.phases ?? {})]);
+  for (const phase of phases) {
+    for (const key of OPERATOR_EDIT_FIELDS.phase) {
+      if (!movedSince(`phase:${phase}:${key}`)) continue;
+      const ours = state.phases?.[phase]?.[key];
+      const theirs = stored.phases?.[phase]?.[key];
+      if (isDeepStrictEqual(ours ?? null, theirs ?? null)) continue;
+      if (theirs === undefined) { if (state.phases?.[phase]) delete state.phases[phase][key]; }
+      else phaseRecord(state, Number(phase))[key] = structuredClone(theirs);
+      out.push({ field: key, phase: Number(phase), kept: theirs ?? null, dropped: ours ?? null });
+    }
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ *
@@ -5013,8 +5638,13 @@ export function setPersistFullEvery(ms: number): void {
   persistFullEveryMs = Math.max(0, ms);
 }
 
-/** What this process last wrote of each run: every part's JSON, when the base was written, the delta's size. */
-const persisted = new Map<string, { fullAt: number; parts: Map<string, string>; deltaBytes: number; gen: number }>();
+/**
+ * What this process last wrote of each run: every part's JSON, when the base
+ * was written, the delta's size, its generation — and when each
+ * operator-editable field last moved (`editsMoved`, #466).
+ */
+type PersistedRun = { fullAt: number; parts: Map<string, string>; deltaBytes: number; gen: number; edits: EditsMoved };
+const persisted = new Map<string, PersistedRun>();
 
 /** Bytes written and fsyncs made by run saves in this process — the benchmark's seam. */
 const persistCounters = { bytes: 0, fsyncs: 0, full: 0, delta: 0 };
@@ -5035,7 +5665,7 @@ function recordParts(state: RunState): Map<string, string> {
   return parts;
 }
 
-function writeRunFull(state: RunState, target: string, dir: string, parts: Map<string, string>, now: number): void {
+function writeRunFull(state: RunState, target: string, dir: string, parts: Map<string, string>, now: number, edits: EditsMoved): void {
   // The directory entry only needs flushing when the rename CREATES it. On
   // every later save the name is already durable and the second fsync buys
   // nothing — and it was being paid on a path that runs once per stream event.
@@ -5057,7 +5687,7 @@ function writeRunFull(state: RunState, target: string, dir: string, parts: Map<s
   // all at or below it, so it goes. A crash before this unlink leaves lines a
   // reader skips by their generation.
   try { rmSync(runDeltaFile(target), { force: true }); } catch { /* skipped by generation on read */ }
-  persisted.set(target, { fullAt: now, parts, deltaBytes: 0, gen: state.persistGen ?? 0 });
+  persisted.set(target, { fullAt: now, parts, deltaBytes: 0, gen: state.persistGen ?? 0, edits });
   if (!creating) return;
   try {
     const dirFd = openSync(dir, 'r');
@@ -5065,7 +5695,7 @@ function writeRunFull(state: RunState, target: string, dir: string, parts: Map<s
   } catch { /* best-effort */ }
 }
 
-function writeRunDelta(state: RunState, target: string, parts: Map<string, string>, last: { fullAt: number; parts: Map<string, string>; deltaBytes: number; gen: number }): void {
+function writeRunDelta(state: RunState, target: string, parts: Map<string, string>, last: PersistedRun, edits: EditsMoved): void {
   const set: string[] = [];
   for (const [key, json] of parts) {
     if (last.parts.get(key) !== json) set.push(`${JSON.stringify(key)}:${json}`);
@@ -5083,7 +5713,7 @@ function writeRunDelta(state: RunState, target: string, parts: Map<string, strin
   persistCounters.bytes += bytes;
   persistCounters.fsyncs += 1;
   persistCounters.delta += 1;
-  persisted.set(target, { fullAt: last.fullAt, parts, deltaBytes: last.deltaBytes + bytes, gen: state.persistGen ?? 0 });
+  persisted.set(target, { fullAt: last.fullAt, parts, deltaBytes: last.deltaBytes + bytes, gen: state.persistGen ?? 0, edits });
 }
 
 /**
@@ -5276,6 +5906,7 @@ export function pruneRuns(
       rmSync(candidate.file, { force: true });
       rmSync(journalFile(root, slug, candidate.id), { force: true });
       for (const sidecar of runSidecars(dir, candidate.id)) rmSync(sidecar, { recursive: true, force: true });
+      noteRunRemoved(root, slug, candidate.id);
       removed.push(candidate.id);
       survivors--;
     } catch { /* a file we cannot remove is retried next sweep */ }
@@ -5496,12 +6127,20 @@ export function settleInFlightRecords(
 /** The journal event a settlement of a `waiting` record writes — `to` says which. */
 export const WAIT_SETTLED_EVENT = 'phase.wait-settled';
 
-/** The soonest `parkedUntil` among this run's `waiting` records, or null. */
-export function soonestWaitingClock(state: RunState): string | null {
+/**
+ * The soonest `parkedUntil` among this run's `waiting` records, or null. A
+ * `waiting` record with no clock of its own that still holds live refs — its
+ * wait budget spent — counts its declaration's `date:` backstop while that is
+ * ahead (steady-console phase 3, #540): a run parked beside such a phase
+ * carries a wake time, never `waitUntil: null` over refs still being watched.
+ */
+export function soonestWaitingClock(state: RunState, now = Date.now()): string | null {
   let soonest: string | null = null;
   for (const record of Object.values(state.phases)) {
-    if (record.status !== 'waiting' || !record.parkedUntil) continue;
-    if (soonest === null || Date.parse(record.parkedUntil) < Date.parse(soonest)) soonest = record.parkedUntil;
+    if (record.status !== 'waiting') continue;
+    const clock = record.parkedUntil ?? declaredBackstop(record, now);
+    if (!clock) continue;
+    if (soonest === null || Date.parse(clock) < Date.parse(soonest)) soonest = clock;
   }
   return soonest;
 }
@@ -5573,7 +6212,7 @@ export function rearmWaitClock(state: RunState, now = Date.now()): WaitSettlemen
   state.waitUntil = soonest;
   state.waitReason ??= 'external';
   const phase = Object.values(state.phases)
-    .find((record) => record.status === 'waiting' && record.parkedUntil === soonest)?.phase ?? 0;
+    .find((record) => record.status === 'waiting' && (record.parkedUntil ?? declaredBackstop(record, now)) === soonest)?.phase ?? 0;
   return {
     phase, to: 'rearmed', why: 'clock-read-from-record', clock: soonest,
     lateByMs: Math.max(0, now - Date.parse(soonest)), runStatus: state.status,
@@ -5985,6 +6624,21 @@ export function latestEnding(records: readonly PhaseRecord[]): PhaseRecord | nul
 }
 
 /**
+ * Does this record still stand on the retry-storm watchdog's park
+ * (steady-console phase 10, #530)? The park writes `parkedFrom` and
+ * `stallRemedy.retryParkedAt` from one instant and `retryParkUntil` with the
+ * clock it set; any later park rewrites `parkedFrom` or the clock, a
+ * declaration is the session's own wait, and a phase that boarded again is no
+ * longer `waiting`. Released or not — `retryReleased` says which.
+ */
+export function onRetryStormPark(record: PhaseRecord): boolean {
+  const remedy = record.stallRemedy;
+  return record.status === 'waiting' && !record.declared && Boolean(remedy?.retryParkedAt)
+    && record.parkedFrom === remedy!.retryParkedAt && Boolean(record.parkedUntil)
+    && record.parkedUntil === remedy!.retryParkUntil;
+}
+
+/**
  * A park on a SPENT wait budget has ended — its ref landed, or a person gave it
  * a session again (control-tower phase 45). The `budgets` errand that asked
  * for more budget is answered, and the stamp that kept its `cmd:` refs running
@@ -6041,6 +6695,17 @@ export function clearBudgetHold(state: RunState, budget: BudgetKind, phase: numb
 export function streakPhases(state: Pick<RunState, 'consecutiveFailures' | 'failureStreak'>): number[] {
   if (!(state.consecutiveFailures > 0)) return [];
   return (state.failureStreak ?? []).filter((phase) => Number.isInteger(phase));
+}
+
+/**
+ * Is the run's failure streak spent — the one run-level "this plan is broken"
+ * bound (RCV-3)? Only a person's press lifts it: no clock, heal, landing or
+ * relaunch starts a run past it (steady-console phase 5, N-36), whatever its
+ * halt now reads.
+ */
+export function streakSpent(state: Pick<RunState, 'consecutiveFailures' | 'maxConsecutiveFailures'>): boolean {
+  const max = state.maxConsecutiveFailures ?? 0;
+  return max > 0 && (state.consecutiveFailures ?? 0) >= max;
 }
 
 /**
@@ -6161,6 +6826,96 @@ export const RECONCILABLE: readonly PhaseStatus[] = [
   'failed', 'parked', 'waiting', 'pending', 'interrupted', 'gated', 'queued',
 ];
 
+/**
+ * Does the board's `done` close this record (steady-console phase 23, N-14)?
+ * The rule `reconcileRecordsAgainstBoard` closes by, said once so a reader that
+ * may not write — the slim run row — answers what the next reconcile will do:
+ * a reconcilable record closes unless a verification is owed, this run
+ * re-opened it on a red verdict, an operator sent it back, its own
+ * §Verification ran red, a person adjudicated it, or a process of this run
+ * still holds its work. The caller has read the board as `done` for the phase
+ * and answered the hold on a handoff git does not have yet (#113) itself.
+ */
+export function closesOnBoard(record: PhaseRecord, children: readonly ChildRef[]): boolean {
+  if (!RECONCILABLE.includes(record.status)) return false;
+  // A verification the console's going-down cut is owed before any close on
+  // the board's word (control-tower phase 48, #69). This very line closed
+  // one phase "done, not verified by this run" with 0 of its 5 commands run,
+  // a second after the restart that cut them; the next drive re-verifies.
+  if (owesVerification(record)) return false;
+  // …and a phase this run RE-OPENED on a red final verdict (control-tower
+  // phase 62, #68), for the same reason: the board reads the handoff the
+  // verdict was about. A green verification of it is what ends it.
+  if (record.reopened) return false;
+  // A phase an operator SENT BACK is not one the board has overtaken — the
+  // board is merely still reading the handoff the phase wrote before the
+  // review, which is the very handoff being sent back. Closing it here would
+  // undo the operator's act between two ticks, silently: the record flips to
+  // `done`, the hint goes with it, and the follow-up session never boards.
+  // Every other reconcilable record still closes exactly as before.
+  if (record.boardingHint?.rung === FOLLOW_UP_RUNG) return false;
+  // Nor is a phase whose §Verification THIS RUN just ran and failed. Exactly
+  // the reasoning one line up, from the other direction: the board is reading
+  // the handoff that the verification contradicted, so "the board has
+  // overtaken it" is false — the board never knew.
+  //
+  // Measured (D27): a phase's `pnpm verify:local` ran for 9.7 minutes,
+  // failed, and halted the run; sixty seconds later this function wrote
+  // `phase.reconciled {outcome: done}` and dissolved that halt, because the
+  // phase's own handoff read complete. The runner and its own reconciler
+  // reached opposite verdicts about one phase a minute apart, and the one
+  // that had actually RUN the commands lost. What the operator was left with
+  // is a green board over a red suite, and no trace of the disagreement.
+  //
+  // Narrow on purpose: `failed` stays reconcilable for every other cause — a
+  // session that died, a halt on a lint, a phase the board closed while this
+  // run was busy elsewhere. Only a recorded verification that ran and failed
+  // holds, because that is evidence this process produced itself and no
+  // handoff can outrank it.
+  if (record.status === 'failed' && record.verification?.ok === false
+    && (record.verification.ran?.length ?? 0) > 0) return false;
+  // …and the same rule for the ONE case the guard above cannot see: a manual
+  // sign-off a person rejected. The plan's §Verification was prose, nothing
+  // ran, so `verification.ran` is empty and the halt KIND is the only surviving
+  // evidence that anybody looked. Same principle either way — this run
+  // adjudicated the phase and said no, and the board's `done` is the very
+  // handoff that verdict was about, so it is not new evidence.
+  //
+  // Narrow for the same reason the guard above is: `record.halt` is written by
+  // `settlePhase` for the `PHASE_HALT_KINDS`, and for the `RUN_HALT_KINDS` the
+  // run never reached a verdict at all (the two lists are
+  // `shared/recovery-model.js`'s; this sentence used to count them, and
+  // counted wrong — LFC-10). `no-handoff` is the plain case — the complaint is
+  // literally "no handoff was written", so a board that now reads `done` means
+  // one exists and the complaint is void. Holding those back would strand the
+  // ending forever (a done phase never re-boards and never retries, so no other
+  // retire path can fire), which is the misclassification wedge this phase
+  // exists to close, through a new door.
+  //
+  // One shape is NOT an adjudication, though it carries the kind: a
+  // `verify-failed` halt over a verification that reads GREEN. That is the
+  // contradiction #45 recorded — a command rescued on its retry, a verdict of
+  // `ok: true`, and a halt written in the same second from the rescued row.
+  // This run's own verdict was green, so the board's `done` outranks nothing
+  // and the record closes like any other.
+  const rescuedContradiction = record.halt?.kind === 'verify-failed' && record.verification?.ok === true;
+  if (record.status === 'failed' && isAdjudicatedHalt(record.halt?.kind) && !rescuedContradiction) return false;
+  // A PROCESS IS A FACT; A RECORD IS A CLAIM. The board reads a handoff, and a
+  // handoff cannot know that a child of this run is still on the machine
+  // holding this phase's work. `pidHoldsWork` is true of a `stopped` process
+  // as well as a running one, which is the case that matters here: a FROZEN
+  // orphan's record is written `interrupted` (`Runner.adopt`), and
+  // `interrupted` is reconcilable — so without this the board would close the
+  // record, overwrite the note, and dissolve the very halt that names the pid
+  // and the `kill -CONT` an operator needs. Same probe and same identity tuple
+  // as `settleInFlightRecords`, so the two cannot disagree about one process.
+  const surviving = children.some(
+    (child) => child.phase === record.phase
+      && pidHoldsWork(child.pid, procIdentity(child)),
+  );
+  return !surviving;
+}
+
 export function reconcileRecordsAgainstBoard(
   state: RunState,
   board: Record<number, string>,
@@ -6193,82 +6948,9 @@ export function reconcileRecordsAgainstBoard(
     // `done` is only as durable as the file it read, and an untracked
     // scaffold that is moved aside takes it back.
     if (opts.hold?.has(record.phase)) { held.push(record.phase); continue; }
-    // A verification the console's going-down cut is owed before any close on
-    // the board's word (control-tower phase 48, #69). This very line closed
-    // one phase "done, not verified by this run" with 0 of its 5 commands run,
-    // a second after the restart that cut them; the next drive re-verifies.
-    if (owesVerification(record)) continue;
-    // …and a phase this run RE-OPENED on a red final verdict (control-tower
-    // phase 62, #68), for the same reason: the board reads the handoff the
-    // verdict was about. A green verification of it is what ends it.
-    if (record.reopened) continue;
-    // A phase an operator SENT BACK is not one the board has overtaken — the
-    // board is merely still reading the handoff the phase wrote before the
-    // review, which is the very handoff being sent back. Closing it here would
-    // undo the operator's act between two ticks, silently: the record flips to
-    // `done`, the hint goes with it, and the follow-up session never boards.
-    // Every other reconcilable record still closes exactly as before.
-    if (record.boardingHint?.rung === FOLLOW_UP_RUNG) continue;
-    // Nor is a phase whose §Verification THIS RUN just ran and failed. Exactly
-    // the reasoning one line up, from the other direction: the board is reading
-    // the handoff that the verification contradicted, so "the board has
-    // overtaken it" is false — the board never knew.
-    //
-    // Measured (D27): a phase's `pnpm verify:local` ran for 9.7 minutes,
-    // failed, and halted the run; sixty seconds later this function wrote
-    // `phase.reconciled {outcome: done}` and dissolved that halt, because the
-    // phase's own handoff read complete. The runner and its own reconciler
-    // reached opposite verdicts about one phase a minute apart, and the one
-    // that had actually RUN the commands lost. What the operator was left with
-    // is a green board over a red suite, and no trace of the disagreement.
-    //
-    // Narrow on purpose: `failed` stays reconcilable for every other cause — a
-    // session that died, a halt on a lint, a phase the board closed while this
-    // run was busy elsewhere. Only a recorded verification that ran and failed
-    // holds, because that is evidence this process produced itself and no
-    // handoff can outrank it.
-    if (record.status === 'failed' && record.verification?.ok === false
-      && (record.verification.ran?.length ?? 0) > 0) continue;
-    // …and the same rule for the ONE case the guard above cannot see: a manual
-    // sign-off a person rejected. The plan's §Verification was prose, nothing
-    // ran, so `verification.ran` is empty and the halt KIND is the only surviving
-    // evidence that anybody looked. Same principle either way — this run
-    // adjudicated the phase and said no, and the board's `done` is the very
-    // handoff that verdict was about, so it is not new evidence.
-    //
-    // Narrow for the same reason the guard above is: `record.halt` is written by
-    // `settlePhase` for the `PHASE_HALT_KINDS`, and for the `RUN_HALT_KINDS` the
-    // run never reached a verdict at all (the two lists are
-    // `shared/recovery-model.js`'s; this sentence used to count them, and
-    // counted wrong — LFC-10). `no-handoff` is the plain case — the complaint is
-    // literally "no handoff was written", so a board that now reads `done` means
-    // one exists and the complaint is void. Holding those back would strand the
-    // ending forever (a done phase never re-boards and never retries, so no other
-    // retire path can fire), which is the misclassification wedge this phase
-    // exists to close, through a new door.
-    //
-    // One shape is NOT an adjudication, though it carries the kind: a
-    // `verify-failed` halt over a verification that reads GREEN. That is the
-    // contradiction #45 recorded — a command rescued on its retry, a verdict of
-    // `ok: true`, and a halt written in the same second from the rescued row.
-    // This run's own verdict was green, so the board's `done` outranks nothing
-    // and the record closes like any other.
-    const rescuedContradiction = record.halt?.kind === 'verify-failed' && record.verification?.ok === true;
-    if (record.status === 'failed' && isAdjudicatedHalt(record.halt?.kind) && !rescuedContradiction) continue;
-    // A PROCESS IS A FACT; A RECORD IS A CLAIM. The board reads a handoff, and a
-    // handoff cannot know that a child of this run is still on the machine
-    // holding this phase's work. `pidHoldsWork` is true of a `stopped` process
-    // as well as a running one, which is the case that matters here: a FROZEN
-    // orphan's record is written `interrupted` (`Runner.adopt`), and
-    // `interrupted` is reconcilable — so without this the board would close the
-    // record, overwrite the note, and dissolve the very halt that names the pid
-    // and the `kill -CONT` an operator needs. Same probe and same identity tuple
-    // as `settleInFlightRecords`, so the two cannot disagree about one process.
-    const surviving = children.some(
-      (child) => child.phase === record.phase
-        && pidHoldsWork(child.pid, procIdentity(child)),
-    );
-    if (surviving) continue;
+    // The record's own rules, said once (steady-console phase 23, N-14): the
+    // slim run row asks the same question without writing (`closesOnBoard`).
+    if (!closesOnBoard(record, children)) continue;
     record.status = 'done';
     // Whose work the board is reading is not something the board can say. A
     // phase this run never started was closed by someone else; one it DID start
@@ -6724,13 +7406,16 @@ export function loadRun(root: string, slug: string, id: string, liveRunId: LiveR
       // status and a lifecycle describing the status before it.
       const clone = structuredClone(pending);
       syncLifecycle(clone);
+      countRead('run-record');
       return clone;
     } catch { /* unclonable — read the file */ }
   }
   const raw = readRunFile(target);
   if (!raw) return null;
   try {
-    return settle(raw, liveRunId);
+    const settled = settle(raw, liveRunId);
+    countRead('run-record');
+    return settled;
   } catch {
     return null;
   }
@@ -6786,9 +7471,47 @@ export function clearRunFileCache(): void {
  * (`persistModel` 2), never settled. What a test or a tool that used to parse
  * `run-<id>.json` by hand reads now.
  */
+/**
+ * The runs of a plan whose delta log holds writes its base does not
+ * (steady-console phase 46, #694) — a non-empty `run-<id>.json.delta` beside
+ * its `run-<id>.json`. A directory listing and a stat a run; nothing parsed.
+ */
+export function runsWithDelta(root: string, slug: string): string[] {
+  let names: string[];
+  try { names = readdirSync(runDir(root, slug)); } catch { return []; }
+  const ids: string[] = [];
+  for (const name of names) {
+    const id = /^run-([0-9a-f]{8,32})\.json\.delta$/.exec(name)?.[1];
+    if (!id) continue;
+    const info = statSync(join(runDir(root, slug), name), { throwIfNoEntry: false });
+    if (info && info.size > 0) ids.push(id);
+  }
+  return ids;
+}
+
 export function readStoredRun(root: string, slug: string, id: string): RunState | null {
   return readRunFile(runFile(root, slug, id));
 }
+
+/**
+ * A run file parsed fresh — the base with its delta log folded, past the parse
+ * cache. The run index's reader (`run-index.ts`): it keeps a summary of every
+ * run and must not fill a cache meant for the records readers are handed.
+ */
+function readRunFileFresh(target: string): RunState | null {
+  try {
+    runFileReadCount += 1;
+    countRead('run-file');
+    let raw = JSON.parse(readFileSync(target, 'utf8')) as RunState;
+    const delta = runDeltaFile(target);
+    const moved = statSync(delta, { throwIfNoEntry: false });
+    if (moved && moved.size > 0) { try { raw = foldRunDelta(raw, readFileSync(delta, 'utf8')); } catch { /* the base alone */ } }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+useRunParser(readRunFileFresh);
 
 function readRunFile(target: string): RunState | null {
   let stamp: string;
@@ -6812,6 +7535,7 @@ function readRunFile(target: string): RunState | null {
   let raw: RunState;
   try {
     runFileReadCount += 1;
+    countRead('run-file');
     raw = JSON.parse(readFileSync(target, 'utf8')) as RunState;
     if (delta) { try { raw = foldRunDelta(raw, readFileSync(delta, 'utf8')); } catch { /* the base alone, until the next full write */ } }
   } catch {
@@ -6919,8 +7643,13 @@ export function listRuns(root: string, slug: string, liveRunId: LiveRunsKnown): 
  * happened — but it must never be silently resumed.
  */
 export function latestRun(root: string, slug: string, liveRunId: LiveRunsKnown): RunState | null {
-  const runs = listRuns(root, slug, liveRunId);
-  return runs.find((r) => r.status !== 'finished') ?? runs[0] ?? null;
+  // The run index answers WHICH run (steady-console phase 6, N-56): one file
+  // parsed, never the plan's every run. Its pick is the one `listRuns` made —
+  // the newest not finished, else the newest — read off the records as
+  // written; settling never moves a run to or from `finished`.
+  const id = latestRunId(root, slug);
+  if (!id) return null;
+  return loadRun(root, slug, id, liveRunId);
 }
 
 /**
@@ -6969,4 +7698,48 @@ export function mergeQaHistory(
   for (const entry of rows) merged.set(entry.round, { ...merged.get(entry.round), ...entry });
   record.qa = [...merged.values()].sort((a, b) => a.round - b.round);
   return JSON.stringify(record.qa) !== before;
+}
+
+/**
+ * The statuses in which a kept lane holds its tree (one-pool phase 21): the
+ * phase is resumable by the console itself — re-boarding, queued, or parked on
+ * a clock or a watch. A phase parked for a person, failed or settled holds
+ * nothing; its `keepsLane` is spent the next time it boards. Exported for the
+ * attempt's end, which re-keeps a lane in exactly these (measured-console
+ * phase 13, #417).
+ */
+export const KEEPER_STATUSES: readonly PhaseStatus[] = ['pending', 'queued', 'waiting'];
+
+/**
+ * A keep that stands on its phase's own live jobs and nothing else
+ * (steady-console phase 14, #475): no uncommitted path, no probed file, no
+ * wrap-up — the one keep the job's end releases by itself.
+ */
+export function keptOnJobsAlone(keep: NonNullable<PhaseRecord['keepsLane']>): boolean {
+  return Boolean(keep.jobs?.length) && !keep.paths && !keep.probed?.length && !keep.wrapup;
+}
+
+/**
+ * The statuses in which a parent the board reads done still owes its
+ * dependents its §Verification verdict (steady-console phase 14, N-30): its
+ * session is closing, its §Verification runs, or it waits for one.
+ */
+export const VERDICT_OWED_STATUSES: readonly PhaseStatus[] = ['running', 'verifying', 'awaiting-verification'];
+
+/** The journal line a kept lane's release writes (steady-console phase 14, #475). */
+export const LANE_UNKEPT_EVENT = 'phase.lane-unkept';
+
+/**
+ * `phase.lane-unkept`'s data: who let the keep go and the keep as it stood —
+ * `reason`, `paths`, `jobs`. A person's own why rides as `why`, so it never
+ * shadows the keep's `reason`.
+ */
+export function laneUnkeptData(
+  keep: NonNullable<PhaseRecord['keepsLane']>,
+  by: { by: string; why?: string } & Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...by, reason: keep.reason, paths: keep.paths,
+    ...(keep.jobs?.length ? { jobs: keep.jobs } : {}), ...(keep.tree ? { tree: keep.tree } : {}),
+  };
 }

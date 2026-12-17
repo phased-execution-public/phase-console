@@ -84,3 +84,61 @@ _bullet() {  # _bullet <phase> <line> — add a bullet under the phase's heading
   [ "$status" -eq 0 ]
   refute_contains "$output" 'F47'
 }
+
+# #518 (steady-console phase 31): a bullet names only skill-shaped tokens,
+# across its wrapped lines — a backticked code identifier is prose, never a
+# Skill-tool call, and a name on the bullet's wrapped second line is kept.
+
+@test "skills: a wrapped bullet keeps its later names and drops a backticked code identifier (#518)" {
+  setup_docs skilled skilled
+  [ "$(pg skilled --skills 2)" = "design-system, some-plugin:test-first, wave-tool-authoring, wave-backend-db-schema-change" ]
+  run pg skilled --boot-prompt 2
+  line="$(printf '%s\n' "$output" | grep '^Before you start:')"
+  assert_contains "$line" 'Call the Skill tool with "wave-tool-authoring".'
+  assert_contains "$line" 'Call the Skill tool with "wave-backend-db-schema-change".'
+  refute_contains "$line" "STAGE_TABLE"
+}
+
+@test "skills: the plan's line keeps only skill-shaped tokens (#518)" {
+  setup_docs skilled skilled
+  [ "$(pg skilled --skills)" = "design-system, some-plugin:test-first" ]
+}
+
+@test "skills: a dependency handoff's suggested_skills keeps only skill-shaped tokens (#518)" {
+  setup_docs skilled skilled
+  mkdir -p "$DOCS_ROOT/docs/handoffs/skilled"
+  cat > "$DOCS_ROOT/docs/handoffs/skilled/phase-01-one.md" <<'EOF'
+---
+plan: docs/plans/skilled.md
+phase: 1
+title: one
+status: complete
+suggested_skills: [sidecar-skill, STAGE_TABLE]
+---
+# Phase 1 — one
+EOF
+  run pg skilled --boot-prompt 2
+  line="$(printf '%s\n' "$output" | grep '^Before you start:')"
+  assert_contains "$line" 'Call the Skill tool with "sidecar-skill".'
+  refute_contains "$line" "STAGE_TABLE"
+}
+
+# N-17 (steady-console phase 31): F47 is told the plugins this console's config
+# dir installed (PE_SKILL_PLUGINS) — a qualified name whose plugin is there
+# reads ok, and one whose plugin is not names the one install it needs; untold,
+# the old verdict stands.
+@test "skills: F47 reads PE_SKILL_PLUGINS — an installed plugin's qualified name is ok, an uninstalled one names the install (N-17)" {
+  setup_docs skilled skilled
+  _bullet 2 '- **Skills:** `scroll-world:scroll-world`'
+  PE_SKILLS='design-system some-plugin:test-first' PE_SKILL_PLUGINS='scroll-world' run pg skilled --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'LINT OK'
+  refute_contains "$output" 'scroll-world'
+  PE_SKILLS='design-system some-plugin:test-first' PE_SKILL_PLUGINS='other-plugin' run pg skilled --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'F47 phase 2: skill-unresolved — the plugin of `scroll-world:scroll-world` is not installed'
+  refute_contains "$output" 'some-plugin:test-first'
+  PE_SKILLS='design-system some-plugin:test-first' run pg skilled --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" 'F47 phase 2: skill-unresolved — `scroll-world:scroll-world` is not among the skills'
+}

@@ -320,7 +320,10 @@ Beside the check, an item offers these. Each is a press only you make.
   *decide it yourself*, with your note; a plan's own decision goes with the option the plan recommends,
   written where the plan reads it (`deprecations: deprecate` in its answers file), and your note is pinned
   for the phases it unblocks; a stopped phase resumes with the choice its own; a conflict goes to
-  **Done**, and its run gets your words as a pinned note. A gate's Approve, which login a run goes on with, a sign-in, a secret and a permission are
+  **Done**, and its run gets your words as a pinned note. A conflict card the radar raised more than once
+  also offers **Leave all N for this run («slug»)** and **Leave all N for this pair («a × b»)** — one
+  press settles the batch, and each card still records its own fingerprint. Conflict cards have no
+  Snooze. A gate's Approve, which login a run goes on with, a sign-in, a secret and a permission are
   never handed over. A decision that offers it has no separate *I can't do this*.
 - **Not doing this.** Where the raiser allows it, you can decline, with a reason. The item ends as
   *declined*, which is your own no; *withdrawn* is the console's word for an item nobody needs any more. The
@@ -379,6 +382,14 @@ phases that asked are told no. The card acts only on the run it names: if a new 
 its place, the press refuses and says so.
 
 
+## A lane nobody is using
+
+A lane is **kept** only by a fact — uncommitted paths in its tree, a live process its session started,
+or a job the session declared — never by a budget alone. When a keep outlives the run's wait budget,
+you get one **Heads-up** per keep, naming each job's pid, command and how long it has run, the
+uncommitted paths and the tree. **Keep waiting** leaves it; **Release the lane** frees it — the lane's
+`unkeep`, a run act. A lane is freed by itself the moment its last fact ends, and at the next boarding.
+
 ## Reminders, snoozing and quiet hours
 
 A waiting item is repeated after 15 minutes, an hour and six hours, then once a day, until it is done or
@@ -410,7 +421,14 @@ comes due at once and says why.
 
 In a plan, such a step is a `- **Human step:** operator-act · … · due: <ref>` bullet, in a phase or
 under `## Operator errands` for the plan as a whole. A session declares one with `phase-outcome.sh …
-needs-human --act --due-when <ref>`.
+needs-human --act --due-when <ref>`. A step that names only what it unblocks, with no `due:`, is held
+until the phase it unblocks is next — the card reads *held until phase N is next*, and nothing reminds
+you before that.
+
+A decision whose answer the console cannot write anywhere — the plan's decisions table has no key for
+it — is held for the phase's next session instead of asking twice: the card reads *waiting for the next
+session of Phase N*, your choice rides that session's boarding prompt as a pinned note, and the card is
+not reminded again. A phase that ends without recording its answer brings the card back with one push.
 
 ## What a session's closing words ask
 
@@ -433,6 +451,10 @@ A setup step a plan describes with a wizard (a script that walks you through sta
 **Task**, one step per stage, from "Stage 1 of 3" on, each with its commands. A secret never goes into the
 console: the step says where it goes (the repository's GitHub secret, set with `gh secret set`, the
 env file, or the login keychain), and you type it only at that hidden prompt.
+
+A question a session was stopped on — the console reads its last words and asks once, as a **Decision**
+whose options are lettered, the recommended one marked. Answer by sending the option's letter and your
+note, or **Send my decision** with a note of your own.
 
 ## Handled by the AI
 

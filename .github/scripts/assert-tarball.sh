@@ -27,6 +27,7 @@ for p in \
   "viewer/server/index.ts" \
   "viewer/server/index.js" \
   "viewer/server/platform.ts" \
+  "viewer/server/vetted-bash.ts" \
   "viewer/server/connectivity-probe.ts" \
   "viewer/server/registry-file.ts" \
   "viewer/server/watch-refs.ts" \
@@ -34,7 +35,12 @@ for p in \
   "viewer/server/watch-unit.ts" \
   "viewer/server/declared-probe.ts" \
   "viewer/server/load-reading.ts" \
+  "viewer/server/jobs-cli.ts" \
   "viewer/server/health-series.ts" \
+  "viewer/server/read-meter.ts" \
+  "viewer/server/runner/run-index.ts" \
+  "viewer/server/http/page-reads.ts" \
+  "viewer/server/api/wire-frames.ts" \
   "viewer/server/runner/reap.ts" \
   "viewer/server/runner/suite-ledger.mjs" \
   "viewer/server/turn/guard.ts" \
@@ -55,6 +61,9 @@ for p in \
   "viewer/server/turn/settled.ts" \
   "viewer/server/turn/run-requests.ts" \
   "viewer/server/turn/stale.ts" \
+  "viewer/server/turn/terminal-question.ts" \
+  "viewer/server/turn/session-prompt.ts" \
+  "viewer/server/sessions/turn-state.ts" \
   "viewer/server/parse/errands.ts" \
   "viewer/server/owner/door.ts" \
   "viewer/server/owner/passkey.ts" \
@@ -68,6 +77,7 @@ for p in \
   "viewer/server/debug/sources.ts" \
   "viewer/server/debug/deps.ts" \
   "viewer/server/platform.js" \
+  "viewer/server/vetted-bash.js" \
   "viewer/server/fallback-sw.js" \
   "viewer/server/accounts/index.ts" \
   "viewer/server/accounts/workspace.ts" \
@@ -159,16 +169,19 @@ for p in \
   "viewer/shared/status-meanings.js" \
   "viewer/shared/plan-vocab.js" \
   "viewer/shared/ops-vocab.js" \
+  "viewer/shared/account-standing.js" \
   "viewer/shared/task-model.js" \
   "viewer/shared/schedule-policy.js" \
   "viewer/shared/projection.js" \
   "viewer/shared/worktree-model.js" \
   "viewer/shared/automation-model.js" \
+  "viewer/shared/heavy-words.js" \
   "viewer/shared/orchestration-model.js" \
   "viewer/shared/queue-model.js" \
   "viewer/shared/capability-model.js" \
   "viewer/shared/prefs-model.js" \
   "viewer/server/inbox.ts" \
+  "viewer/server/gate-delegations.ts" \
   "viewer/server/analysis/spend.ts" \
   "viewer/server/analysis/week-report.ts" \
   "viewer/server/analysis/phase-report.ts" \
@@ -197,6 +210,8 @@ for p in \
   "viewer/server/runner/artefacts.ts" \
   "viewer/server/runner/verify-ledger.ts" \
   "viewer/server/runner/verify-select.ts" \
+  "viewer/server/runner/ports.ts" \
+  "viewer/server/runner/port-bound.ts" \
   "viewer/server/runner/ultrareview.ts" \
   "viewer/shared/policy-model.js" \
   "viewer/server/runner/policy.ts" \

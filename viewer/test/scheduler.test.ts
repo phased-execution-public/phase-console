@@ -2011,9 +2011,9 @@ test('O4: the brake is per account, and a live lane counts against the account i
 // against the eight. This test is the net that holds them together: a freshly
 // minted id must be accepted by every one of them, so widening the writer
 // without widening a reader fails here rather than in production.
-const { newRun } = await import('../server/runner/state.ts');
-const { autopilotOwner, autopilotRunId } = await import('../server/runner/scheduler.ts');
-const { RUN_ID_RE: DEBUG_RUN_ID_RE } = await import('../server/debug/index.ts');
+import { newRun } from '../server/runner/state.ts';
+import { autopilotOwner, autopilotRunId } from '../server/runner/scheduler.ts';
+import { RUN_ID_RE as DEBUG_RUN_ID_RE } from '../server/debug/index.ts';
 
 function mintedRunId(): string {
   return newRun({ slug: 'demo', root: '/tmp/demo' }).id;
@@ -2056,7 +2056,7 @@ test('S9-b: an owner that is not an autopilot lane is still nobody', () => {
 // closed without the hook firing, held every plan in the repository behind it
 // for the full 24 h peer window with nothing able to time it out. The lock-wait
 // cap exists for exactly this shape: a claim nobody is behind.
-const { isCappableBlocker: cappable } = await import('../server/runner/scheduler.ts');
+import { isCappableBlocker as cappable } from '../server/runner/scheduler.ts';
 
 test('PRS-2: a session peer that is not live may be capped', () => {
   const peer = (presence: 'live' | 'ended' | 'unknown') => ({
@@ -2472,6 +2472,54 @@ test('HJ-2: the verdict\'s own job goes first and is not held by the load; a bas
   }
 });
 
+test('HJ-2b (#680): a baseline that has waited the bound is seated ahead of urgent jobs that came after it — no waiter is passed over for ever', async () => {
+  const { HEAVY_LOAD_WAIT_MAX_MS } = await import('../server/runner/scheduler.ts');
+  let clock = Date.parse('2026-12-10T05:00:00.000Z');
+  // Seven cores: a budget of one, and a quiet machine — only the seat is contended.
+  const scheduler = new Scheduler({ load: () => ({ avg5: 1, cores: 7, factor: 1.5, busy: 0.1 }), heavyPollMs: 10, now: () => clock });
+  try {
+    assert.equal(scheduler.heavyBudget(), 1);
+    const job = (slug: string, purpose: string) => ({ slug, phase: 1, runId: `run-${slug}`, purpose, command: 'task verify:local' });
+    const seated: string[] = [];
+    const ask = (slug: string, purpose: string, isUrgent: boolean) => scheduler
+      .heavyJob({ ...job(slug, purpose), ...(isUrgent ? { urgent: () => true } : {}) })
+      .then((grant) => { seated.push(slug); return grant; });
+    const settle = () => new Promise((done) => setTimeout(done, 40));
+
+    // A verification holds the one seat. A baseline queues behind it at t0.
+    let holder = await ask('v0', 'verify', true);
+    const baseline = ask('baseline', 'baseline', false);
+    await settle();
+
+    // Verifications keep arriving, each before the seat frees: inside the
+    // bound every one of them is seated ahead of the baseline, as before.
+    for (const [i, minutes] of [10, 20].entries()) {
+      clock += 10 * 60_000;
+      const next = ask(`v${i + 1}`, 'verify', true);
+      await settle();
+      holder.release();
+      holder = await next;
+      assert.deepEqual(seated.includes('baseline'), false, `at ${minutes} min the baseline still waits behind an urgent job`);
+    }
+
+    // Past the bound: one more verification arrives, the seat frees — and the
+    // baseline, the oldest of the jobs that now go first, takes it.
+    clock += HEAVY_LOAD_WAIT_MAX_MS - 20 * 60_000;
+    const late = ask('v3', 'verify', true);
+    await settle();
+    holder.release();
+    const turn = await baseline;
+    assert.ok(turn.id, 'the baseline is seated at the first release after the bound');
+    assert.deepEqual(seated, ['v0', 'v1', 'v2', 'baseline'], 'ahead of the verification that came after it');
+    assert.ok(turn.waitedMs >= HEAVY_LOAD_WAIT_MAX_MS, `it waited ${turn.waitedMs} ms`);
+    turn.release();
+    (await late).release();
+    assert.deepEqual(seated, ['v0', 'v1', 'v2', 'baseline', 'v3'], 'and the verification follows it');
+  } finally {
+    scheduler.close();
+  }
+});
+
 test('HJ-3: two schedulers over one machine store share one budget — another console\'s suite counts (#223 ask 3)', async () => {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -2499,5 +2547,402 @@ test('HJ-3: two schedulers over one machine store share one budget — another c
     hub.close();
     peHub.close();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * One line for the whole machine, and a lock that never admits (#672, #687)
+ * ------------------------------------------------------------------ */
+
+/** Two consoles over one temporary machine store — seven cores, so ONE seat. */
+async function twoConsoles(poll = 10) {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { MachineJobs } = await import('../server/load-reading.ts');
+  const home = mkdtempSync(join(tmpdir(), 'pc-line-'));
+  const env = { ...process.env, XDG_STATE_HOME: home };
+  const quiet = () => ({ avg5: 1, cores: 7, factor: 1.5, busy: 0 });
+  const hub = new Scheduler({ load: quiet, jobs: new MachineJobs(env), instanceId: 'hub', heavyPollMs: poll });
+  const peHub = new Scheduler({ load: quiet, jobs: new MachineJobs(env), instanceId: 'pe-hub', heavyPollMs: poll });
+  const job = (slug: string, purpose = 'baseline') => ({ slug, phase: 1, runId: `run-${slug}`, purpose, command: 'task verify:local' });
+  const close = () => { hub.close(); peHub.close(); rmSync(home, { recursive: true, force: true }); };
+  return { hub, peHub, job, env, home, close };
+}
+
+test('HJ-4 (#672): a seat that frees goes to the OLDEST waiter on the machine — the console that released it and asked again at once waits its turn', async () => {
+  const { hub, peHub, job, close } = await twoConsoles();
+  try {
+    assert.equal(hub.heavyBudget(), 1);
+    const held = await peHub.heavyJob(job('p1'));
+    const seated: string[] = [];
+    const told: string[] = [];
+    const older = hub.heavyJob({ ...job('h1'), onQueued: (wait) => told.push(wait.sentence) })
+      .then((grant) => { seated.push('h1'); return grant; });
+    await new Promise((done) => setTimeout(done, 40));
+    assert.equal(seated.length, 0, 'the hub\'s job waits behind pe-hub\'s');
+    // pe-hub gives its seat back and asks again in the same breath — before
+    // #672 its own scan, the first to hear the release, seated its new job
+    // ahead of the hub's older one.
+    held.release();
+    const waits: { sentence: string; ahead: string[][] }[] = [];
+    const again = peHub.heavyJob({
+      ...job('p2'), onQueued: (wait) => waits.push({ sentence: wait.sentence, ahead: (wait.ahead ?? []).map((row) => [row.instance, row.slug]) }),
+    }).then((grant) => { seated.push('p2'); return grant; });
+    assert.deepEqual(waits.map((wait) => wait.ahead), [[['hub', 'h1']]], 'it is told who is ahead of it on the machine');
+    assert.equal(waits[0]!.sentence, '1 of 1 heavy-job seat is free, and 1 older job waits ahead of it on the machine — it runs in its turn');
+    const first = await older;
+    assert.deepEqual(seated, ['h1'], 'the older waiter takes the seat');
+    await new Promise((done) => setTimeout(done, 40));
+    assert.deepEqual(seated, ['h1'], 'and pe-hub\'s new job waits behind it');
+    const line = peHub.snapshot().jobs!;
+    assert.deepEqual(line.running.map((row) => [row.instance, row.slug]), [['hub', 'h1']]);
+    assert.deepEqual(line.waiting.map((row) => [row.instance, row.slug, row.own]), [['pe-hub', 'p2', true]]);
+    first.release();
+    const second = await again;
+    assert.ok(second.id, 'then pe-hub\'s job runs');
+    assert.match(told[0]!, /^1 of 1 heavy job the machine runs at once is running — it runs when one ends$/);
+    second.release();
+  } finally {
+    close();
+  }
+});
+
+test('HJ-5 (#672): an urgent waiter of another console goes ahead of this console\'s older non-urgent one, and every console shows one line', async () => {
+  const { hub, peHub, job, close } = await twoConsoles();
+  try {
+    const held = await hub.heavyJob(job('h0'));
+    const seated: string[] = [];
+    const baseline = hub.heavyJob(job('h1', 'baseline')).then((grant) => { seated.push('h1'); return grant; });
+    await new Promise((done) => setTimeout(done, 15));
+    const verdict = peHub.heavyJob({ ...job('p1', 'verify'), urgent: () => true })
+      .then((grant) => { seated.push('p1'); return grant; });
+    await new Promise((done) => setTimeout(done, 40));
+    // One list, the machine's, oldest first — the same on both consoles.
+    const lineOf = (scheduler: typeof hub) => scheduler.snapshot().jobs!.waiting.map((row) => [row.instance, row.slug, row.urgent]);
+    assert.deepEqual(lineOf(hub), [['hub', 'h1', false], ['pe-hub', 'p1', true]]);
+    assert.deepEqual(lineOf(peHub), lineOf(hub));
+    // The hub releases: its own scan, the first to hear it, must NOT seat its own baseline.
+    held.release();
+    const urgentSeat = await verdict;
+    assert.deepEqual(seated, ['p1'], 'pe-hub\'s urgent verdict is seated first');
+    urgentSeat.release();
+    const seat = await baseline;
+    assert.deepEqual(seated, ['p1', 'h1'], 'then the hub\'s older baseline');
+    seat.release();
+  } finally {
+    close();
+  }
+});
+
+test('HJ-6 (#672): a dead console\'s waiter, an abandoned marker and an earlier process\'s markers never hold the head of the line', async () => {
+  const { mkdirSync, writeFileSync, readdirSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { heavyWaitingDir, HEAVY_MARKER_STALE_MS } = await import('../server/load-reading.ts');
+  const { home, close } = await twoConsoles();
+  const env = { ...process.env, XDG_STATE_HOME: home };
+  const dir = heavyWaitingDir(env);
+  mkdirSync(dir, { recursive: true });
+  const marker = (instance: string, id: string, pid: number, seenAgoMs: number) => writeFileSync(join(dir, `${instance}-${id}.json`), JSON.stringify({
+    id, instance, slug: 's', phase: 1, purpose: 'verify', command: 'task verify:local', since: Date.now() - 3_600_000,
+    urgent: true, loadHeld: false, reason: 'budget', pid, seen: Date.now() - seenAgoMs,
+  }));
+  marker('dead', 'gone', 2 ** 22 + 7, 0);                                      // its console's process is gone
+  marker('hung', 'quiet', process.pid, HEAVY_MARKER_STALE_MS + 60_000);        // nobody has written it for three minutes
+  marker('finance', 'prior', process.ppid, 0);                                 // an earlier process of a console that restarted
+  const { Scheduler: Fresh } = await import('../server/runner/scheduler.ts');
+  const { MachineJobs } = await import('../server/load-reading.ts');
+  const finance = new Fresh({ load: () => ({ avg5: 1, cores: 7, factor: 1.5, busy: 0 }), jobs: new MachineJobs(env), instanceId: 'finance', heavyPollMs: 10 });
+  try {
+    assert.equal(readdirSync(dir).includes('finance-prior.json'), false, 'a console drops its earlier process\'s markers when it starts');
+    const seat = await finance.heavyJob({ slug: 'f', phase: 4, runId: 'run-f', purpose: 'verify', command: 'npm run verify' });
+    assert.ok(seat.id, 'the only live waiter takes the free seat: an older marker that is dead or abandoned is not ahead of it');
+    assert.deepEqual(readdirSync(dir).filter((name) => !name.startsWith('.')), [], 'both were removed under the lock');
+    seat.release();
+  } finally {
+    finance.close();
+    close();
+  }
+});
+
+test('HJ-7 (#687): with the store\'s lock held, nobody is admitted — the job looks again within a second and is seated once the lock frees, inside the budget', async () => {
+  const { mkdirSync, writeFileSync, readdirSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { heavyJobsDir } = await import('../server/load-reading.ts');
+  const { HEAVY_LOCK_RETRY_MS, HEAVY_JOB_POLL_MS } = await import('../server/runner/scheduler.ts');
+  assert.ok(HEAVY_LOCK_RETRY_MS <= 5_000, 'a busy lock is looked at again within five seconds (Amendment 1)');
+  // The production poll, so the bound is the lock retry's and not a test's short poll.
+  const { hub, peHub, job, env, close } = await twoConsoles(HEAVY_JOB_POLL_MS);
+  try {
+    const dir = heavyJobsDir(env);
+    mkdirSync(join(dir, '.lock'), { recursive: true });
+    writeFileSync(join(dir, '.lock', 'at'), String(Date.now()));
+    let seated = false;
+    const pending = hub.heavyJob(job('h1')).then((grant) => { seated = true; return grant; });
+    await new Promise((done) => setTimeout(done, 300));
+    assert.equal(seated, false, 'a busy lock admits nobody (#687)');
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith('.json')), [], 'and writes no token');
+    rmSync(join(dir, '.lock'), { recursive: true, force: true });
+    const freed = Date.now();
+    const grant = await pending;
+    const tookMs = Date.now() - freed;
+    assert.ok(tookMs <= HEAVY_LOCK_RETRY_MS + 500, `seated ${tookMs} ms after the lock freed — the lock's retry, not the ${HEAVY_JOB_POLL_MS} ms poll`);
+    assert.ok((grant.lockLooks ?? 0) >= 1, 'the busy looks are counted on the grant');
+    assert.ok((grant.lockWaitMs ?? -1) >= 0);
+    assert.equal(peHub.snapshot().jobs!.running.length, 1, 'one seat, one job — the budget is never exceeded');
+    grant.release();
+  } finally {
+    close();
+  }
+});
+
+test('HJ-8 (#478): a heavy job says why it is heavy — on its wait, in its sentence, and on every console\'s queue', async () => {
+  const { hub, peHub, job, close } = await twoConsoles();
+  try {
+    const held = await peHub.heavyJob(job('p1'));
+    const waits: { heavyBy?: string; worstMs?: number; sentence: string }[] = [];
+    const pending = hub.heavyJob({
+      ...job('h1', 'verify'), command: 'node --test a.test.ts', heavyBy: 'history', worstMs: 6 * 60_000,
+      onQueued: (wait) => waits.push({ heavyBy: wait.heavyBy, worstMs: wait.worstMs, sentence: wait.sentence }),
+    });
+    await new Promise((done) => setTimeout(done, 40));
+    assert.deepEqual(waits.map((wait) => [wait.heavyBy, wait.worstMs]), [['history', 6 * 60_000]], 'the wait carries why');
+    assert.equal(waits[0]!.sentence,
+      '1 of 1 heavy job the machine runs at once is running — it runs when one ends (heavy: its slowest recent run took 6 min)');
+    const theirs = peHub.snapshot().jobs!.waiting.find((row) => !row.own);
+    assert.deepEqual([theirs?.heavyBy, theirs?.worstMs], ['history', 6 * 60_000], 'another console reads why from the marker');
+    const suite = hub.snapshot().jobs!.running.find((row) => !row.own);
+    assert.equal(suite?.heavyBy, undefined, 'a request that says nothing carries nothing');
+    held.release();
+    const grant = await pending;
+    assert.deepEqual(peHub.snapshot().jobs!.running.map((row) => [row.heavyBy, row.worstMs]), [['history', 6 * 60_000]],
+      'and its token, once seated');
+    grant.release();
+  } finally {
+    close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * A session's own long job takes a seat (#477)
+ * ------------------------------------------------------------------ */
+
+/** A machine store on 14 cores (a budget of two) with token-writing helpers. */
+async function sessionJobMachine(kept: { slug: string; phase: number; runId: string; at: string; command: string }[]) {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { MachineJobs } = await import('../server/load-reading.ts');
+  const home = mkdtempSync(join(tmpdir(), 'pc-hj-477-'));
+  const env = { ...process.env, XDG_STATE_HOME: home };
+  const dir = join(home, 'phase-console', 'fleet', 'jobs');
+  mkdirSync(dir, { recursive: true });
+  const scheduler = new Scheduler({
+    load: () => ({ avg5: 1, cores: 14, factor: 1.5, busy: 0 }), jobs: new MachineJobs(env), instanceId: 'pe-hub', heavyPollMs: 10,
+    keptJobs: () => kept,
+  });
+  const token = (id: string, purpose: string, extra: Record<string, unknown> = {}) => {
+    writeFileSync(join(dir, `x-${id}.json`), `${JSON.stringify({
+      id, instance: 'session', slug: 'plan', phase: 3, runId: 'run-a', purpose, command: `cmd ${id}`, pid: process.pid,
+      at: new Date().toISOString(), ...extra,
+    })}\n`);
+  };
+  const drop = (id: string) => rmSync(join(dir, `x-${id}.json`), { force: true });
+  return { scheduler, token, drop, close: () => { scheduler.close(); rmSync(home, { recursive: true, force: true }); } };
+}
+
+const baselineJob = { slug: 'other', phase: 1, runId: 'run-b', purpose: 'baseline', command: 'npm test' };
+
+test('HJ-9 (#477): a session-job token and one other holder fill a 14-core machine — a console baseline waits, and the holders name session-job', async () => {
+  const { scheduler, token, drop, close } = await sessionJobMachine([]);
+  try {
+    assert.equal(scheduler.heavyBudget(), 2);
+    token('mine', 'session-job');
+    token('theirs', 'baseline', { instance: 'hub', runId: 'run-z', phase: 9 });
+    const waits: { reason: string; purposes: string[] }[] = [];
+    let seated = false;
+    const pending = scheduler.heavyJob({
+      ...baselineJob, onQueued: (wait) => waits.push({ reason: wait.reason, purposes: wait.holders.map((holder) => holder.purpose) }),
+    }).then((grant) => { seated = true; return grant; });
+    await new Promise((done) => setTimeout(done, 60));
+    assert.equal(seated, false, 'the baseline waits');
+    assert.equal(waits[0]!.reason, 'budget');
+    assert.ok(waits[0]!.purposes.includes('session-job'), `the holders name the session's job: ${waits[0]!.purposes}`);
+    drop('mine');
+    (await pending).release();
+  } finally {
+    close();
+  }
+});
+
+test('HJ-10 (#477): a lane kept detached-verify with no token counts as ONE running job (kept-job); with a session-job token naming its run and phase it counts once', async () => {
+  const kept = [{ slug: 'plan', phase: 3, runId: 'run-a', at: '2026-12-12T08:00:00.000Z', command: 'test -f /tmp/done' }];
+  const { scheduler, token, drop, close } = await sessionJobMachine(kept);
+  try {
+    const rows = () => scheduler.snapshot().jobs!.running.map((row) => [row.purpose, row.instance, row.phase, row.since]);
+    assert.deepEqual(rows(), [['kept-job', 'pe-hub', 3, Date.parse(kept[0]!.at)]], 'one kept-job row, with its since');
+    // The kept row COUNTS for admission: with one other holder the machine is full.
+    token('theirs', 'baseline', { instance: 'hub', runId: 'run-z', phase: 9 });
+    const waits: string[] = [];
+    let seated = false;
+    const pending = scheduler.heavyJob({ ...baselineJob, onQueued: (wait) => waits.push(wait.reason) })
+      .then((grant) => { seated = true; return grant; });
+    await new Promise((done) => setTimeout(done, 60));
+    assert.deepEqual([waits, seated], [['budget'], false], 'kept + one other holder fill the two seats');
+    drop('theirs');
+    (await pending).release();
+    // The same lane, with the job's own token naming its run and phase: counted once, by the token.
+    token('mine', 'session-job');
+    assert.deepEqual(scheduler.snapshot().jobs!.running.map((row) => row.purpose), ['session-job']);
+    const grant = await scheduler.heavyJob(baselineJob);
+    assert.ok(grant.id && !grant.queued, 'a second seat is free: the lane is not counted twice');
+    grant.release();
+    drop('mine');
+  } finally {
+    close();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * A release gate's hold (steady-console phase 21, #434)
+ * ------------------------------------------------------------------ */
+
+const GATED = '/work/pe-hub/.git/modules/phased-execution';
+const ELSEWHERE = '/work/pe-hub/.git/modules/phase-console-site';
+const GATE_UNTIL = '2026-12-12T15:00:00.000Z';
+const gateHold = (extra: Record<string, unknown> = {}) => ({
+  at: '2026-12-12T10:00:00.000Z', by: 'gates', scope: 'machine', kind: 'gates' as const,
+  owner: { slug: 'demo', phase: 3 }, until: GATE_UNTIL, repo: GATED, ...extra,
+});
+
+test('GH-1 (#434): under a gates hold owned by demo:3 phase 3 of demo boards, and another plan’s phase queues on a sentence naming the gate’s plan and phase', async () => {
+  const scheduler = new Scheduler({
+    max: 8, locks: () => [], now: () => Date.parse('2026-12-12T12:00:00Z'), fleetHold: () => gateHold(),
+    planRepos: () => [ELSEWHERE],
+  });
+  const owner = scheduler.admit({ slug: 'demo', phase: 3, runId: 'r-demo', scope: ['phased-execution'] });
+  const other = scheduler.admit({ slug: 'site', phase: 1, runId: 'r-site', scope: ['phase-console-site'] });
+  other.catch(() => {});
+  await tick();
+  assert.equal(await pending(owner), false, 'the gate’s own phase boards');
+  assert.ok(await pending(other), 'another plan’s phase waits');
+  const entry = scheduler.snapshot().entries.find((row) => row.slug === 'site')!;
+  assert.equal(entry.waitingOn[0]!.slug, 'fleet freeze');
+  assert.match(entry.waitingOn[0]!.owner!, /release gate of demo phase 3/);
+  scheduler.close();
+});
+
+test('GH-2 (#434): another phase of the owner’s plan is held, and retry or resume of the owner’s phase boards', async () => {
+  const scheduler = new Scheduler({ max: 8, locks: () => [], now: () => Date.parse('2026-12-12T12:00:00Z'), fleetHold: () => gateHold() });
+  const later = scheduler.admit({ slug: 'demo', phase: 4, runId: 'r-demo', scope: ['phased-execution'] });
+  later.catch(() => {});
+  await tick();
+  assert.ok(await pending(later), 'phase 4 of the same plan is not the gate’s phase');
+  const blocks = scheduler.wouldBlock({ slug: 'demo', phase: 3, runId: 'r-demo', scope: ['phased-execution'], kind: 'recovery' });
+  assert.equal(blocks.length, 0, 'a recovery of phase 3 asks nothing of the hold');
+});
+
+test('GH-3 (#434): with the clock past until another plan reaching another repository boards while one reaching the gated repository waits', async () => {
+  let now = Date.parse('2026-12-12T12:00:00Z');
+  const repos: Record<string, string[]> = { site: [ELSEWHERE], engine: [GATED, ELSEWHERE] };
+  const scheduler = new Scheduler({
+    max: 8, locks: () => [], now: () => now, fleetHold: () => gateHold(), planRepos: (slug) => repos[slug],
+  });
+  const quiet = scheduler.admit({ slug: 'site', phase: 1, runId: 'r-site', scope: ['phase-console-site'] });
+  quiet.catch(() => {});
+  await tick();
+  assert.ok(await pending(quiet), 'while quiet it holds every plan');
+  quiet.catch(() => {});
+  now = Date.parse('2026-12-12T15:00:01Z');
+  scheduler.poll();
+  await tick();
+  assert.equal(await pending(quiet), false, 'past until the plan reaching another repository boards');
+  const reaching = scheduler.admit({ slug: 'engine', phase: 1, runId: 'r-engine', scope: ['phased-execution'] });
+  reaching.catch(() => {});
+  await tick();
+  assert.ok(await pending(reaching), 'the plan reaching the gated repository still waits');
+  const sentence = scheduler.snapshot().entries.find((row) => row.slug === 'engine')!.waitingOn[0]!.owner!;
+  assert.match(sentence, /holds plans that reach its repository/);
+  scheduler.close();
+});
+
+test('GH-4 (#434): a heavy line of another plan waits with reason hold, naming the gate; the owner’s seats and a lapsed hold’s other repository are not held', async () => {
+  let now = Date.parse('2026-12-12T12:00:00Z');
+  const scheduler = new Scheduler({
+    load: () => ({ avg5: 1, cores: 14, factor: 1.5, busy: 0 }), heavyPollMs: 10, now: () => now,
+    fleetHold: () => gateHold(), planRepos: (slug) => (slug === 'site' ? [ELSEWHERE] : [GATED]),
+  });
+  try {
+    const waits: { reason: string; sentence: string }[] = [];
+    const owner = await scheduler.heavyJob({ slug: 'demo', phase: 3, runId: 'r-demo', purpose: 'verify', command: 'npm test' });
+    assert.equal(owner.queued, false, 'the gate’s own phase takes its seat');
+    owner.release();
+    let seated = false;
+    const held = scheduler.heavyJob({
+      slug: 'site', phase: 1, runId: 'r-site', purpose: 'baseline', command: 'npm test',
+      onQueued: (wait) => waits.push({ reason: wait.reason, sentence: wait.sentence }),
+    }).then((grant) => { seated = true; return grant; });
+    await new Promise((done) => setTimeout(done, 60));
+    assert.equal(seated, false, 'another plan’s heavy line waits though the machine has seats free');
+    assert.equal(waits.length, 1);
+    assert.equal(waits[0]!.reason, 'hold');
+    assert.match(waits[0]!.sentence, /release gate of demo phase 3/);
+    assert.equal(scheduler.snapshot().jobs!.waiting.find((row) => row.slug === 'site')?.reason, 'hold', 'the queue shows it');
+    // The ceiling passes: a plan that reaches another repository is let in.
+    now = Date.parse('2026-12-12T15:00:01Z');
+    (await held).release();
+    assert.equal(seated, true);
+  } finally {
+    scheduler.close();
+  }
+});
+
+test('GH-5 (#434): on the machine store, an older heavy line the gate holds is marked held — the owner’s newer line takes the one seat past it', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { MachineJobs } = await import('../server/load-reading.ts');
+  const home = mkdtempSync(join(tmpdir(), 'gh5-'));
+  const jobs = new MachineJobs({ ...process.env, XDG_STATE_HOME: home });
+  let now = Date.parse('2026-12-12T12:00:00Z');
+  // Seven cores: ONE seat, so a waiter counted ahead would keep the owner out.
+  const scheduler = new Scheduler({
+    load: () => ({ avg5: 1, cores: 7, factor: 1.5, busy: 0 }), heavyPollMs: 10, now: () => now, jobs, instanceId: 'pe-hub',
+    fleetHold: () => gateHold(), planRepos: (slug) => (slug === 'site' ? [ELSEWHERE] : [GATED]),
+  });
+  try {
+    let siteSeated = false;
+    const site = scheduler.heavyJob({ slug: 'site', phase: 1, runId: 'r-site', purpose: 'baseline', command: 'npm test' })
+      .then((grant) => { siteSeated = true; return grant; });
+    now += 1_000;
+    const owner = await scheduler.heavyJob({ slug: 'demo', phase: 3, runId: 'r-demo', purpose: 'verify', command: 'npm test' });
+    assert.equal(owner.queued, false, 'the gate’s own phase is seated past the line it holds');
+    assert.equal(jobs.waiting().find((marker) => marker.slug === 'site')?.loadHeld, true, 'the held line is marked held on the machine');
+    assert.equal(siteSeated, false, 'and the held line still waits');
+    owner.release();
+    now = Date.parse('2026-12-12T15:00:01Z');
+    (await site).release();
+    assert.equal(siteSeated, true, 'past the ceiling, a plan reaching another repository is seated');
+  } finally {
+    scheduler.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('N-11 (#477): a session’s own job is this console’s load — seatPids names its wrapper when the run it names is this console’s', () => {
+  const at = '2026-12-12T12:00:00.000Z';
+  const tokens = [
+    { id: 'j1', instance: 'session', slug: 'demo', phase: 7, runId: 'run-1', purpose: 'session-job', command: 'task verify:local', pid: 4242, at, file: 'a' },
+    { id: 'j2', instance: 'session', slug: 'other', phase: 2, runId: 'run-9', purpose: 'session-job', command: 'task verify:local', pid: 5151, at, file: 'b' },
+    { id: 'j3', instance: 'hub', slug: 'site', phase: 1, runId: 'run-h', purpose: 'verify', command: 'npm test', pid: 6161, at, file: 'c' },
+  ];
+  const scheduler = new Scheduler({
+    jobs: { running: () => tokens, acquire: () => ({ ok: false, holders: tokens }), release: () => {} }, instanceId: 'pe-hub',
+  });
+  try {
+    assert.deepEqual(scheduler.seatPids(new Set(['run-1'])), [4242], 'its own run’s session job, never another console’s');
+    assert.deepEqual(scheduler.seatPids(), [], 'no run named: no session job is this console’s');
+  } finally {
+    scheduler.close();
   }
 });

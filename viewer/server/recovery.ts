@@ -116,6 +116,8 @@ export type RecoveryDiagnosis = {
   lint?: { ok: boolean; summary: string } | null;
   /** `git status --porcelain`, already capped by the caller. */
   workingTree?: string[];
+  /** Why the tree could not be read (steady-console phase 7, N-64); the report says so instead of saying nothing. */
+  workingTreeUnreadable?: string;
   /** The phase session's claude id, when one can still be resumed. */
   sessionId?: string | null;
   resumable?: boolean;
@@ -767,6 +769,12 @@ function evidence(facts: RecoveryFacts): Block {
     parts.push('What the phase session said as it stopped:', '', indent(tail(diagnosis.said, 700)), '');
   }
 
+  // Said before anything else about the tree, and never as "clean" (steady-console
+  // phase 7, N-64): a read that was cut or failed observed nothing.
+  if (diagnosis.workingTreeUnreadable) {
+    parts.push(`Working tree \u2014 could not be read: ${oneLine(diagnosis.workingTreeUnreadable, 400)}`, '');
+  }
+
   if (diagnosis.workingTree?.length) {
     parts.push('Uncommitted changes in the working tree:', '',
       ...diagnosis.workingTree.slice(0, 25).map((line) => `  ${oneLine(line, 160)}`), '');
@@ -860,8 +868,12 @@ function discipline(facts: RecoveryFacts): string {
     'and what the board says now. If you could NOT fix it, say that plainly instead — an',
     'honest "still broken, here is why" is worth more than a handoff that claims otherwise.',
     '',
-    `The operator is watching this terminal. If a real decision is open — which of two`,
-    'artefacts is wrong, whether work should be redone — ask here rather than guessing.',
+    'The operator may not be watching this terminal, and this session has no question tool.',
+    'If a real decision is open — which of two artefacts is wrong, whether work should be',
+    'redone — never guess: END YOUR TURN on the question. Its last lines are the question, on',
+    'a line of its own ending in "?", then each choice on a line of its own, lettered A), B) …,',
+    'with "(Recommended)" after the one you recommend. The console puts it on the operator\'s',
+    'Your turn and types the chosen answer back here as your next prompt.',
   ].join('\n');
 }
 

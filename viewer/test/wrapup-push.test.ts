@@ -29,6 +29,7 @@ import { contextWrapupNotice, wrapupCommitStep } from '../server/runner/runner-c
 import { manifestVerdict } from '../server/runner/manifest-verdict.ts';
 import { Runner } from '../server/runner/runner.ts';
 import type { RunState } from '../server/runner/state.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SCRIPT = join(import.meta.dirname, '..', '..', 'scripts', 'phase-outcome.sh');
 const ENV = {
@@ -62,9 +63,9 @@ function stubRepo(branch: string, ahead: number): { dir: string; work: string; o
 test('WP-1 the unpushed count: a pe/ branch past its origin, a branch never pushed, never a trunk', async () => {
   const r = stubRepo('pe/demo', 2);
   try {
-    assert.deepEqual(await unpushedIn([r.work], r.work), [{ repo: '.', branch: 'pe/demo', ahead: 2, tracked: true }]);
+    assert.deepEqual(await unpushedIn([r.work], r.work), [{ repo: '.', branch: 'pe/demo', ahead: 2, tracked: true, head: git(r.work, 'rev-parse', 'HEAD') }]);
     git(r.work, 'checkout', '-qb', 'pe/demo-p3');
-    assert.deepEqual(await unpushedIn([r.work], r.work), [{ repo: '.', branch: 'pe/demo-p3', ahead: 2, tracked: false }]);
+    assert.deepEqual(await unpushedIn([r.work], r.work), [{ repo: '.', branch: 'pe/demo-p3', ahead: 2, tracked: false, head: git(r.work, 'rev-parse', 'HEAD') }]);
     git(r.work, 'checkout', '-q', 'main');
     writeFileSync(join(r.work, 'm.txt'), 'm\n');
     git(r.work, 'add', 'm.txt');
@@ -160,15 +161,16 @@ test('WP-3 where the row refuses, nothing is pushed and the phase names the unpu
     const { runner, state, journal } = runnerOver(r.dir, false);
     await (runner as unknown as NoteUnpushed).noteUnpushed(1, [r.work], r.work, { push: true });
     assert.equal(git(r.origin, 'rev-parse', 'refs/heads/pe/demo'), before, 'nothing was pushed');
-    assert.deepEqual(state.phases['1'].unpushed?.trees, [{ repo: '.', branch: 'pe/demo', ahead: 1, tracked: true }]);
+    const head = git(r.work, 'rev-parse', 'HEAD');
+    assert.deepEqual(state.phases['1'].unpushed?.trees, [{ repo: '.', branch: 'pe/demo', ahead: 1, tracked: true, head }]);
     const named = journal().find((l) => l.event === 'phase.unpushed');
-    assert.deepEqual(named?.data.trees, [{ repo: '.', branch: 'pe/demo', ahead: 1, tracked: true, allowed: false }]);
+    assert.deepEqual(named?.data.trees, [{ repo: '.', branch: 'pe/demo', ahead: 1, tracked: true, allowed: false, head }]);
     assert.equal(journal().filter((l) => l.event === 'phase.wrapup-pushed').length, 0);
     // A person (or a later session) pushes: the next read clears it.
     git(r.work, 'push', '-q', 'origin', 'pe/demo');
     await (runner as unknown as NoteUnpushed).noteUnpushed(1, [r.work], r.work);
     assert.equal(state.phases['1'].unpushed, undefined);
-    assert.deepEqual(journal().filter((l) => l.event === 'phase.unpushed').at(-1)?.data, { trees: [], landed: true });
+    assert.deepEqual(journal().filter((l) => l.event === 'phase.unpushed').at(-1)?.data, { trees: [], landed: true, by: 'read' });
   } finally { r.cleanup(); }
 });
 
@@ -193,15 +195,15 @@ test('WP-5 phase-outcome.sh partial warns, naming each scope tree ahead of its o
       XDG_STATE_HOME: join(r.dir, 'state'), DOCS_ROOT: r.work, PE_SCOPE: 'all',
     };
     delete (env as Record<string, string | undefined>).PE_SESSION_ID;
-    const partial = spawnSync('/bin/bash', [SCRIPT, 'demo', '4', 'partial', '--reason', 'context'], { cwd: r.work, env, encoding: 'utf8' });
+    const partial = spawnSync(vettedBash(), [SCRIPT, 'demo', '4', 'partial', '--reason', 'context'], { cwd: r.work, env, encoding: 'utf8' });
     assert.equal(partial.status, 0);
     assert.match(partial.stderr, /WARNING: unpushed — \. is 3 commit\(s\) ahead of origin\/pe\/demo\. Push it \(git -C .* push origin pe\/demo\)/);
     assert.equal(JSON.parse(readFileSync(env.PE_OUTCOME_FILE, 'utf8')).status, 'partial', 'the declaration is unchanged');
-    const complete = spawnSync('/bin/bash', [SCRIPT, 'demo', '4', 'complete'], { cwd: r.work, env, encoding: 'utf8' });
+    const complete = spawnSync(vettedBash(), [SCRIPT, 'demo', '4', 'complete'], { cwd: r.work, env, encoding: 'utf8' });
     assert.equal(complete.status, 0);
     assert.doesNotMatch(complete.stderr, /unpushed/);
     git(r.work, 'push', '-q', 'origin', 'pe/demo');
-    const pushed = spawnSync('/bin/bash', [SCRIPT, 'demo', '4', 'partial', '--reason', 'context'], { cwd: r.work, env, encoding: 'utf8' });
+    const pushed = spawnSync(vettedBash(), [SCRIPT, 'demo', '4', 'partial', '--reason', 'context'], { cwd: r.work, env, encoding: 'utf8' });
     assert.doesNotMatch(pushed.stderr, /unpushed/, 'nothing ahead, nothing said');
   } finally { r.cleanup(); }
 });
@@ -221,9 +223,57 @@ test('WP-7 a phase’s unpushed work is a heads-up on Your turn until a push lan
       4: { status: 'done' },
     },
   } as unknown as RunState;
-  assert.deepEqual(unpushedHeadsUp(state), [{
-    slug: 'demo', id: 'unpushed-p3',
-    what: 'Phase 3 left unpushed work in its checkout: 2 commits on pe/demo in phased-execution — not on origin until a push lands',
-  }]);
+  const [up, ...rest] = unpushedHeadsUp(state);
+  assert.equal(rest.length, 0);
+  assert.equal(up?.slug, 'demo');
+  assert.match(String(up?.id), /^unpushed-[0-9a-f]{12}$/, 'one per run and repository (steady-console phase 25, #562)');
+  assert.equal(up?.what, '2 commits on pe/demo in phased-execution are not on origin — Phase 3 read them unpushed; this goes when a push lands');
   assert.deepEqual(unpushedHeadsUp(null), []);
+});
+
+type Reread = { rereadUnpushed(opts?: { except?: number }): Promise<void> };
+
+test('WP-25a (steady-console phase 25, #562) — a LATER phase\'s push that carries an earlier record\'s head clears it in the same pass', async () => {
+  const r = stubRepo('pe/demo', 1);
+  try {
+    mkdirSync(join(r.dir, 'scripts'), { recursive: true });
+    const { runner, state, journal } = runnerOver(r.dir, true);
+    (state.phases as Record<string, unknown>)['2'] = { status: 'running' };
+    await (runner as unknown as NoteUnpushed).noteUnpushed(1, [r.work], r.work);
+    const first = state.phases['1'].unpushed?.trees[0];
+    assert.equal(first?.head, git(r.work, 'rev-parse', 'HEAD'), 'the record carries its head');
+    // Phase 2 commits on the same branch and its wrap-up pushes: origin now holds phase 1's head too.
+    writeFileSync(join(r.work, 'p2.txt'), 'p2\n');
+    git(r.work, 'add', 'p2.txt');
+    git(r.work, 'commit', '-qm', 'phase 2');
+    const pins = new Map([[r.work, (await originPin(r.work))!]]);
+    await (runner as unknown as NoteUnpushed).noteUnpushed(2, [r.work], r.work, { push: true, origins: pins });
+    assert.equal(state.phases['2'].unpushed, undefined, 'phase 2 pushed its own');
+    assert.equal(state.phases['1'].unpushed, undefined, 'and phase 1\'s record went in the same pass');
+    const landed = journal().filter((l) => l.event === 'phase.unpushed' && l.phase === 1).at(-1);
+    assert.deepEqual(landed?.data, { trees: [], landed: true, by: 'ancestor', cleared: [{ repo: '.', branch: 'pe/demo', by: 'ancestor' }] });
+    // Nothing on origin carries a head no push made: a record whose head is not there stays.
+    state.phases['1'].unpushed = { at: new Date().toISOString(), root: r.work, trees: [{ repo: '.', branch: 'pe/demo', ahead: 1, tracked: true, head: 'f'.repeat(40) }] };
+    await (runner as unknown as Reread).rereadUnpushed();
+    assert.equal(state.phases['1'].unpushed?.trees.length, 1, 'a head git cannot place stays');
+  } finally { r.cleanup(); }
+});
+
+test('WP-25b (steady-console phase 25, #562) — a settled run whose worktree is gone keeps no unpushed record; a live one keeps it', async () => {
+  const r = stubRepo('pe/demo', 2);
+  try {
+    mkdirSync(join(r.dir, 'scripts'), { recursive: true });
+    const { runner, state, journal } = runnerOver(r.dir, false);
+    await (runner as unknown as NoteUnpushed).noteUnpushed(1, [r.work], r.work);
+    assert.equal(state.phases['1'].unpushed?.trees[0]?.ahead, 2);
+    rmSync(r.work, { recursive: true, force: true });
+    await (runner as unknown as Reread).rereadUnpushed();
+    assert.equal(state.phases['1'].unpushed?.trees.length, 1, 'a running run\'s missing tree is unread, never an answer');
+    (state as { status: string }).status = 'finished';
+    await (runner as unknown as Reread).rereadUnpushed();
+    assert.equal(state.phases['1'].unpushed, undefined, 'settled, its tree gone: nothing holds the work');
+    const landed = journal().filter((l) => l.event === 'phase.unpushed').at(-1);
+    assert.equal(landed?.data.by, 'worktree-gone');
+    assert.equal(landed?.data.landed, true);
+  } finally { r.cleanup(); }
 });

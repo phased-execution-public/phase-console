@@ -347,6 +347,100 @@ PLAN
   refute_contains "$output" "F34"
 }
 
+# F53 `repos-root-path` (steady-console phase 8, #432): a Repos token that is a
+# PATH inside the superproject's root repository (`docs`, `docs/plans`,
+# `scripts`) reaches the root: the phase queues behind every live session
+# editing under that path, and its handoff, INDEX, lock and memory writes need
+# no token at all (#88). Advisory, open phases only, and only in a superproject.
+_root_path_plan() {
+  local slug="$1"
+  scrub_pe_env
+  export DOCS_ROOT="$BATS_TEST_TMPDIR/work"
+  mkdir -p "$DOCS_ROOT/docs/plans" "$DOCS_ROOT/docs/handoffs/$slug" "$DOCS_ROOT/web/src" "$DOCS_ROOT/api" "$DOCS_ROOT/scripts"
+  cat > "$DOCS_ROOT/docs/plans/$slug.md" <<PLAN
+---
+slug: $slug
+created: 2026-12-07
+status: active
+phases: 7
+handoffs: docs/handoffs/$slug/
+memory: project_$slug
+---
+
+# Root path test plan
+
+## Phase graph
+
+| Phase | Title | Depends on | Parallel-safe with | Repos | Exit criteria |
+|------:|-------|-----------|--------------------|-------|---------------|
+| 1 | Alpha | — | — | docs | builds |
+| 2 | Beta  | 1 | — | work, docs | builds |
+| 3 | Gamma | 1 | — | web, docs/plans | builds |
+| 4 | Delta | 1 | — | scripts | builds |
+| 5 | Eps   | 1 | — | all | builds |
+| 6 | Zeta  | 1 | — | web, web/src, api | builds |
+| 7 | Eta   | 1 | — | work, nowhere | builds |
+
+## Phases
+
+### Phase 1 — Alpha
+- **Verification:**
+  - \`true\`
+
+### Phase 2 — Beta
+- **Verification:**
+  - \`true\`
+
+### Phase 3 — Gamma
+- **Verification:**
+  - \`true\`
+
+### Phase 4 — Delta
+- **Verification:**
+  - \`true\`
+
+### Phase 5 — Eps
+- **Verification:**
+  - \`true\`
+
+### Phase 6 — Zeta
+- **Verification:**
+  - \`true\`
+
+### Phase 7 — Eta
+- **Verification:**
+  - \`true\`
+PLAN
+  write_handoff "$slug" 1 alpha complete
+}
+
+@test "F53: a Repos token that is a path inside the root repository is named in an open phase, and the lint still passes" {
+  _root_path_plan rootpaths
+  printf '[submodule "web"]\n\tpath = web\n\turl = ../web\n[submodule "api"]\n\tpath = api\n\turl = ../api\n' > "$DOCS_ROOT/.gitmodules"
+  run pg rootpaths --lint
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "LINT OK"
+  assert_contains "$output" "F53 phase 2: repos-root-path"
+  assert_contains "$output" 'names `docs`, a path inside the root repository'
+  assert_contains "$output" "F53 phase 3: repos-root-path"
+  assert_contains "$output" 'names `docs/plans`'
+  assert_contains "$output" "F53 phase 4: repos-root-path"
+  assert_contains "$output" 'names `scripts`'
+  # A done phase (1), `all` (5), a submodule and a path inside one (6), and the
+  # root's own name beside a token naming nothing on disk (7, F51's) are silent.
+  refute_contains "$output" "F53 phase 1"
+  refute_contains "$output" "F53 phase 5"
+  refute_contains "$output" "F53 phase 6"
+  refute_contains "$output" "F53 phase 7"
+}
+
+@test "F53: silent outside a superproject — a plain repository's paths are its only tree" {
+  _root_path_plan plainpaths
+  run pg plainpaths --lint
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "F53"
+}
+
 # F35 `checkout-inert` (control-tower phase 90, #154): the console acts on one
 # `Checkout:` meaning — the default branch, board detached at the trunk — and
 # carries every other value verbatim, acting on nothing. Advisory.
@@ -519,4 +613,121 @@ errand_handoff() {
   refute_contains "$output" "e-2-words.md"
   refute_contains "$output" "$key"
   assert_contains "$output" "VALIDATE OK"
+}
+
+# ---- a dead engine sub-call is not a verdict (steady-console phase 2, #474) ----
+#
+# `validate.sh` asks the plan graph for each handoff's dependencies. The read's
+# own status was thrown away (`2>/dev/null … || true`), so a `--deps` call that
+# DIED — #509's exit 139, not a byte said — read as "no dependencies", and every
+# handoff that has one became a disagreement: VALIDATE FAIL over a plan nothing
+# was wrong with. And the phase index the engine reads every section through
+# swallowed its awk's failure the same way, answering from an empty index.
+
+# The scoped plan with phase 2's handoff written: it depends on phase 1.
+deps_plan() {
+  setup_docs scoped scoped
+  write_handoff scoped 2 api complete
+  f="$DOCS_ROOT/docs/handoffs/scoped/phase-02-api.md"
+  sed 's/^status: complete$/status: complete\
+depends_on: [1]/' "$f" > "$f.new" && mv "$f.new" "$f"
+  printf '\n## What this phase did\nShipped what the phase set out to.\n\n## Start next phase(s)\nnothing.\n' >> "$f"
+}
+
+@test "the scoped plan's handoff validates while the engine lives" {
+  deps_plan
+  run pe_validate scoped
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "VALIDATE OK"
+}
+
+@test "a --deps read that dies is VALIDATE UNRUN, exit 70 — never VALIDATE FAIL" {
+  deps_plan
+  PE_LINT_FAULT=crash:--deps run pe_validate scoped
+  [ "$status" -eq 70 ]
+  assert_contains "$output" "VALIDATE UNRUN: the engine could not read the plan graph for phase 2 (exit 139)"
+  refute_contains "$output" "VALIDATE FAIL"
+  refute_contains "$output" "disagrees with plan graph"
+}
+
+@test "a --deps read that dies ONCE is read again, and the plan validates" {
+  deps_plan
+  PE_LINT_FAULT=crash:--deps PE_LINT_FAULT_ONCE="$BATS_TEST_TMPDIR/fired" run pe_validate scoped
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "VALIDATE OK"
+  [ -e "$BATS_TEST_TMPDIR/fired" ]
+}
+
+@test "a real disagreement survives the second read" {
+  deps_plan
+  f="$DOCS_ROOT/docs/handoffs/scoped/phase-02-api.md"
+  sed 's/^depends_on: \[1\]$/depends_on: [3]/' "$f" > "$f.new" && mv "$f.new" "$f"
+  run pe_validate scoped
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "depends_on [3] disagrees with plan graph [1]"
+}
+
+# ---- one phase's handoff, alone (steady-console phase 4, #496) ----
+#
+# `validate.sh <slug> --phase N` runs the F10 checks over phase N's handoff
+# files alone, and no structural lint: what the Stop hook holds a finishing
+# session on, and what the console reads when the plan's own lint masks a
+# phase's handoff. Another phase's broken handoff never answers for this one.
+
+@test "--phase N is red on N's own missing boot section, and names it" {
+  setup_docs linear linear
+  write_handoff linear 1 alpha complete
+  run pe_validate linear --phase 1
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "phase-01-alpha.md: missing the '▶ Start next phase(s)' boot section"
+  assert_contains "$output" "VALIDATE FAIL: linear phase 1 — 1 handoff problem(s)"
+  run pe_validate linear --phase 01
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "VALIDATE FAIL: linear phase 1 — 1 handoff problem(s)"
+}
+
+@test "--phase N is green while only another phase's handoff is broken" {
+  setup_docs linear linear
+  write_handoff linear 1 alpha complete
+  printf '\n## Start next phase(s)\nnothing.\n' >> "$DOCS_ROOT/docs/handoffs/linear/phase-01-alpha.md"
+  write_handoff linear 2 beta in-progress
+  run pe_validate linear --phase 1
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "VALIDATE OK: linear phase 1"
+  refute_contains "$output" "phase-02-beta.md"
+  # …while the plan's own read still names phase 2's.
+  run pe_validate linear
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "phase-02-beta.md: missing the '▶ Start next phase(s)' boot section"
+}
+
+@test "--phase N: a phase with no handoff yet is OK, and the plan's structural lint is not run" {
+  setup_docs bad-undefined-dep missingdep
+  run pe_validate missingdep --phase 1
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "VALIDATE OK: missingdep phase 1"
+  refute_contains "$output" "undefined"
+}
+
+@test "--phase N: a --deps read that dies is VALIDATE UNRUN, exit 70" {
+  deps_plan
+  PE_LINT_FAULT=crash:--deps run pe_validate scoped --phase 2
+  [ "$status" -eq 70 ]
+  assert_contains "$output" "VALIDATE UNRUN: the engine could not read the plan graph for phase 2 (exit 139)"
+  refute_contains "$output" "VALIDATE FAIL"
+  run pe_validate scoped --phase 2
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "VALIDATE OK: scoped phase 2"
+}
+
+@test "--phase takes a phase number, and an unknown argument is a usage error" {
+  setup_docs linear linear
+  run pe_validate linear --phase
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "--phase takes a phase number"
+  run pe_validate linear --phase x1
+  [ "$status" -eq 2 ]
+  run pe_validate linear --lint
+  [ "$status" -eq 2 ]
+  assert_contains "$output" "unknown argument: --lint"
 }

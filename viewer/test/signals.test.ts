@@ -314,3 +314,37 @@ test('the shipped ladder probes the group through pid.ts — the one place that 
   assert.match(src, /import \{[^}]*\bgroupState\b[^}]*\} from '\.\.\/pid\.ts'/, 'the group probe is pid.ts\'s, not a second kill(0)');
   assert.match(read('pid.ts'), /export function groupState\(/);
 });
+
+test('killLadder `also` (#480): every extra process group gets every rung beside the pid\'s own, and counts as alive', async () => {
+  // A cut line's dev server that called `setsid` sits in a group of its own:
+  // a ladder that signalled only the line's group left it on its port.
+  const r = recorder();
+  let serverUp = true;
+  const how = await killLadder(70, {
+    signal: r.signal,
+    interrupt: false,
+    also: [71, 70, 1, 0, 71],          // duplicates, the pid itself, init and 0 are never signalled twice or at all
+    alive: (pid) => pid === 71 && serverUp, // the leader is gone; only the other group lives
+    sleep: async () => { if (r.sent.some((s) => s.pid === 71 && s.signal === 'SIGKILL')) serverUp = false; },
+  });
+  assert.deepEqual(r.sent.map((s) => `${s.pid}:${s.signal}`),
+    ['70:SIGCONT', '71:SIGCONT', '70:SIGTERM', '71:SIGTERM', '70:SIGKILL', '71:SIGKILL'],
+    'the other group is woken, asked and killed with the leader\'s — a live other group keeps the ladder climbing');
+  assert.equal(how, 'killed');
+});
+
+test('killLadder `also` (#480): an interrupt rung reaches the other groups too, and a ladder whose groups are all gone signals nobody', async () => {
+  const r = recorder();
+  let gone = false;
+  const how = await killLadder(80, {
+    signal: r.signal, interruptSignal: r.signal, also: [81],
+    alive: () => !gone,
+    sleep: async () => { if (r.sent.some((s) => s.signal === 'SIGINT')) gone = true; },
+  });
+  assert.deepEqual(r.sent.map((s) => `${s.pid}:${s.signal}`), ['80:SIGCONT', '81:SIGCONT', '80:SIGINT', '81:SIGINT']);
+  assert.equal(how, 'interrupted');
+
+  const quiet = recorder();
+  assert.equal(await killLadder(82, { signal: quiet.signal, also: [83], alive: () => false, sleep: noSleep }), 'gone');
+  assert.deepEqual(quiet.sent, [], 'nothing left in any group');
+});

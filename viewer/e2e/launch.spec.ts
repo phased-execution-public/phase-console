@@ -16,7 +16,10 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 
 import { passThrough } from './lib/fetch.ts';
 import { still } from './lib/probes.ts';
+import { releaseRoutesAfterEach } from './lib/routes.ts';
 import { fixture, shotPath, visit } from './lib/shots.ts';
+
+releaseRoutesAfterEach();
 
 const PHONE = 'phone-360';
 

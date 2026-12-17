@@ -65,7 +65,7 @@ const rung = (over: Partial<RungRecord> = {}): RungRecord => ({
  * ------------------------------------------------------------------ */
 
 test('LR-1: the cause vocabulary is three words, owned by the shared model and re-exported by identity', () => {
-  assert.deepEqual([...RUNG_FAILURE_CAUSES], ['merit', 'environment', 'never-ran']);
+  assert.deepEqual([...RUNG_FAILURE_CAUSES], ['merit', 'environment', 'never-ran', 'guard']);
   assert.equal(ladder.RUNG_FAILURE_CAUSES, RUNG_FAILURE_CAUSES, 'the server reads the owner, not a copy');
 });
 
@@ -245,10 +245,19 @@ function stubAccounts(svc: InstanceType<typeof Service>, now: { usable: { unusab
  * and the errand has stood since 10:55. The shape an older build wrote: the
  * rung carries no cause.
  */
-function wallRun(root: string): RunState {
+function wallRun(root: string, shape: 'parked' | 'halted' = 'parked'): RunState {
   const state = newRun({ slug: 'alpha', root, autoRecover: true });
-  state.status = 'halted';
-  state.halt = { at: '2026-09-21T10:52:00.000Z', reason: 'the API refused the run\'s credential', phase: 2, kind: 'credential-refused' };
+  // Since steady-console phase 5 (N-1) a run HALTED credential-refused is a
+  // person's press and the healer stands down on it (`halted`); #36's
+  // dissolve-and-climb is held on a run PARKED behind the wall (`parked`).
+  if (shape === 'halted') {
+    state.status = 'halted';
+    state.halt = { at: '2026-09-21T10:52:00.000Z', reason: 'the API refused the run\'s credential', phase: 2, kind: 'credential-refused' };
+  } else {
+    state.status = 'parked';
+    state.stoppedBy = 'system';
+    state.halt = { at: '2026-09-21T10:52:00.000Z', reason: 'nothing left to run on its own — phase 2 is parked (the API refused the credential)', phase: 2 };
+  }
   state.phases['1'] = { ...phaseRecord(state, 1), status: 'done' } as never;
   const record = phaseRecord(state, 2);
   record.status = 'parked';
@@ -307,6 +316,30 @@ test('LR-4: the errand stands while nothing is usable, dissolves once an account
     const slot = loadRun(root, 'alpha', run.id, null)!.recoveries!['2']!;
     assert.ok(slot.rungs!.some((r) => r.forgiven?.by === 'accounts-changed'),
       'the rung the outage defeated is forgiven, and says who forgave it');
+  } finally { cleanup(); }
+});
+
+test('LR-4 (N-1): a run HALTED credential-refused keeps its errand through an accounts change — the healer stands down; nothing is retracted, switched or started', async () => {
+  const { root, cleanup } = scratch();
+  try {
+    const svc = service(root);
+    const drive = stubDrive(svc);
+    stubAccounts(svc, { usable: { unusable: 1, total: 2 }, pick: 'backup', own: false });
+    const run = wallRun(root, 'halted');
+    for (let pass = 0; pass < 3; pass++) {
+      const out = await svc.maybeAutoRecover('alpha', { trigger: 'change' });
+      assert.equal(out.launched, false);
+      assert.match(out.reason ?? '', /credential-refused halt is lifted by a person's press/);
+    }
+    const after = loadRun(root, 'alpha', run.id, null)!;
+    assert.ok(after.recoveries!['2']!.errand, 'the wall\'s errand is the one ask, and it stands');
+    assert.equal(after.halt?.kind, 'credential-refused');
+    assert.equal(journalled(root, run.id, 'phase.errand-cleared').length, 0);
+    assert.deepEqual(drive.switched, []);
+    assert.equal(drive.started.length, 0);
+    const refused = journalled(root, run.id, 'run.heal-refused');
+    assert.equal(refused.length, 1, 'once per halt');
+    assert.equal(refused[0].kind, 'credential-refused');
   } finally { cleanup(); }
 });
 

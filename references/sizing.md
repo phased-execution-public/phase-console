@@ -91,12 +91,12 @@ the late-window quality rot zone — is 3 × its budget. What a session's contex
 the measured model in [The session model](#the-session-model-a-floor-paid-once-plus-a-slope), never
 from a multiple of its weight: every session pays a floor before its weight counts at all.
 
-| Model | Max window | Max output | $ in / out per MTok (as of 2026-07) | Session budget preset (weight) | Use for |
+| Model | Max window | Max output | $ in / out per MTok (as of 2026-12-17) | Session budget preset (weight) | Use for |
 |---|---|---|---|---|---|
-| Opus 5.5 / 5 / 4.8 | 1M | 128K | 5 / 25 | **~200K** (its target, 60% of the window, is 600K of context) | the default execution model (Opus 5.5 is the latest: `opus` → `claude-opus-5-5`); hard reasoning / architecture |
-| Fable 5 | 1M | 128K | 10 / 50 | **~200K** | planning (Mode 1) + the most demanding long-horizon phases; priciest |
-| Sonnet 5 / 4.6 | 1M | 64K | 2 / 10 intro (→3 / 15) · 4.6: 3 / 15 | **~200K** | balanced execution / implementation phases |
-| Haiku 4.5 | **200K** | 64K | 1 / 5 | **~40K** | subagents and side work — on a 200K window the shipped floor alone passes the target, so a phase session does not fit |
+| Opus 5.5 / 5 / 4.8 | 1M | 128K | 5.5: 4 / 20 · 5, 4.8: 5 / 25 | **~200K** (its target, 60% of the window, is 600K of context) | the default execution model (Opus 5.5 is the latest: `opus` → `claude-opus-5-5`); hard reasoning / architecture |
+| Fable 5.2 / 5.1 / 5 | 1M | 128K | 5.2: 8 / 40 · 5.1, 5: 10 / 50 | **~200K** | planning (Mode 1) + the most demanding long-horizon phases (`fable` → `claude-fable-5-2`); priciest |
+| Sonnet 5.5 / 5 / 4.6 | 1M | 128K | 2 / 10 · 4.6: 3 / 15 | **~200K** | balanced execution / implementation phases (`sonnet` → `claude-sonnet-5-5`) |
+| Haiku 5.5 / 4.5 | 1M (5.5) · 200K (4.5) | 128K (5.5) · 64K (4.5) | 5.5: 0.10 / 0.50 · 4.5: 1 / 5 | **~40K** | subagents and side work — the ~40K budget is the class's, kept even now that `haiku` resolves to a 1M model (steady-console phase 33; a later plan re-measures the class) |
 
 > **Tokenizer caveat.** Opus 4.7+, Fable 5, and Sonnet 5 tokenize ~30% denser text into ~30% *more*
 > tokens than older models — don't reuse working-set counts measured on pre-4.7 models; the S/M/L bands

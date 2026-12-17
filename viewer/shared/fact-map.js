@@ -39,7 +39,7 @@
  * `HALT_KIND_SITUATION` is total over `HALT_KINDS` because a halt kind with no
  * situation is a stop nothing can classify, and the classifier's fallback for
  * one is `unknown` — which reads to a person as "the console has no idea",
- * from a console that has a thirty-two-word table saying exactly what happened.
+ * from a console that has a thirty-three-word table saying exactly what happened.
  *
  * `inboxKind: null` is a real answer and means **raise nothing**: `superseded`
  * and `work-in-progress` are the board and a live session doing their jobs.
@@ -76,6 +76,17 @@ export const SITUATION_FACTS = Object.freeze({
   'qa-failed': Object.freeze({ inboxKind: 'qa', pushCategory: 'qa' }),
   /** A verdict nothing dispatches by itself, holding every dependent for ever. */
   'qa-pending': Object.freeze({ inboxKind: 'qa', pushCategory: 'qa' }),
+
+  /**
+   * The login the run is bound to now answers somebody else (steady-console
+   * phase 5, N-1): the park's own errand — continue on the new login, or move
+   * — and its halt's push, once. Nothing climbs it.
+   */
+  'identity-changed': Object.freeze({
+    inboxKind: 'errand',
+    pushCategory: 'halted',
+    haltKind: 'identity-changed',
+  }),
 
   /** Somebody else's session is working the phase right now. Time settles it. */
   'foreign-live': Object.freeze({ inboxKind: null, pushCategory: null, waitKind: 'lock' }),
@@ -257,6 +268,12 @@ export const HALT_KIND_SITUATION = Object.freeze({
    */
   'verify-timeout': 'unknown',
   /**
+   * A §Verification command a person cancelled while it ran (steady-console
+   * phase 18, #476): not red, nothing to climb — `unknown` hands it back to
+   * a person, whose Re-check runs it again.
+   */
+  'verify-cancelled': 'unknown',
+  /**
    * A git configuration a session planted in its tree (one-pool phase 2,
    * #272): `unknown`'s empty rung list hands it to a person at once — no
    * session goes back into a tree the console will not run git in.
@@ -295,8 +312,8 @@ export const HALT_KIND_SITUATION = Object.freeze({
   'operator-stop': 'superseded',
   /** The run's own credential refused — a wall, and the classifier's `auth` sub-kind names it. */
   'credential-refused': 'resource-wall',
-  /** The run's account answers another identity now (control-tower phase 91): the same resource, a person's choice. */
-  'identity-changed': 'resource-wall',
+  /** The run's account answers another identity now (control-tower phase 91): a person's choice, its own situation since steady-console phase 5. */
+  'identity-changed': 'identity-changed',
   /**
    * The run's own checkout refused (control-tower phase 90). No rung the
    * ladder knows repairs a checkout — the errand's Repair checkout press or
@@ -406,4 +423,7 @@ export const INBOX_KIND_SOURCE = Object.freeze({
   // A person's turn (control-tower phase 41) is read straight off the
   // human-step ledger — the step is its own fact, and no situation raises it.
   'human-step': 'independent',
+  // An account the breaker retired or quarantined (steady-console phase 27, #546) is read off
+  // the account's own view — no situation raises it.
+  account: 'independent',
 });

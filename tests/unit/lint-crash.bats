@@ -79,3 +79,32 @@ load ../helpers/test_helper
   [ "$status" -eq 0 ]
   assert_contains "$output" "VALIDATE OK: lfs"
 }
+
+# ---- the engine-death fault seam (steady-console phase 2, #474) ----
+#
+# #509's death — exit 139, not a byte said — cannot be provoked on demand, so
+# the engine carries a seam for it as it does for the allocator's:
+# `PE_LINT_FAULT=crash:<mode>` kills one mode, `PE_LINT_FAULT=index` kills the
+# phase-index awk every mode reads its sections through, and
+# `PE_LINT_FAULT_ONCE=<file>` fires either once. `validate.sh`'s half is in
+# validate.bats.
+
+@test "a phase index whose awk dies exits 70 naming the read — never an empty index" {
+  setup_docs scoped scoped
+  PE_LINT_FAULT=index run pg scoped --deps 2
+  [ "$status" -eq 70 ]
+  assert_contains "$output" "could not read the phase index"
+  PE_LINT_FAULT=index run pe_validate scoped
+  [ "$status" -eq 70 ]
+  refute_contains "$output" "VALIDATE OK"
+  refute_contains "$output" "VALIDATE FAIL"
+}
+
+@test "crash:<mode> kills that mode alone, having printed nothing" {
+  setup_docs scoped scoped
+  PE_LINT_FAULT=crash:--deps run pg scoped --deps 2
+  [ "$status" -eq 139 ]
+  [ -z "$output" ]
+  PE_LINT_FAULT=crash:--deps run pg scoped --gated 2
+  [ "$status" -eq 0 ]
+}

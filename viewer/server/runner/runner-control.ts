@@ -17,7 +17,7 @@ import { basename, join, relative, resolve } from 'node:path';
 import { log } from '../log.ts';
 import { onShutdown, offShutdown } from '../lifecycle.ts';
 import type { ConnectivityProbe } from '../connectivity-probe.ts';
-import { run as engineRun, readMemoryBlock, readGateStatus, readLint, readText, type Board } from '../engine.ts';
+import { boardUnreadWhy, boardWordOf, run as engineRun, describeUnreadable, readBootPrompt, readMemoryBlock, readGateStatus, readLint, readText, type Board, type Unreadable } from '../engine.ts';
 import { mcpDirective, skillDirective } from '../skills.ts';
 import { FOLLOW_UP_RUNG, FOLLOW_UP_SITUATION, MAX_FOLLOW_UP_BYTES } from '../review.ts';
 import {
@@ -34,8 +34,11 @@ import {
  * gone — or, with `policy`, there and not worth resuming (the gate's `fresh`).
  */
 type ResumeLost = { lost: string; policy?: ResumePolicy };
+/** A resume that parked (or refused) on the phase's MCP servers before it spawned (steady-console phase 10, #575). */
+type ResumeParked = { parked: string };
 import { continueMcpParkedRecord, DEFAULT_MCP_REQUIRE_TIMEOUT_MS, type McpContinueResult } from './mcp-park.ts';
-import { markFor, spawnClaude, type SpawnFn, type SpawnHandle, type StreamEvent } from './spawn.ts';
+import { mcpTurnInput } from '../turn/index.ts';
+import { laneSessionName, markFor, spawnClaude, type SpawnFn, type SpawnHandle, type StreamEvent } from './spawn.ts';
 import { killLadder, stopWhereItStands, wake } from './signals.ts';
 import { capsFor, consoleEnded, type SessionCaps } from './session-record.ts';
 import {
@@ -65,30 +68,31 @@ import { closeQueueEpisode, foldRunBlocked, noteQueueHead, openQueueEpisode, sen
 import { branchHoldNow, readHolds, TREE_POLL_MS, type BranchHoldView, type TreeHold } from './tree-state.ts';
 import { resumePolicy, type ResumePolicy } from './usage.ts';
 import {
-  clockOf, ENGINE_BUSY_BACKOFF_MS, inputCloseWords, reboardResumeBrief, resumePolicyInstruction, resumePolicyWhy, sessionLostInstruction,
+  clockOf, ENGINE_BUSY_BACKOFF_MS, inputCloseWords, LOCK_MIRROR_ENV, reboardResumeBrief, resumePolicyInstruction, resumePolicyWhy, sessionLostInstruction,
 } from './runner-core.ts';
 import type { RungRecord } from './state.ts';
 import { wallOfHookDenial, withWall, type RecordedWall } from '../permissions/walls.ts';
-import { accountPool, applyErrandAnswer, applyVerifyWaiver, type VerifyWaiver, identityChangeWords, identityEcho, keepAccountInPool, launcherAlive, manifestEcho, rankInPool, type ErrandAnswer } from './state.ts';
+import { accountPool, applyErrandAnswer, applyVerifyWaiver, removeVerifyWaiver, type VerifyWaiver, identityChangeWords, identityEcho, keepAccountInPool, KEEPER_STATUSES, LANE_UNKEPT_EVENT, laneUnkeptData, launcherAlive, manifestEcho, rankInPool, type ErrandAnswer } from './state.ts';
 import {
   childrenOf, consoleRunsDir, endLockWait, loadRun, newRun, orphanAdvice, phaseRecord, procIdentity, retirePhaseHalt, retireSettledErrands, runDir, saveRun, pidAlive, pidHoldsWork, IN_FLIGHT, SETTLED,
   setPhaseState, setRunState,
-  PHASE_IN_FLIGHT, reconcileRecordsAgainstBoard, resetStreak, streakPhases, clearBudgetHold, mcpReasonText, resetForRetry, consoleStoppedNote,
-  settleInFlightRecords,
+  PHASE_IN_FLIGHT, reconcileRecordsAgainstBoard, resetStreak, streakPhases, streakSpent, clearBudgetHold, mcpReasonText, resetForRetry, consoleStoppedNote,
+  settleInFlightRecords, owesVerification, restoreUnspentProof,
   type Autonomy, type BoardingBrief, type BoardingHint, type ChildRef, type EndedBy, type Errand, type HaltKind,
   type McpDegradation, type RunArtefact, type McpPolicy,
   type OnLimitPolicy, type PhaseOptions, type PhaseRecord, type PreflightWarning,
   type RetryOverride,
   type RunState, type PhaseStatus, type RunStatus, type VerifySummary, clearWatchBookkeeping, isSessionGone,
-  chargeDeclaration, consumeDeclaration, prepareReboard, syncWaitClock, retireSpentBudget, DECLARATION_REFUSED_EVENT,
+  chargeDeclaration, consoleAskedDeclaration, consumeDeclaration, prepareReboard, syncWaitClock, retireSpentBudget, DECLARATION_REFUSED_EVENT, DECLARATION_UNCOUNTED_EVENT,
   type Actor, type FailureRoot,
 } from './state.ts';
 import { asActor, isPersonsAct, stoppedByOf, unattributedActor, type StartActor } from '../actor.ts';
+import { ANSWERED_PARK_KINDS, PRESS_ONLY_HALT_KINDS } from '../../shared/recovery-model.js';
 import { consumeOutcome, outcomeFileFor, readOutcome, type PhaseOutcome, needsOf } from './outcome.ts';
 import {
   applyQueueControl, entryControlOf, laneMarkRefusal, QUEUE_REORDERED_EVENT, type PhaseQueueVerb, type QueueControlOptions,
 } from './queue-control.ts';
-import { DEFAULT_SCHEDULING_POLICY, schedulingPolicy, type SchedulingPolicy } from '../../shared/orchestration-model.js';
+import { DEFAULT_SCHEDULING_POLICY, schedulingPolicy, withdrawnRefusal, type SchedulingPolicy } from '../../shared/orchestration-model.js';
 import {
   AdmissionAborted, AdmissionCapped, AdmissionSerial, AdmissionWithdrawn, LEARNED_WALL_BUCKET, SCHEDULE_HOLDER, autopilotOwner, holderClass,
   holdersKey, isCappableBlocker, isOwnLiveLane,
@@ -96,7 +100,7 @@ import {
 } from './scheduler.ts';
 import type { LeaveReason, LeaveResult, SwitchCandidates } from '../accounts/index.ts';
 import type { PortResult } from '../accounts/transcripts.ts';
-import { formatScope, SHARED_CHECKOUT_TOKEN } from '../../shared/scope.js';
+import { formatScope, scopesIntersect, SHARED_CHECKOUT_TOKEN } from '../../shared/scope.js';
 import { ISOLATED, SETTLE_PUSHES, settleOf } from '../../shared/worktree-model.js';
 import { Journal } from './journal.ts';
 import { type ReplayLimit, Transcript } from './transcript.ts';
@@ -109,7 +113,7 @@ import {
 import { loadsKey, type SessionLoads } from './loads.ts';
 import { dropMcpConfigsFor } from '../mcp/config.ts';
 import {
-  CLOSEOUT_MAX_TURNS, DEFAULT_BUDGET_RAISE_PCT, LADDER_STATES, declarationCooldownFor, declaredClock, ladderClassifies, RECOVER_MAX_PER_PHASE, REPAIR_MAX_TURNS, LEASE_REFRESH_MS, LIMIT_ACTION_COOLDOWN_MS, LIMIT_RETRY_BURST, LIMIT_RETRY_WINDOW_MS, LIVENESS_GIT_EVERY_MS, LIVENESS_TICK_MS, LOCK_BACKOFF_MAX_MS, LOCK_CAP_PARK_NOTE, LOCK_WAIT_CAP_MS, QUEUE_SEEN_PERSIST_MS, MAX_ATTEMPTS, MAX_INJECT_KEYS, MAX_OPEN_ASKS, MCP_AUTH_PARK_NOTE, MCP_PARK_NOTE, SHUTDOWN_LADDER_MS, SIGTERM_GRACE_MS, TEARDOWN_SETTLES, VERIFICATION_PARK_NOTE, VERIFY_ANSWER_MS, VERIFY_TIMEOUT_MS, DEFAULT_WAIT_BUDGET_MS, WAIT_DEFAULT_MS, WAIT_MAX_PER_PHASE, applyRungCaps, applySettings, authRefusal, briefForRung, closeoutPrompt, condenseSaid, escalateModel, fixVerificationInstruction, frameQuestion, frameRelayNotice, frameSteer, prBlockText, preflight, reasonOf, settingsBefore, settingsOverridden, settingsSnapshot, survivingChildren, unattendedDirective, waitResumePrompt, wakeSignal, type AskResult, type Lane, type McpResolution, type ReboardRequest, type RecoverMode, type RecoverOptions, type RunSettingsPatch, type RunnerDeps, type RunnerEvent, type StartOptions, type ResumeVerdict, type VettedResume,
+  CLOSEOUT_MAX_TURNS, DEFAULT_BUDGET_RAISE_PCT, LADDER_STATES, declarationCooldownFor, declaredClock, ladderClassifies, RECOVER_MAX_PER_PHASE, REPAIR_MAX_TURNS, LEASE_REFRESH_MS, LIMIT_ACTION_COOLDOWN_MS, LIMIT_RETRY_BURST, LIMIT_RETRY_WINDOW_MS, LIVENESS_GIT_EVERY_MS, LIVENESS_TICK_MS, LOCK_BACKOFF_MAX_MS, LOCK_CAP_PARK_NOTE, LOCK_WAIT_CAP_MS, QUEUE_SEEN_PERSIST_MS, MAX_ATTEMPTS, MAX_INJECT_KEYS, MAX_OPEN_ASKS, MCP_AUTH_PARK_NOTE, MCP_PARK_NOTE, SHUTDOWN_LADDER_MS, SIGTERM_GRACE_MS, TEARDOWN_SETTLES, VERIFICATION_PARK_NOTE, VERIFY_ANSWER_MS, VERIFY_TIMEOUT_MS, DEFAULT_WAIT_BUDGET_MS, WAIT_DEFAULT_MS, WAIT_MAX_PER_PHASE, applyRungCaps, answeredStepsBlock, applySettings, authRefusal, briefForRung, closeoutPrompt, condenseSaid, escalateModel, fixVerificationInstruction, frameQuestion, frameRelayNotice, frameSteer, prBlockText, preflight, reasonOf, settingsBefore, settingsOverridden, settingsSnapshot, survivingChildren, unattendedDirective, waitResumePrompt, wakeSignal, type AskResult, type Lane, type McpResolution, type WorkLoads, type ReboardRequest, type RecoverMode, type RecoverOptions, type RunSettingsPatch, type RunnerDeps, type RunnerEvent, type StartOptions, type ResumeVerdict, type VettedResume,
 } from './runner-core.ts';
 import { answeredByPhrase, type QuestionAnsweredBy } from '../../shared/relay-model.js';
 import type { Runner } from './runner.ts';
@@ -148,8 +152,17 @@ export abstract class RunnerControl extends RunnerBase {
    * Starting, and picking up where something left off
    * ---------------------------------------------------------------- */
 
+  /**
+   * The stored run the last `start` handed back unstarted because its belt
+   * refused the door (steady-console phase 5, N-1/N-36): a press-only halt or
+   * a spent streak met by anything but a person's press. Null after any other
+   * start. The convergence executor reads it to latch the pass's evidence.
+   */
+  refusedRelaunch: { runId: string; reason: string; door: string | null } | null = null;
+
   async start(options: StartOptions): Promise<RunState> {
     if (this.driving || this.starting) throw new Error('A run is already in progress. Pause or stop it first.');
+    this.refusedRelaunch = null;
     // The runner is BUSY from here until the loop is driving or the start has
     // returned (control-tower phase 53, #56). `begin` awaits — the auth probe,
     // the account doors — with `this.state` already the run it will persist;
@@ -265,30 +278,37 @@ export abstract class RunnerControl extends RunnerBase {
     const press = stoppedByOf(actor) === 'operator';
 
     if (state) {
-      // A run that stopped on its failure streak is relaunched by nobody but a
-      // person (RCV-3). The convergence loop's own relaunch used to be the
-      // thing that answered a `failure-streak` halt — the one run-level "this
-      // plan is broken, stop" bound — and it zeroed the counter on the way in:
-      // 25 resets against 3 such halts, a plan failing indefinitely two phases
-      // at a time. The planner now never proposes the relaunch (`converge.ts`
-      // `PRESS_ONLY_HALT_KINDS`); this is the belt beneath it, for the door
-      // that carries the loop's own word. Every other door — the healer's
-      // rungs, a watch landing, a recovery's continue — passes, streak intact.
-      const spent = state.halt?.kind === 'failure-streak'
-        || (state.maxConsecutiveFailures > 0 && state.consecutiveFailures >= state.maxConsecutiveFailures);
-      if (spent && !press && actor.door === 'converge-relaunch') {
+      // A run whose halt only a person lifts — or whose failure streak is
+      // spent — is started by nobody but a person (RCV-3; steady-console
+      // phase 5, N-1 and N-36). This was the belt beneath the planner for the
+      // loop's own relaunch alone, and every other door passed: the healer's
+      // rungs resumed the hub's identity park 151 times, and deal-stage-v2's
+      // spent streak met this door 359 times in 30 h once a timed park had
+      // cleared its halt. Now EVERY door that is not a person's press is
+      // refused — the healer's, a watch landing, a clock, the supervisor —
+      // and journalled with the door that knocked. The one exception is the
+      // expired or signed-out login that works again on the same identity
+      // (#147), asked here afresh rather than taken on a caller's word.
+      const kind = state.halt?.kind;
+      const lapseAnswered = kind === 'credential-refused' && this.loginRestored(state);
+      const pressOnly = Boolean(kind && PRESS_ONLY_HALT_KINDS.includes(kind)) && !lapseAnswered;
+      const spent = kind === 'failure-streak' || streakSpent(state);
+      if ((pressOnly || spent) && !press) {
         this.journal = Journal.for(state.root, state.slug, state.id);
         this.record('run.relaunch-refused', {
-          reason: 'failure-streak',
+          reason: pressOnly ? kind! : 'failure-streak',
           consecutiveFailures: state.consecutiveFailures, max: state.maxConsecutiveFailures,
           ...(state.halt ? { halt: state.halt.kind } : {}),
           ...actor,
+          door: actor.door ?? null,
         });
         log.warn('runner.relaunch-refused', {
-          runId: state.id, slug: state.slug, door: actor.door, consecutiveFailures: state.consecutiveFailures,
+          runId: state.id, slug: state.slug, door: actor.door ?? null, reason: pressOnly ? kind : 'failure-streak',
+          consecutiveFailures: state.consecutiveFailures,
         });
         this.journal = null;
         this.state = null;
+        this.refusedRelaunch = { runId: state.id, reason: pressOnly ? kind! : 'failure-streak', door: actor.door ?? null };
         return state;
       }
       // Resuming: the halt that stopped it has been seen, and anything left
@@ -908,13 +928,16 @@ export abstract class RunnerControl extends RunnerBase {
     // lock-wait cap being the measured one (R7) — was an unhandled rejection,
     // which node reports on stderr and the console never hears. A recovery that
     // could not run is a settled fact about the phase, so it is recorded as one.
-    this.driving = this.runRecovery({ ...options, haltedWith, was }).catch((error) => {
+    // Its ending is handed its own promise (#513): it tears down only the drive
+    // it is.
+    const recovery: Promise<void> = this.runRecovery({ ...options, haltedWith, was }).catch((error) => {
       log.error('runner.recover.unhandled', { error });
       this.halt(
         `the recovery of phase ${options.phase} could not run: ${(error as Error)?.message ?? String(error)}`,
         options.phase, 'recovery-failed',
       );
-    }).finally(() => this.disarmRecovery(state));
+    }).finally(() => this.disarmRecovery(state, recovery));
+    this.driving = recovery;
     return state;
   }
 
@@ -968,7 +991,14 @@ export abstract class RunnerControl extends RunnerBase {
     /** The journal line this arming writes, and what rides on it. */
     kind: string; payload?: Record<string, unknown>;
   }): { state: RunState; haltedWith: string | null; was: { status: RunState['status']; finishedReason?: string } } | { refused: RunState } {
-    if (this.driving) throw new Error('A run is already in progress. Pause or stop it first.');
+    // `start`'s own guard, `starting` included (#513). A start is in `begin` —
+    // awaiting its probes and doors — before it sets `driving`, and one watch
+    // pass that resumed a run by `start` and a phase by `recover` 125 ms apart
+    // armed this recovery in that window: two drivers on one runner. When the
+    // recovery ended it nulled the drive's `driving`, released its grants and
+    // parked its token on the children alive at that moment; the sweep then
+    // retired the token under a later lane's live session.
+    if (this.driving || this.starting) throw new Error('A run is already in progress. Pause or stop it first.');
 
     const state = loadRun(options.root, options.slug, options.runId, null);
     if (!state) throw new Error(`No run ${options.runId} for ${options.slug}.`);
@@ -1060,10 +1090,23 @@ export abstract class RunnerControl extends RunnerBase {
     }
   }
 
-  /** The other half of `armRecovery` — every caller's `.finally`, said once. */
-  protected disarmRecovery(state: RunState): void {
-    this.driving = null;
+  /**
+   * The other half of `armRecovery` — every caller's `.finally`, said once.
+   *
+   * `own` is the recovery's own promise. A `driving` that is not it is a drive
+   * that began beside this recovery (#513), and everything below is that
+   * drive's: nulling `driving` made `busy()` read false under a live loop,
+   * `releaseRun` dropped its grants, and the token was kept only by the
+   * children alive at this moment — so the sweep retired it under a lane the
+   * loop boarded later. `armRecovery` refuses that window now; this is its belt.
+   */
+  protected disarmRecovery(state: RunState, own: Promise<void> | null = null): void {
     this.recovering = false;
+    if (own && this.driving !== own) {
+      log.warn('runner.recover.superseded', { runId: state.id, slug: state.slug });
+      return;
+    }
+    this.driving = null;
     offShutdown(this.shutdownKey(state.id));
     this.releaseRunToken(state);
     this.deps.scheduler?.releaseRun(state.id);
@@ -1071,6 +1114,24 @@ export abstract class RunnerControl extends RunnerBase {
     this.emit('run', { state });
   }
 
+
+  /**
+   * A session that boards outside the attempt loop — a resume, a recovery —
+   * starts its own liveness too (steady-console phase 23, N-14): the record's
+   * snapshot moves to the new lane at once, and a stall an earlier session
+   * left ends here, as `freshAttemptLiveness` ends one for an attempt the loop
+   * starts in place. Measured: a resume of 07:40Z read "silent for 8 h" on the
+   * clocks of the session that had ended at 00:04Z. `stalemate` stays — it is
+   * about the phase.
+   */
+  protected boardLaneLiveness(lane: Lane, record: PhaseRecord): void {
+    record.liveness = livenessOf(lane.phase, lane.signals, stallThresholds(this.deps.stallThresholds?.()));
+    const was = record.stall;
+    if (!was || was.signal === 'stalemate') return;
+    delete record.stall;
+    this.record('phase.liveness', { cleared: was.signal, reason: 'new-attempt', attempt: record.attempts ?? 0 }, lane.phase);
+    this.emit('liveness', { phase: lane.phase, liveness: record.liveness, stall: null, attempt: record.attempts ?? 0 });
+  }
   /**
    * Does the checkout a boarding is about to use still stand? The loop answers
    * this (`RunnerLoop.checkoutBeforeBoarding`, control-tower phase 90, #123):
@@ -1164,6 +1225,7 @@ export abstract class RunnerControl extends RunnerBase {
     // would have written its handoff against work it could not see (D7).
     await this.adoptLane(lane);
     this.lanes.set(options.phase, lane);
+    this.boardLaneLiveness(lane, record);
     this.armLivenessTicker();
     // A recovery session holds the phase lock exactly as a phase session does,
     // and can run just as long — the keepalive applies equally.
@@ -1193,44 +1255,63 @@ export abstract class RunnerControl extends RunnerBase {
         // An operator asking again is a new fact, not a repeat of the automatic
         // attempt — so the once-only guard is cleared rather than honoured.
         record.closeout = undefined;
+        // …and a dead read's gate and its hold note are disproved by this very
+        // drive (steady-console phase 3, #508): the measured record read
+        // `running` with both still on it. The run's `nothing-ready` halt goes
+        // where a session starts, in `resumeWithInstruction` and
+        // `repairSession` — a closeout, a recheck, or a resume that cannot
+        // resume starts none, and lands back on the halt it had.
+        this.dropStaleHolds(record, 'recovery');
       }
 
       if (options.mode === 'resume') {
         const said = await this.resumeWithInstruction(
           options.phase, options.instruction ?? '', options.haltedWith);
-        if (said && typeof said === 'object') {
-          // A resume that could not resume. Nothing ran, so nothing is
-          // confirmed and nothing is halted anew — `armRecovery` flipped the
-          // run to `running`, and left there it reads as still driving to the
-          // healer, whose next sweep would score the rung `interrupted` and
-          // climb it again. Back to the word the run had, which is drivable.
+        if (said && typeof said === 'object' && 'parked' in said) {
+          // Parked on its MCP servers before it spawned (#575): the boarding's
+          // park — the sign-in is a person's errand, and past the `require`
+          // timeout the phase continues without them. Nothing ran, so nothing
+          // is confirmed or halted anew; the run parks as the loop parks it.
           setRunState(state, state.halt ? 'halted' : 'parked');
-          // A PERSON's resume keeps its words (control-tower phase 53, #54,
-          // #55): the phase is left hinted to board FRESH with the resume brief
-          // carrying the instruction and why, and the press continues the run,
-          // so it boards exactly what was asked. It used to answer 200 here and
-          // launch nothing at all. A rung's resume leaves the next move to the
-          // ladder, as it always did.
-          if (options.person) {
-            const note = said.policy
-              ? resumePolicyInstruction(said.policy, said.lost)
-              : sessionLostInstruction(said.lost, 'unported');
-            const hint = reboardResumeBrief(
-              [options.instruction?.trim(), note].filter(Boolean).join('\n\n'),
-              { situation: record.situation?.key ?? 'work-in-progress' },
-            );
-            this.reboardWith(record, { ...hint, by: PERSON_SLOT_BY });
-            this.record('phase.reboard-requested', {
-              situation: hint.situation, rung: hint.rung, brief: hint.brief, sessionId: said.lost, by: PERSON_SLOT_BY,
-            }, options.phase);
-          }
-          const next = options.person
-            ? 'It boards fresh with the resume brief and the instruction as the run continues.'
-            : 'The next rung is a fresh session with the resume brief.';
-          state.finishedReason = said.policy
-            ? `phase ${options.phase}'s session ${said.lost} is not worth resuming — ${resumePolicyWhy(said.policy)}. ${next}`
-            : `phase ${options.phase}'s session ${said.lost} cannot be resumed under this `
-              + `account — its transcript is not there. ${options.person ? next : 'The next rung is a fresh session.'}`;
+          state.finishedReason = said.parked;
+          this.persist();
+          this.emit('run', { state });
+          return;
+        }
+        if (said && typeof said === 'object') {
+          // A resume that could not resume, met AFTER `admit` took the grant
+          // (steady-console phase 14, #502): the session went cold while the
+          // recovery waited for its scope, or cannot be resumed at all. It used
+          // to park the run here, and this method's `finally` gave the grant
+          // back — on the hub, under the usage brake, the phase third in line
+          // took the account's one lane, and the landing re-delivered later
+          // queued behind it. The fresh session with the resume brief boards on
+          // THIS grant instead, in this lane, through the loop's own boarding:
+          // the recovery's words (a person's, or the landing's) and why it
+          // starts over, a person's in the person slot (control-tower phase 53,
+          // #54, #55) should the boarding be abandoned and left hinted.
+          const note = said.policy
+            ? resumePolicyInstruction(said.policy, said.lost)
+            : sessionLostInstruction(said.lost, 'unported');
+          const hint = reboardResumeBrief(
+            [options.instruction?.trim(), note].filter(Boolean).join('\n\n'),
+            { situation: record.situation?.key ?? 'work-in-progress' },
+          );
+          const haltBefore = state.halt;
+          const carried = await this.boardFreshOnGrant(
+            options.phase, lane, options.person ? { ...hint, by: PERSON_SLOT_BY } : hint, said.lost);
+          // The attempt settled itself — its outcome, its verdict, its halt —
+          // so nothing is confirmed again here. A halt the boarding wrote, or a
+          // stop or pause that ended it, already decided the run's word; any
+          // other ending lands the run as a recovery's does.
+          if (state.halt !== haltBefore || state.status === 'halting' || state.status === 'halted') return;
+          if (!carried && state.status !== 'running') return;
+          this.landAfterRecovery(options, {
+            closed: `phase ${options.phase} boarded fresh on its recovery's admission — session ${said.lost} `
+              + (said.policy ? `was not worth resuming (${resumePolicyWhy(said.policy)})` : 'could not be resumed')
+              + ` — and its attempt ended ${record.status}`,
+            boarded: said.lost,
+          });
           return;
         }
         if (said) { this.halt(said, options.phase, 'recovery-failed'); return; }
@@ -1255,12 +1336,28 @@ export abstract class RunnerControl extends RunnerBase {
       // identical standing halt untouched and the paperwork charges skip; the
       // verdict is one `run.recheck` line.
       const before = { run: state.halt?.kind ?? null, phase: record.halt?.kind ?? null, at: record.halt?.at ?? state.halt?.at ?? null };
+      // A proof the console OWES (#690) is exactly what the checks below are
+      // about to produce: spent first, as the drive's re-verification spends it,
+      // so a cut that repeats writes it again rather than leaving the old mark
+      // standing over a verdict — a green one included.
+      const owed = owesVerification(record) ? record.reverify! : null;
+      const proofBefore = record.verification;
+      if (owed) {
+        delete record.reverify;
+        this.persist();
+      }
       if (options.mode === 'recheck') this.rechecking = options.phase;
-      let ok: boolean;
+      let ok = false;
       try {
         ok = await this.confirmed(options.phase);
       } finally {
         this.rechecking = null;
+        // …but only a verdict spends it. Checks that ended before any command
+        // ran (a board that would not answer, a locked tree, a throw) leave the
+        // proof owed exactly as it was. Only on a recovery that did not
+        // confirm, which stops the run below — so nothing re-boards the mark
+        // in a loop, as the drive's own re-verification could.
+        if (owed && !ok) restoreUnspentProof(record, owed, proofBefore);
       }
       if (options.mode === 'recheck') {
         const after = { run: state.halt?.kind ?? null, phase: record.halt?.kind ?? null, at: record.halt?.at ?? state.halt?.at ?? null };
@@ -1268,6 +1365,8 @@ export abstract class RunnerControl extends RunnerBase {
         const verdict = ok ? (record.status === 'done' ? 'confirmed' : 'changed') : unchanged ? 'unchanged' : 'changed';
         this.record('run.recheck', {
           phase: options.phase, verdict,
+          // The owed proof this recheck ran (#690), and why it was owed.
+          ...(owed ? { owed: owed.cause } : {}),
           ...(options.fingerprint ? { fingerprint: options.fingerprint.slice(0, 200) } : {}),
           ...(after.phase || after.run ? { halt: { kind: after.phase ?? after.run, reason: (record.halt?.reason ?? state.halt?.reason ?? '').slice(0, 200) } } : {}),
         }, options.phase);
@@ -1291,56 +1390,7 @@ export abstract class RunnerControl extends RunnerBase {
         return;
       }
 
-      // Success — and only success — retires the stop this recovery was
-      // about: the halt, its resolution, and any reopen-veto go together,
-      // exactly as `start` does on resume.
-      state.halt = null;
-      state.resolved = null;
-      state.reopenedAt = null;
-      // …and the streak (RCV-3): a phase confirmed done breaks "N in a row" by
-      // definition — the attempt loop resets on the same fact — and it is what
-      // lets `recovery-continue` relaunch a run the healer just mended, now
-      // that an automatic relaunch of a SPENT streak is refused.
-      resetStreak(state);
-      // …and the PHASE's own ending, which since the halt-kind split is where a
-      // `verify-failed`/`no-handoff`/`phase-blocked` recovery's subject actually
-      // lives. Left standing it would out-rank `state.halt` in the classifier
-      // and keep describing a stop this recovery just retired (QA F1).
-      retirePhaseHalt(record);
-
-      if (record.status === 'waiting' && record.parkedUntil) {
-        // The recovery session declared waiting-external instead of closing —
-        // the honest outcome for a phase whose external clock has not landed.
-        // The run waits with the phase; the service re-arms the resume.
-        state.waitUntil = record.parkedUntil;
-        setRunState(state, 'waiting', { kind: 'external', until: state.waitUntil });
-        state.finishedReason = `phase ${options.phase} is waiting on external work`
-          + `${record.parkReason ? ` (${record.parkReason})` : ''}; resumes at ${record.parkedUntil}.`;
-        this.record('run.waiting-external', {
-          phases: [options.phase], waitUntil: record.parkedUntil,
-        }, options.phase);
-        return;
-      }
-      if (record.status === 'waiting') {
-        // A wait with NO clock — its declaration met a spent wait budget and
-        // parked on its refs (control-tower phase 14, #40's 2026-09-28 thread).
-        // It is a park, as the drive loop's own ending makes it: a `waiting` run
-        // with no clock read "resumes at undefined" and was later mistaken for
-        // an interrupted one. The sentence says BUDGET, and what moves it.
-        setRunState(state, 'parked');
-        const spent = state.recoveries?.[String(options.phase)]?.errand?.budget;
-        state.finishedReason = `phase ${options.phase} waits on its refs with no clock of its own`
-          + `${record.parkReason ? ` (${record.parkReason})` : ''}: `
-          + (spent ? `${budgetHeadline(spent, 'spent')}. ` : 'its wait budget is spent. ')
-          + 'A landing resumes it; raising the budget gives it a clock again.';
-        this.record('run.recovered', { phase: options.phase, mode: options.mode, parked: 'wait-budget' }, options.phase);
-        return;
-      }
-
-      setRunState(state, 'parked');
-      state.finishedReason = `phase ${options.phase} was closed by ${options.by ?? 'console'}. `
-        + 'Continue to carry on through the rest of the plan.';
-      this.record('run.recovered', { phase: options.phase, mode: options.mode }, options.phase);
+      this.landAfterRecovery(options);
     } catch (error) {
       log.error('runner.recover.crashed', { error });
       this.halt(`the recovery of phase ${options.phase} failed: ${(error as Error)?.message ?? error}`, options.phase, 'recovery-failed');
@@ -1351,6 +1401,7 @@ export abstract class RunnerControl extends RunnerBase {
       this.clearFreezeTimer(lane);
       this.endLaneStall(options.phase);
       this.lanes.delete(options.phase);
+      this.sweepSerialBehind(options.phase);
       // A recovery has no drive loop to finalize a drain: its halt above was
       // written while its own lane was still in the table, so with that lane
       // gone the run lands on the final word here.
@@ -1386,6 +1437,80 @@ export abstract class RunnerControl extends RunnerBase {
         this.emit('phase', { phase, status: 'interrupted' });
       }
     }
+  }
+
+  /**
+   * Where a recovery that drove its phase leaves the run: its success tail, and
+   * the tail of a fresh boarding on its grant (`fresh`, steady-console phase 14,
+   * #502), whose attempt already settled its own outcome and verdict.
+   */
+  private landAfterRecovery(
+    options: RecoverOptions & { haltedWith?: string | null },
+    fresh?: { closed: string; boarded: string },
+  ): void {
+    const state = this.state!;
+    const record = phaseRecord(state, options.phase);
+    if (!fresh || record.status === 'done') {
+      // Success — and only success — retires the stop this recovery was
+      // about: the halt, its resolution, and any reopen-veto go together,
+      // exactly as `start` does on resume.
+      state.halt = null;
+      state.resolved = null;
+      state.reopenedAt = null;
+      // …and the streak (RCV-3): a phase confirmed done breaks "N in a row" by
+      // definition — the attempt loop resets on the same fact — and it is what
+      // lets `recovery-continue` relaunch a run the healer just mended, now
+      // that an automatic relaunch of a SPENT streak is refused.
+      resetStreak(state);
+      // …and the PHASE's own ending, which since the halt-kind split is where a
+      // `verify-failed`/`no-handoff`/`phase-blocked` recovery's subject actually
+      // lives. Left standing it would out-rank `state.halt` in the classifier
+      // and keep describing a stop this recovery just retired (QA F1).
+      retirePhaseHalt(record);
+    } else if (state.halt?.phase === options.phase) {
+      // A fresh session ran past the stop this recovery was about, and its own
+      // ending is on the record: the old halt describes an attempt that is no
+      // longer the phase's latest, so it goes — the streak stays the attempt's.
+      state.halt = null;
+      state.resolved = null;
+    }
+
+    if (record.status === 'waiting' && record.parkedUntil) {
+      // The recovery session declared waiting-external instead of closing —
+      // the honest outcome for a phase whose external clock has not landed.
+      // The run waits with the phase; the service re-arms the resume.
+      state.waitUntil = record.parkedUntil;
+      setRunState(state, 'waiting', { kind: 'external', until: state.waitUntil });
+      state.finishedReason = `phase ${options.phase} is waiting on external work`
+        + `${record.parkReason ? ` (${record.parkReason})` : ''}; resumes at ${record.parkedUntil}.`;
+      this.record('run.waiting-external', {
+        phases: [options.phase], waitUntil: record.parkedUntil,
+      }, options.phase);
+      return;
+    }
+    if (record.status === 'waiting') {
+      // A wait with NO clock — its declaration met a spent wait budget and
+      // parked on its refs (control-tower phase 14, #40's 2026-09-28 thread).
+      // It is a park, as the drive loop's own ending makes it: a `waiting` run
+      // with no clock read "resumes at undefined" and was later mistaken for
+      // an interrupted one. The sentence says BUDGET, and what moves it.
+      setRunState(state, 'parked');
+      const spent = state.recoveries?.[String(options.phase)]?.errand?.budget;
+      state.finishedReason = `phase ${options.phase} waits on its refs with no clock of its own`
+        + `${record.parkReason ? ` (${record.parkReason})` : ''}: `
+        + (spent ? `${budgetHeadline(spent, 'spent')}. ` : 'its wait budget is spent. ')
+        + 'A landing resumes it; raising the budget gives it a clock again.';
+      this.record('run.recovered', { phase: options.phase, mode: options.mode, parked: 'wait-budget' }, options.phase);
+      return;
+    }
+
+    setRunState(state, 'parked');
+    state.finishedReason = `${fresh ? fresh.closed : `phase ${options.phase} was closed by ${options.by ?? 'console'}`}. `
+      + 'Continue to carry on through the rest of the plan.';
+    this.record('run.recovered', {
+      phase: options.phase, mode: options.mode,
+      ...(fresh ? { boarded: 'fresh', sessionId: fresh.boarded, status: record.status } : {}),
+    }, options.phase);
   }
 
   /**
@@ -1473,7 +1598,9 @@ export abstract class RunnerControl extends RunnerBase {
     };
   }
 
-  protected async admit(phase: number, kind: QueueKind, opts: { signal?: AbortSignal } = {}): Promise<ScopeGrant | null> {
+  protected async admit(
+    phase: number, kind: QueueKind, opts: { signal?: AbortSignal; onRequested?: () => void } = {},
+  ): Promise<ScopeGrant | null> {
     const state = this.state!;
     const scheduler = this.deps.scheduler;
     if (!scheduler) return null;
@@ -1829,7 +1956,10 @@ export abstract class RunnerControl extends RunnerBase {
 
     let grant: ScopeGrant;
     try {
-      grant = await scheduler.admit(request);
+      const asked = scheduler.admit(request);
+      // The request is in the queue from here (#662): the fill's next lane may ask.
+      opts.onRequested?.();
+      grant = await asked;
     } catch (error) {
       const at = new Date(this.now().getTime()).toISOString();
       if (serial.behind !== null && error instanceof AdmissionAborted) {
@@ -2007,6 +2137,32 @@ export abstract class RunnerControl extends RunnerBase {
     if (record?.serialBehind == null) return;
     delete record.serialBehind;
     this.emit('phase', { phase, status: record.status });
+  }
+
+  /**
+   * The lane of `phase` ended, so no sibling is serial behind it any more
+   * (steady-console phase 45, #671). Swept by the settle itself, as its last
+   * act, and not left to the next fill: the fill's own sweep runs only in a
+   * pass that reaches the fill, and a pass that boards nothing — a sibling held
+   * on a dependency, a run draining its other lanes — left the sibling reading
+   * `serialBehind` a phase that was done for as long as another lane ran. Each
+   * sweep is journalled (`phase.serial-cleared`). No wake: the settling lane's
+   * own promise ends the loop's wait, and the pass it runs is the boarding pass
+   * — a wake from here could run that pass BEFORE the loop has read the lane's
+   * "do not carry on", and board a sibling over a stop.
+   */
+  protected sweepSerialBehind(phase: number): number[] {
+    const state = this.state;
+    if (!state) return [];
+    const swept: number[] = [];
+    for (const record of Object.values(state.phases)) {
+      if (record.serialBehind !== phase) continue;
+      delete record.serialBehind;
+      swept.push(record.phase);
+      this.record('phase.serial-cleared', { behind: phase, by: 'settle' }, record.phase);
+      this.emit('phase', { phase: record.phase, status: record.status });
+    }
+    return swept;
   }
 
   /** Resume the phase's session with the operator's own words. Returns a refusal. */
@@ -2221,6 +2377,10 @@ export abstract class RunnerControl extends RunnerBase {
       // the Stop hook running the phase's fast lines.
       this.guardWords.set(phase, { mayDeleteTests: mayDelete === 'yes', fastGate: fastGate !== 'off' });
       env.PE_MAY_DELETE_TESTS = mayDelete === 'yes' ? 'yes' : undefined;
+      // The phase's first boarding, for the local guard hook (#537): an
+      // untracked test file born at or after it is the session's own probe,
+      // and its `rm` is allowed. The HTTP hook reads the record itself.
+      env.PE_PHASE_STARTED_AT = state.phases[phase]?.startedAt ?? new Date().toISOString();
       if (budget && budget.budgetMs > 0 && budget.budgetMs < WATCHDOG_MAX_WAIT_MS) {
         env.CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS = String(budget.budgetMs);
       }
@@ -2320,6 +2480,7 @@ export abstract class RunnerControl extends RunnerBase {
     // may be days off, and decline the run's own account for it.
     const back = this.switchBackTarget(forModel);
     let next: string | null | undefined;
+    let landing: { landing: 'near-reset'; landingResetsAt: string } | Record<string, never> = {};
     if (back) {
       next = back;
     } else if (this.deps.switchCandidates) {
@@ -2333,6 +2494,9 @@ export abstract class RunnerControl extends RunnerBase {
         this.noteSwitchDeclined(phase, from, until, plan);
         return false;
       }
+      // A landing above the spill cap the near-reset rule admitted (#493) says so, with the reset.
+      const near = plan.landings?.[next];
+      if (near) landing = { landing: near.landing, landingResetsAt: near.resetsAt };
     } else {
       next = pool
         ? (this.deps.rankAccounts?.(from, forModel)
@@ -2359,7 +2523,7 @@ export abstract class RunnerControl extends RunnerBase {
     this.record('phase.account-switch', {
       from: from ?? 'default', to: next, reason,
       ported: port?.ported ?? false, findable: port?.findable ?? false, why: port?.why ?? null,
-      cliVersion: port?.cliVersion ?? null, rekeyed,
+      cliVersion: port?.cliVersion ?? null, rekeyed, ...landing,
     }, phase);
     this.emit('phase', { phase, status: 'running', accountSwitch: { from: from ?? 'default', to: next } });
     this.noteReversal(from ?? 'default', next, 'runner', reason, phase);
@@ -2389,6 +2553,20 @@ export abstract class RunnerControl extends RunnerBase {
   }
 
   /* ---------------- identity continuity (control-tower phase 91, #131) ---------------- */
+
+  /**
+   * Has the expired or signed-out login this run stopped on answered again,
+   * on the identity it is bound to (#147)? The service's fact — the same one
+   * the planner reads (`loginLapseAnswered`); false in harnesses and on any
+   * error, so a doubt keeps the stop a person's.
+   */
+  protected loginRestored(state: RunState): boolean {
+    try {
+      return Boolean(this.deps.loginRestored?.(state));
+    } catch {
+      return false;
+    }
+  }
 
   /** Who the run's account answers now, or undefined when nothing can say. */
   protected currentIdentity(): { account: string; key: string; email?: string; org?: string } | undefined {
@@ -2427,7 +2605,33 @@ export abstract class RunnerControl extends RunnerBase {
     if (!state || !bound || bound.account !== (state.accountId ?? 'default')) return false;
     const now = this.currentIdentity();
     if (!now || now.key === bound.key) return false;
+    if (this.acceptInPool(bound, now)) return false;
     this.parkOnIdentity(bound, now, phase);
+    return true;
+  }
+
+  /**
+   * The in-pool rule (steady-console phase 5): the new login's person is one
+   * an account of the run's pool already answers (the service's
+   * `poolAccountAnswering`, read fresh). Then nobody is asked who to run as —
+   * the run re-binds (`run.identity {reason: 'accepted'}`), journals
+   * `run.identity-accepted {choice: 'continue', by: 'console', why: 'in-pool',
+   * poolAccount, was, now}` and goes on. Answers whether it accepted.
+   */
+  protected acceptInPool(
+    was: { account: string; key: string; email?: string; org?: string },
+    now: { account: string; key: string; email?: string; org?: string },
+  ): boolean {
+    const state = this.state;
+    if (!state) return false;
+    let poolAccount: string | null = null;
+    try { poolAccount = this.deps.poolAnswering?.(state, now) ?? null; } catch { poolAccount = null; }
+    if (!poolAccount) return false;
+    state.identity = { ...identityEcho(now), at: new Date().toISOString() };
+    this.record('run.identity', { ...identityEcho(now), reason: 'accepted' });
+    this.record('run.identity-accepted', {
+      choice: 'continue', by: 'console', why: 'in-pool', poolAccount, was: identityEcho(was), now: identityEcho(now),
+    });
     return true;
   }
 
@@ -2442,6 +2646,7 @@ export abstract class RunnerControl extends RunnerBase {
     const bound = state?.identity;
     if (!state || !bound || (state.accountId ?? 'default') !== accountId || bound.account !== accountId) return false;
     if (bound.key === now.key || state.halt?.kind === 'identity-changed') return false;
+    if (this.acceptInPool(bound, now)) return false;
     this.parkOnIdentity(bound, now, state.activePhase ?? undefined);
     return true;
   }
@@ -2639,8 +2844,8 @@ export abstract class RunnerControl extends RunnerBase {
   }
 
   /**
-   * A run is leaving `accountId` (the run's own account unless named) — the
-   * ONE runner door onto `accounts.leaveAccount` (ACT-5, SES-2): the account
+   * A run is leaving `accountId` — the ONE runner door onto
+   * `accounts.leaveAccount` (ACT-5, SES-2): the account
    * is marked machine-wide BEFORE any switch, the scheduler holds it for what
    * the answer says, and the departure is journalled as the account's fact
    * (`run.account-cooling` for a window, `run.account-retired` for a
@@ -2648,9 +2853,15 @@ export abstract class RunnerControl extends RunnerBase {
    * `trySwitchAccount` is paired with a call to this — `test/invariants.test.ts`
    * holds the pair — because the live wall once switched without marking, and
    * the picker sent the run straight back.
+   *
+   * The caller ALWAYS names the account the verdict is about: nothing, or
+   * `default`, is the machine login. It once defaulted to the run's current
+   * account — and a default fires on `undefined`, so every site that named the
+   * machine login with nothing filed its verdict on wherever a boundary switch
+   * had moved the run to (#454). A site that names no account does not compile.
    */
-  protected leaveAccount(phase: number | undefined, leaving: LeaveReason, accountId = this.state?.accountId): LeaveResult | null {
-    const result = this.deps.leaveAccount?.(accountId, leaving) ?? null;
+  protected leaveAccount(phase: number | undefined, leaving: LeaveReason, accountId: string | undefined): LeaveResult | null {
+    const result = this.deps.leaveAccount?.(accountId === 'default' ? undefined : accountId, leaving) ?? null;
     if (!result) return null;
     if (result.throttleUntilMs) {
       this.deps.scheduler?.throttle(result.throttleUntilMs, result.accountId, result.wall?.bucket ?? LEARNED_WALL_BUCKET);
@@ -2690,6 +2901,9 @@ export abstract class RunnerControl extends RunnerBase {
    *     and recorded (`phase.resume-refused`, announced once) — resuming it
    *     would put a second `claude` on its transcript in its working tree.
    *     `unknown` proceeds: the boarding's own lock claim is the lease rule.
+   *     The phase's own LINGERING session (steady-console phase 15, #503) is
+   *     not refused: it recorded its outcome and its attempt settled, and the
+   *     runner ends it before anything spawns (`endLingering`).
    *  3. Is it worth resuming? (autopilot-token-drain phase 4, `resumePolicy`) A
    *     large session gone cold, or under another account, writes its whole
    *     context again on its first call; one the console checkpointed or that
@@ -2708,7 +2922,7 @@ export abstract class RunnerControl extends RunnerBase {
       return { ok: false, why: 'gone', sessionId };
     }
     const seen = this.deps.sessionPresence?.(sessionId) ?? { presence: 'unknown' as const };
-    if (seen.presence === 'live') {
+    if (seen.presence === 'live' && record.lingering?.sessionId !== sessionId) {
       this.refuseLiveResume(record, sessionId, seen.pid);
       return { ok: false, why: 'session-live', sessionId, ...(seen.pid ? { pid: seen.pid } : {}) };
     }
@@ -2864,10 +3078,13 @@ export abstract class RunnerControl extends RunnerBase {
       // stood on, so the switch says why it happened and not only that it did.
       const leaving = this.deps.accountHeadroom?.(from, state.model);
       const evidence = leaving && !leaving.ok && leaving.kind === 'retired' ? leaving.evidence : undefined;
+      // A landing above the spill cap the near-reset rule admitted (#493): named, with its reset.
+      const near = plan?.landings?.[next];
       this.record('run.account-switched', {
         from: from ?? 'default', to: next, at: 'preflight', reason,
         detail: detail ?? null, tried, ...(pool ? { pool } : {}),
         ...(evidence ? { evidence } : {}),
+        ...(near ? { landing: near.landing, landingResetsAt: near.resetsAt } : {}),
       });
       // Through the one mover (#92): the record, the pool and anything already
       // queued go together.
@@ -3023,14 +3240,18 @@ export abstract class RunnerControl extends RunnerBase {
   }
 
   /**
-   * Wait out an engine that timed out reading the plan (control-tower phase 81,
-   * #104). The `waitOutOutage` shape for the MACHINE: the run reads `waiting`
-   * on `engine-busy` with the clock it resumes on, the wait is journalled with
-   * the machine's load beside it, and nothing is charged — no failure, no halt,
-   * no rung. `attempt` is 1-based and picks the step of the back-off series.
-   * Answers `stop` when the run was stopped or halted during the wait.
+   * Wait out an engine that could not read the plan — it timed out (control-tower
+   * phase 81, #104), or bash died under it (steady-console phase 2, #473, #509).
+   * The `waitOutOutage` shape for the MACHINE: the run reads `waiting` on
+   * `engine-busy` with the clock it resumes on, the wait is journalled with how
+   * the read ended (`why`, `code`, `signal`) and the machine's load beside it,
+   * and nothing is charged — no failure, no halt, no rung. `attempt` is 1-based
+   * and picks the step of the back-off series. Answers `stop` when the run was
+   * stopped or halted during the wait.
    */
-  protected async waitOutEngineBusy(attempt: number, error: string): Promise<'elapsed' | 'stop'> {
+  protected async waitOutEngineBusy(
+    attempt: number, error: string, unreadable: Unreadable | null = null,
+  ): Promise<'elapsed' | 'stop'> {
     const state = this.state!;
     const series = this.deps.engineBusyBackoffMs ?? ENGINE_BUSY_BACKOFF_MS;
     const delayMs = series[Math.min(attempt, series.length) - 1] ?? 0;
@@ -3039,6 +3260,9 @@ export abstract class RunnerControl extends RunnerBase {
     setRunState(state, 'waiting', { kind: 'engine-busy', until });
     this.record('run.engine-busy', {
       attempt, delayMs, until, error: error.slice(0, 300),
+      // How the read ended — `engine.died`'s words; a board that says only
+      // `timedOut` (no classification) is the timeout it always was.
+      why: unreadable?.why ?? 'timeout', code: unreadable?.code ?? null, signal: unreadable?.signal ?? null,
       load: Math.round(loadavg()[0] * 100) / 100, cpus: cpus().length,
     });
     this.persist();
@@ -3436,6 +3660,24 @@ export abstract class RunnerControl extends RunnerBase {
       return;
     }
 
+    // The phase's own MCP servers and plugin set (steady-console phase 10,
+    // #575) — a repair used to spawn with neither. Under `require` with a
+    // server down it parks before it spawns, as the boarding does; the rung
+    // never ran, so it settles `interrupted` and the ladder may climb it again.
+    const loads = await this.sessionLoads(phase);
+    if (loads.park) {
+      this.parkOnMcp(phase, loads.mcp, 'repair');
+      this.settleOpenRung(phase, 'interrupted', `the repair did not start: ${loads.park}`);
+      this.record('phase.repair-skipped', { reason: loads.park }, phase);
+      if (!RUN_ALREADY_ENDED.includes(state.status)) {
+        setRunState(state, 'parked');
+        state.finishedReason = loads.park;
+      }
+      this.persist();
+      this.emit('run', { state });
+      return;
+    }
+
     // The phase IS running again, and nothing else says so — the same gap the
     // resume path had. `startedAt` is left alone when the phase already has
     // one; `attemptStartedAt` moves, because `takeOutcome`'s staleness floor is
@@ -3444,6 +3686,8 @@ export abstract class RunnerControl extends RunnerBase {
     record.status = 'running';
     record.startedAt ??= new Date().toISOString();
     record.attemptStartedAt = new Date().toISOString();
+    // The phase starts again, so the run's `nothing-ready` halt is disproved (steady-console phase 3, #508).
+    this.liftNothingReady(phase, 'recovery');
     // A usage wall ends with its park (control-tower phase 54, #78).
     delete record.usageWall;
     this.clearWallProbe(phase);
@@ -3460,13 +3704,15 @@ export abstract class RunnerControl extends RunnerBase {
     try {
       outcome = await this.spawnSession(phase, 'repair', {
         prompt: brief,
+        // Its MCP file, `--strict-mcp-config`, its plugin set (#575).
+        ...loads.request,
         // The tree the phase worked in — its lane when it had one, the run's
         // own checkout otherwise. NEVER the console's root.
         cwd: this.laneRoot(phase),
         addDirs: this.addDirsFor(phase),
         model: record.model ?? state.model,
         effort: record.effort ?? state.effort,
-        name: `${state.slug} p${phase} repair`,
+        name: laneSessionName(state.slug, phase, 'repair'),
         settings: this.settingsPath ?? undefined,
         permissionProfile: this.profile(),
         partialMessages: this.deps.stream?.partialMessages ?? true,
@@ -3716,6 +3962,35 @@ export abstract class RunnerControl extends RunnerBase {
     record.attemptStartedAt = undefined;
   }
 
+  /**
+   * Park this phase on its MCP servers, before anything spawns — the boarding's
+   * park, and since steady-console phase 10 (#575) a resume's, a closeout's and
+   * a repair's: under `MCP policy: require` a session that does the phase's own
+   * work never runs without a server the plan requires. The park's clock starts
+   * here — past `mcpRequireTimeoutMs` the phase continues without those servers
+   * (`continueMcpPark`), with the errand — and each server a person must sign in
+   * is an item of Your turn (phase 132). `vehicle` names the spawn that parked,
+   * absent for the boarding.
+   */
+  protected parkOnMcp(phase: number, mcp: McpResolution, vehicle?: 'resume' | 'closeout' | 'repair'): void {
+    const state = this.state!;
+    const record = phaseRecord(state, phase);
+    const reason = mcp.park ?? 'an MCP server this phase requires could not connect';
+    record.status = 'parked';
+    record.note = reason;
+    record.mcpPark = { at: new Date().toISOString(), degraded: mcp.degraded };
+    const timeoutMs = this.deps.mcpRequireTimeoutMs?.() ?? DEFAULT_MCP_REQUIRE_TIMEOUT_MS;
+    this.record('phase.mcp-preflight-parked', {
+      reason, servers: mcp.degraded.map((row) => row.id), timeoutMs, ...(vehicle ? { vehicle } : {}),
+    }, phase);
+    for (const row of mcp.degraded) {
+      this.deps.humanStep?.(mcpTurnInput({ slug: state.slug, phase, runId: state.id }, {
+        id: row.id, detail: row.detail ?? mcpReasonText(row.reason),
+      }));
+    }
+    this.emit('phase', { phase, status: 'parked', note: reason, mcpPark: record.mcpPark, timeoutMs });
+  }
+
   protected async resumeWithInstruction(
     phase: number, instruction: string, haltedWith?: string | null,
     opts: {
@@ -3735,8 +4010,16 @@ export abstract class RunnerControl extends RunnerBase {
        * the phase's whole dollar row and what is left of its turns (#61).
        */
       caps?: SessionCaps;
+      /**
+       * What a `require` park on the phase's MCP servers does (#575): `park` the
+       * phase before anything spawns (the default — a ladder rung, a watch
+       * landing, a raised cap), or `refuse` and leave the record alone — the
+       * landing's rebase resumes a DONE phase, which a park must not reopen.
+       * Either way it answers `{ parked }` and spawns nothing.
+       */
+      onMcpPark?: 'park' | 'refuse';
     } = {},
-  ): Promise<string | ResumeLost | null> {
+  ): Promise<string | ResumeLost | ResumeParked | null> {
     const state = this.state!;
     const record = phaseRecord(state, phase);
 
@@ -3794,7 +4077,34 @@ export abstract class RunnerControl extends RunnerBase {
       return { lost: sessionId };
     }
 
-    const board = await this.board();
+    // The phase's own MCP servers and plugin set (steady-console phase 10,
+    // #575): a resume — a watch landing, a recover rung — used to spawn with
+    // neither, so a phase resumed mid-work lost every tool its plan chose it
+    // for. Resolved before the record is flipped: under `require` with a
+    // server down nothing spawns, and the phase parks as the boarding parks it.
+    const loads = await this.sessionLoads(phase);
+    if (loads.park) {
+      if (opts.onMcpPark !== 'refuse') {
+        this.parkOnMcp(phase, loads.mcp, 'resume');
+        this.persist();
+      }
+      return { parked: loads.park };
+    }
+
+    // A board read once more when the first gave none (steady-console phase 3,
+    // #522's sweep): the closeout procedure says what the board "still reads",
+    // and over a board nobody read that sentence told a finished session its
+    // handoff had never been written. Still unreadable, the procedure is left
+    // out and the session is told the board could not be read.
+    let board = await this.board();
+    if (boardWordOf(board, phase) === 'unreadable') board = await this.board();
+    const unread = boardWordOf(board, phase) === 'unreadable';
+    if (unread && opts.closeout !== false) {
+      this.record('phase.brief-degraded', {
+        asked: 'closeout', board: 'unreadable',
+        reason: `the board could not be read (${boardUnreadWhy(board)}) — the resume carries no closeout procedure`,
+      }, phase);
+    }
     // The operator's words first — they are the newest fact and the reason this
     // resume exists — then what the phase already knows went wrong, then the
     // closeout procedure. A resumed session has the earlier transcript in its
@@ -3803,10 +4113,18 @@ export abstract class RunnerControl extends RunnerBase {
     // something it has never seen.
     const prompt = [
       instruction.trim(),
+      // A person's answers to this phase's own steps (#578): a resume is a
+      // re-board too, and the answer the instruction above may not carry —
+      // an earlier one, or one given before a restart — rides with it.
+      answeredStepsBlock(record.answeredSteps).replace(/^\s*---\s*/, '').trim(),
       ...(opts.closeout === false ? [] : [
         this.retryContext(record, haltedWith),
-        closeoutPrompt(state.slug, phase, board.states[phase] ?? 'unknown',
-          state.gitMode === 'new-branch' ? `pe/${state.slug}` : undefined),
+        unread
+          ? `The console could not read the plan's board just now (${boardUnreadWhy(board)}), so it cannot tell you `
+            + `what the board says of phase ${phase}. Carry on with the instruction above; when the phase is finished, `
+            + 'close it out as the skill\'s phase-finish mode says.'
+          : closeoutPrompt(state.slug, phase, boardWordOf(board, phase),
+            state.gitMode === 'new-branch' ? `pe/${state.slug}` : undefined),
       ]),
     ].filter(Boolean).join('\n\n---\n\n');
 
@@ -3837,6 +4155,8 @@ export abstract class RunnerControl extends RunnerBase {
     record.status = 'running';
     record.startedAt ??= new Date().toISOString();
     record.attemptStartedAt = new Date().toISOString();
+    // The phase starts again, so the run's `nothing-ready` halt is disproved (steady-console phase 3, #508).
+    this.liftNothingReady(phase, 'recovery');
     // A usage wall ends with its park (control-tower phase 54, #78).
     delete record.usageWall;
     this.clearWallProbe(phase);
@@ -3849,6 +4169,8 @@ export abstract class RunnerControl extends RunnerBase {
       outcome = await this.spawnSession(phase, 'resume', {
         resumeFrom: gate.resume,
         prompt,
+        // Its MCP file, `--strict-mcp-config`, its plugin set (#575).
+        ...loads.request,
         // The tree the phase worked in — its lane when it had one. Resuming a
         // lane session in the shared root hands it a checkout without its own
         // commits and on the wrong branch, and it would then "fix" a phase it
@@ -3858,7 +4180,7 @@ export abstract class RunnerControl extends RunnerBase {
         addDirs: this.addDirsFor(phase),
         model: record.model ?? state.model,
         effort: record.effort ?? state.effort,
-        name: opts.name ?? `${state.slug} p${phase} recover`,
+        name: opts.name ?? laneSessionName(state.slug, phase, 'recover'),
         settings: this.settingsPath ?? undefined,
         permissionProfile: this.profile(),
         // A plan a person just approved (control-tower phase 11, #34): the SAME
@@ -4369,12 +4691,30 @@ export abstract class RunnerControl extends RunnerBase {
    * in somebody's call site at 2am.
    */
   releaseHold(by?: string, reason?: string): boolean {
-    if (!this.state?.hold) return false;
-    this.state.hold = null;
-    this.record('run.released', { ...(by ? { by } : {}), ...(reason ? { reason } : {}) });
+    const state = this.state;
+    if (!state?.hold) return false;
+    state.hold = null;
+    // A release is a resume, for the queue (steady-console phase 45, #670).
+    // A record no admission of this loop stands behind keeps nothing the hold
+    // left on it — the holder it was told is the hold's, or the cap's of when
+    // the hold was placed — and the loop is woken, so its next pass boards it.
+    const dropped: number[] = [];
+    for (const record of Object.values(state.phases)) {
+      if (!record.waitingOn?.length || this.lanes.has(record.phase)) continue;
+      if (record.status !== 'pending' && record.status !== 'queued') continue;
+      if (this.deps.scheduler?.entryOf(state.id, record.phase)) continue;
+      endLockWait(record);
+      dropped.push(record.phase);
+    }
+    this.record('run.released', { ...(by ? { by } : {}), ...(reason ? { reason } : {}), ...(dropped.length ? { dropped } : {}) });
     this.persist();
-    this.emit('run', { state: this.state });
+    this.emit('run', { state });
     this.deps.scheduler?.poll();
+    // The entries still waiting say what holds them NOW: a full session cap
+    // stops the scan above before it labels them, so without this they kept
+    // naming the hold they no longer wait on.
+    this.deps.scheduler?.relabel(state.id);
+    this.wake.resolve();
     return true;
   }
 
@@ -4423,6 +4763,33 @@ export abstract class RunnerControl extends RunnerBase {
     this.emit('run', { state });
     this.wake.resolve();
     return { ok: true, changed: true };
+  }
+
+  /**
+   * Let a kept lane go (steady-console phase 14, #475) — the lane verb
+   * `unkeep`, *Release the lane* on the `lane-kept-overdue` item. The phase's
+   * `keepsLane` is dropped: what it stood on stays where it is (the job runs
+   * on, the paths stay as they are), the phase waits on its own clock as
+   * before, and its siblings board on the next pass — the loop is woken, so a
+   * run waiting in it for the keep's job reads the board at once. Journalled
+   * `phase.lane-unkept` with who, and the keep as it stood. A phase that keeps
+   * nothing is a 409: there is nothing to let go.
+   */
+  unkeep(phase: number, actor: Actor):
+    { ok: true; kept: NonNullable<PhaseRecord['keepsLane']> } | { ok: false; status: number; error: string } {
+    const state = this.state;
+    if (!state) return { ok: false, status: 409, error: 'no run' };
+    const record = state.phases[String(phase)];
+    const keep = record?.keepsLane;
+    if (!record || !keep) return { ok: false, status: 409, error: `${state.slug} P${phase} keeps no lane — there is nothing to let go` };
+    delete record.keepsLane;
+    const { reason: why, ...who } = actor;
+    this.record(LANE_UNKEPT_EVENT, laneUnkeptData(keep, { ...who, ...(why ? { why } : {}) }), phase);
+    this.persist();
+    this.emit('phase', { phase, status: record.status });
+    this.emit('run', { state });
+    this.wake.resolve();
+    return { ok: true, kept: keep };
   }
 
   /**
@@ -5211,6 +5578,50 @@ export abstract class RunnerControl extends RunnerBase {
   }
 
   /**
+   * `resume` on a run HALTING on `plan-unreadable` (steady-console phase 3,
+   * #504) — the halt's cause asked again, the way `resumePause()` cancels a
+   * pause. The board is read, and so is the halted phase's boot prompt when
+   * that read stopped it; when both answer, the halt is lifted
+   * (`run.halt-cleared {why: 'resume'}`), the run reads `running` again and the
+   * drain's loop drives instead of waiting for every live lane to end — the
+   * measured halt's cause was gone in 70 s while two lanes held it for an hour.
+   *
+   * `null`: there is no such halt to lift (not driving, not halting, another
+   * kind) — the caller's own answer stands. `{ok: false, why}`: the engine
+   * still does not answer, in `describeUnreadable`'s words.
+   */
+  async retryUnreadableHalt(): Promise<{ ok: true } | { ok: false; why: string } | null> {
+    const state = this.state;
+    if (!state || !this.driving || state.status !== 'halting' || state.halt?.kind !== 'plan-unreadable') return null;
+    const halt = state.halt;
+    const board = await this.board();
+    if (board.error) {
+      return { ok: false, why: board.unreadable ? describeUnreadable(board.unreadable) : board.error };
+    }
+    if (halt.phase != null && /boot prompt/.test(halt.reason)) {
+      const boot = readBootPrompt(await this.engine(['--boot-prompt', String(halt.phase)], {
+        ...LOCK_MIRROR_ENV, ...this.issuePolicyEnv(), ...this.briefEnv(),
+      }));
+      if (boot.kind !== 'ok') {
+        return { ok: false, why: boot.kind === 'error' ? boot.error : describeUnreadable(boot.unreadable) };
+      }
+    }
+    // Something else may have moved the run while the engine was asked.
+    if (state.halt !== halt || state.status !== 'halting') return null;
+    this.record('run.halt-cleared', { kind: halt.kind, reason: halt.reason, why: 'resume', ...(halt.phase != null ? { phase: halt.phase } : {}) });
+    if (state.finishedReason === halt.reason) delete state.finishedReason;
+    state.halt = null;
+    state.resolved = null;
+    setRunState(state, this.resumedStatus());
+    // The halted phase's lane told the loop to stop admitting; that stop is lifted with the halt.
+    if (halt.phase != null) this.liftedStops.add(halt.phase);
+    this.persist();
+    this.emit('run', { state });
+    this.wake.resolve();
+    return { ok: true };
+  }
+
+  /**
    * Stop now: the child gets SIGTERM so its own SessionEnd hooks still run.
    *
    * `actor` is who asked (LFC-6, SHD-3): it rides `run.stop-requested` as it
@@ -5333,12 +5744,17 @@ export abstract class RunnerControl extends RunnerBase {
       }
       return { ok: false, reason: this.phaseMismatch(phase) ?? `phase ${phase} is not running` };
     }
-    if (record?.status === 'verifying' || record?.status === 'awaiting-verification') {
+    // A card asks a person: no command runs, so there is nothing to stop —
+    // the answer is the card's (steady-console phase 18, #476).
+    if (record?.status === 'awaiting-verification') {
       return {
         ok: false,
-        reason: `phase ${phase} is being verified — its session already ended, so there is nothing to stop`,
+        reason: `phase ${phase} is waiting on a person, not running a command — answer its sign-off item on Your turn`,
       };
     }
+    // The verdict's pass in flight is cancelled, not refused (#476): the hang
+    // item's *Cancel this verification* is this door.
+    if (record?.status === 'verifying') return this.cancelVerification(phase, lane, actor);
 
     this.clearFreezeTimer(lane);
     if (lane.frozen) {
@@ -5348,6 +5764,13 @@ export abstract class RunnerControl extends RunnerBase {
       lane.frozen = null;
     }
     lane.stopped = { at: new Date().toISOString(), by };
+    // The lane's sessionless work stops where it stands (steady-console phase
+    // 16, #528): a pre-boot baseline, its `Setup:` or a heavy seat it waits for
+    // — and a baseline measuring beside the session — run under this handle,
+    // so the stop is not answered only once their last line has run. The
+    // boarding reads `lane.stopped` when the baseline returns and settles the
+    // phase `interrupted` there, its grant and lock given back.
+    lane.abort?.abort();
     // Named on the session before anything signals it.
     lane.handle?.markEnding?.('stop', `stopped by ${by}`);
     const pid = lane.pid;
@@ -5364,6 +5787,38 @@ export abstract class RunnerControl extends RunnerBase {
     // The same attribution field as the run-level stop (LFC-6): a lane's stop
     // and a run's carry the one actor shape, whichever verb was pressed.
     this.record('phase.stop-requested', { pid: pid ?? null, ...actor }, phase);
+    this.persist();
+    this.emit('run', { state });
+    return { ok: true };
+  }
+
+  /**
+   * Cancel a verdict's pass in flight (steady-console phase 18, #476) — the
+   * hang item's *Cancel this verification*, which is this lane's stop. What
+   * runs now is written on the lane, and the lane's abort — which the pass
+   * runs under, joined with the run's — fires: `runOne` cuts the command's
+   * whole tree through the ladder, the pass starts nothing after it, and on
+   * its return the phase parks `verify-cancelled` (`verifyCancelled`): not a
+   * red, not charged, no ledger row, and Re-check runs it again.
+   */
+  private cancelVerification(
+    phase: number, lane: Lane, actor: ReturnType<typeof asActor>,
+  ): { ok: true } | { ok: false; reason: string } {
+    const state = this.state!;
+    if (lane.cancelVerify) return { ok: true };
+    const entry = state.verifying?.[String(phase)];
+    const now = this.now();
+    const started = Date.parse(entry?.commandStartedAt ?? '');
+    lane.cancelVerify = {
+      at: now.toISOString(), by: actor.by,
+      command: entry?.command ?? '',
+      // The command's own pid — absent while it waits for its process.
+      pid: entry?.purpose === 'verify' && entry.consolePid != null ? entry.pid ?? null : null,
+      elapsedMs: entry?.pid != null && Number.isFinite(started) ? Math.max(0, now.getTime() - started) : 0,
+      limitMs: entry?.limitMs ?? null,
+    };
+    (lane.abort ??= new AbortController()).abort('stop');
+    this.record('phase.stop-requested', { pid: lane.cancelVerify.pid, ...actor }, phase);
     this.persist();
     this.emit('run', { state });
     return { ok: true };
@@ -5837,6 +6292,21 @@ export abstract class RunnerControl extends RunnerBase {
   }
 
   /**
+   * The operator took a waiver back (steady-console phase 26): the line runs
+   * again at the phase's next verification; journalled `phase.verify-waive-revoked`.
+   */
+  unwaiveVerifyLine(phase: number, fp: string, by: string): VerifyWaiver | null {
+    const state = this.state;
+    if (!state?.phases[String(phase)]) return null;
+    const removed = removeVerifyWaiver(state, phase, fp);
+    if (!removed) return null;
+    this.record('phase.verify-waive-revoked', { by, line: removed.text, fp: removed.fp, waivedBy: removed.by }, phase);
+    this.persist();
+    this.emit('run', { state });
+    return removed;
+  }
+
+  /**
    * A person answered the errand this live run's phase is parked on
    * (control-tower phase 88, #124): `applyErrandAnswer` on the live record,
    * journalled and persisted here, because only the runner writes its state.
@@ -5925,9 +6395,11 @@ export abstract class RunnerControl extends RunnerBase {
     this.persist();
   }
 
-  /** The person cards this run is waiting on — `cardId → {phase, until}` (WAI-10). */
+  /** The person cards this run is waiting on — `cardId → {phase, until, since}` (WAI-10). */
   private readonly personCards = new Map<string, {
     phase: number; until: string;
+    /** When the card went up (ms) — the lane's `awaiting-person` clock (steady-console phase 15, N-37). */
+    since: number;
     /** A TOOL card: when it went up and the call it holds — credited back to that call's wait (#206). */
     held?: { since: number; toolUseId?: string };
   }>();
@@ -5946,7 +6418,7 @@ export abstract class RunnerControl extends RunnerBase {
     const state = this.state;
     if (!state) return;
     this.personCards.set(card.id, {
-      phase, until: card.until,
+      phase, until: card.until, since: this.now().getTime(),
       ...(card.tool ? { held: { since: this.now().getTime(), ...(card.toolUseId ? { toolUseId: card.toolUseId } : {}) } } : {}),
     });
     const soonest = [...this.personCards.values()].map((c) => c.until).sort()[0];
@@ -5955,6 +6427,22 @@ export abstract class RunnerControl extends RunnerBase {
     this.record('run.waiting-person', { phase, cardId: card.id, until: card.until, on: card.on, cards: this.personCards.size });
     this.persist();
     this.emit('run', { state });
+  }
+
+  /**
+   * The person cards open on phase N (steady-console phase 15, N-37): the
+   * oldest one's raise, the soonest one's expiry (epoch ms) and how many — what
+   * `LaneSignals.awaitingPerson` reads; undefined when none stands.
+   */
+  personCardsOn(phase: number): { sinceMs: number; untilMs: number; cards: number } | undefined {
+    const open = [...this.personCards.values()].filter((card) => card.phase === phase);
+    if (!open.length) return undefined;
+    const untils = open.map((card) => Date.parse(card.until)).filter(Number.isFinite);
+    return {
+      sinceMs: Math.min(...open.map((card) => card.since)),
+      untilMs: untils.length ? Math.min(...untils) : Math.min(...open.map((card) => card.since)),
+      cards: open.length,
+    };
   }
 
   /** The card is down — answered, expired or the run ended. The wait ends with the LAST card. */
@@ -5968,6 +6456,13 @@ export abstract class RunnerControl extends RunnerBase {
     const lane = card?.held ? this.lanes.get(card.phase) : undefined;
     if (lane && card?.held) {
       creditHeldTime(lane.signals, { ...card.held, until: this.now().getTime() });
+    }
+    // The lane's last card is down (N-37): its silence clock starts HERE — the
+    // time it stood on a person was never the session's silence.
+    const phaseLane = card ? this.lanes.get(card.phase) : undefined;
+    if (phaseLane && !this.personCardsOn(card!.phase)) {
+      phaseLane.signals.lastProductiveAt = Math.max(phaseLane.signals.lastProductiveAt, this.now().getTime());
+      delete phaseLane.signals.awaitingPerson;
     }
     if (this.personCards.size) {
       state.waitUntil = [...this.personCards.values()].map((c) => c.until).sort()[0];
@@ -6101,8 +6596,12 @@ export abstract class RunnerControl extends RunnerBase {
     // arm's, same knobs: every word counted, a repeat inside the cooldown
     // collapsed into the act that stands, a word past its cap recorded and not
     // acted on. The record is otherwise untouched.
-    const charge = chargeDeclaration(record, declared.status, { now: this.now().getTime(), cooldownMs: declarationCooldownFor(declared.status) });
-    if (charge.verdict !== 'act') {
+    // …save the context wrap-up's `partial` the console asked this session
+    // for (#539), acted on and not counted — `routeOutcome`'s rule.
+    const asked = consoleAskedDeclaration(record, declared.status, { reason: declared.reason, sessionId: declared.session_id }, this.now().getTime());
+    if (asked) this.record(DECLARATION_UNCOUNTED_EVENT, { status: declared.status, why: 'console-asked', sessionId: asked, by }, phase);
+    const charge = asked ? null : chargeDeclaration(record, declared.status, { now: this.now().getTime(), cooldownMs: declarationCooldownFor(declared.status) });
+    if (charge && charge.verdict !== 'act') {
       this.record(DECLARATION_REFUSED_EVENT, {
         status: charge.status, why: charge.verdict === 'cooled' ? 'cooldown' : 'cap', count: charge.count, max: charge.max,
         refused: charge.refused, ...(charge.cooldownMs !== undefined ? { cooldownMs: charge.cooldownMs } : {}),
@@ -6284,9 +6783,14 @@ export abstract class RunnerControl extends RunnerBase {
    * Refused, touching nothing, for a phase in a lane (steer it, or leave a note
    * for its next attempt) and for one the record already calls done.
    */
-  boardAtBoundary(
+  async boardAtBoundary(
     phase: number, opts: { instruction?: string; actor: StartActor },
-  ): { ok: true; brief: BoardingBrief; sessionId: string | null } | { ok: false; reason: string } {
+  ): Promise<{ ok: true; brief: BoardingBrief; sessionId: string | null; heldBehind?: { phase: number; paths: number } } | { ok: false; reason: string }> {
+    if (!this.state) return { ok: false, reason: 'no run is loaded' };
+    // Asked FIRST, so everything below stays one synchronous step: a keep over
+    // uncommitted work this phase's scope meets (steady-console phase 14,
+    // #533) — the press is taken and waits behind it, and says so.
+    const heldBehind = await this.dirtyKeeperAhead(phase);
     const state = this.state;
     if (!state) return { ok: false, reason: 'no run is loaded' };
     const record = phaseRecord(state, phase);
@@ -6297,6 +6801,13 @@ export abstract class RunnerControl extends RunnerBase {
       };
     }
     if (record.status === 'done') return { ok: false, reason: `phase ${phase} is done — there is nothing to board` };
+    // A phase withdrawn from the queue is refused by name (steady-console
+    // phase 22, #483): the hint below used to be taken, answered 200, and
+    // swallowed by the candidates' withdrawal filter — 14 presses in three days.
+    const withdrawn = this.withdrawnRefused(phase, 'board-at-boundary', opts.actor?.by);
+    if (withdrawn) return { ok: false, reason: withdrawn };
+    // The park this phase's own ask raised goes with the answer (#576).
+    this.liftAnsweredPark(phase, opts.actor?.by);
     const at = new Date().toISOString();
     const situation = personSituationOf(record);
     const own = record.resumeSessionId ?? record.sessionId ?? null;
@@ -6312,14 +6823,83 @@ export abstract class RunnerControl extends RunnerBase {
     // Already waiting in `admit()`? Its entry takes the reservation where it stands.
     this.deps.scheduler?.reserveQueued(state.id, phase);
     this.record('phase.board-at-boundary', {
-      brief: hint.brief, sessionId: own, ...(instruction ? { instruction: instruction.slice(0, 500) } : {}), ...opts.actor,
+      brief: hint.brief, sessionId: own, ...(instruction ? { instruction: instruction.slice(0, 500) } : {}),
+      ...(heldBehind ? { heldBehind } : {}), ...opts.actor,
     }, phase);
     this.persist();
     this.emit('phase', { phase, status: record.status });
     this.emit('run', { state });
     this.haltSignal.dispatchEvent(new Event('wake'));
     if (this.driving) this.wake.resolve();
-    return { ok: true, brief: hint.brief, sessionId: own };
+    return { ok: true, brief: hint.brief, sessionId: own, ...(heldBehind ? { heldBehind } : {}) };
+  }
+
+  /**
+   * Lift the run's park that phase `phase`'s own ask raised, as a person's
+   * answer boards that phase again (steady-console phase 22, #576). The park
+   * was about ONE phase — its session asked (`needs-human`), held a plan, or a
+   * card nobody answered parked it (`ANSWERED_PARK_KINDS`) — and the run
+   * stopped admitting while live siblings drained. The answer used to hint the
+   * phase and leave the run `halting` behind the slowest sibling (52 minutes on
+   * the hub's `d11854dba028`, then open-ended), and `resume` refused a run
+   * reading `halting`. Now the run drives again at once, the answered phase
+   * boards at its first scope-free boundary, and its lane's stop is forgotten
+   * as a lifted halt's is (#504). A park about another phase, a halt that is
+   * not a park, or a loop that is not driving is left as it stands.
+   */
+  protected liftAnsweredPark(phase: number, by?: string): boolean {
+    const state = this.state;
+    const halt = state?.halt;
+    if (!state || !halt || !this.driving || halt.phase !== phase) return false;
+    if (!(ANSWERED_PARK_KINDS as readonly string[]).includes(halt.kind ?? '')) return false;
+    if (!(state.status === 'parked' || (state.status === 'halting' && this.parkPending))) return false;
+    this.record('run.park-lifted', {
+      kind: halt.kind, reason: halt.reason, why: 'the step that parked it was answered', ...(by ? { by } : {}),
+      ...(halt.approvalId ? { approvalId: halt.approvalId } : {}),
+    }, phase);
+    if (state.finishedReason === halt.reason) delete state.finishedReason;
+    state.halt = null;
+    this.parkPending = false;
+    setRunState(state, this.resumedStatus());
+    // The parked phase's lane told the loop to stop admitting; that stop is lifted with the park.
+    this.liftedStops.add(phase);
+    return true;
+  }
+
+  /**
+   * The refusal of a verb that would board a phase WITHDRAWN from the queue
+   * (steady-console phase 22, #483) — or null when it is not withdrawn. The
+   * one thing it writes is `phase.withdrawn-refused {verb, at, by}`: the
+   * withdrawal's moment and author, and who pressed. Nothing is reset, hinted
+   * or queued; `POST /api/queue/requeue` is the door that lifts it.
+   */
+  withdrawnRefused(phase: number, verb: 'retry' | 'resume-phase' | 'closeout' | 'board-at-boundary', pressedBy?: string): string | null {
+    const state = this.state;
+    const mark = state?.phases?.[String(phase)]?.queueControl?.withdrawn;
+    if (!state || !mark) return null;
+    this.record('phase.withdrawn-refused', { verb, at: mark.at, by: mark.by, ...(pressedBy ? { pressedBy } : {}) }, phase);
+    return withdrawnRefusal(mark, state.slug, phase);
+  }
+
+  /**
+   * The lowest phase of this run that keeps its lane over UNCOMMITTED work in
+   * a scope this phase's meets (steady-console phase 14, #533), with its path
+   * count — or null. Such a keep boards before a person's press, so the press
+   * is taken and waits behind it.
+   */
+  protected async dirtyKeeperAhead(phase: number): Promise<{ phase: number; paths: number } | null> {
+    const state = this.state;
+    if (!state) return null;
+    const keepers = Object.values(state.phases)
+      .filter((record) => record.phase !== phase && (record.keepsLane?.paths ?? 0) > 0 && KEEPER_STATUSES.includes(record.status)
+        && !this.lanes.get(record.phase)?.grant)
+      .sort((a, b) => a.phase - b.phase);
+    if (!keepers.length) return null;
+    const scope = await this.scopeFor(phase);
+    for (const record of keepers) {
+      if (scopesIntersect(await this.scopeFor(record.phase), scope)) return { phase: record.phase, paths: record.keepsLane!.paths };
+    }
+    return null;
   }
 
   /**
@@ -6331,8 +6911,12 @@ export abstract class RunnerControl extends RunnerBase {
    * forward. Absent means a press: every caller that predates the word is a
    * button or a harness.
    */
-  retry(phase: number, override?: RetryOverride, opts: { press?: boolean; reason?: string } = {}): void {
-    if (!this.state) return;
+  retry(phase: number, override?: RetryOverride, opts: { press?: boolean; reason?: string; by?: string } = {}): string | null {
+    if (!this.state) return null;
+    // Withdrawn from the queue (steady-console phase 22, #483): refused by
+    // name, nothing reset — the candidates' filter would swallow the re-board.
+    const withdrawn = this.withdrawnRefused(phase, 'retry', opts.by);
+    if (withdrawn) return withdrawn;
     const press = opts.press ?? true;
     const record = phaseRecord(this.state, phase);
     // Read before the reset, which is the start of a new attempt: the person
@@ -6346,7 +6930,10 @@ export abstract class RunnerControl extends RunnerBase {
     // The override rides the same one reset for the same reason — the live and
     // stored paths must not disagree about what a Retry-with-edits leaves
     // behind, and this is the third time that class of drift has cost a day.
-    resetForRetry(record, { by: press ? 'operator' : 'console', override, journal: this.declarationSink() });
+    // A proof the console owes survives it (#658): on a phase the board reads
+    // done no fresh attempt boards — the next tick's reconcile used to close
+    // the reset record "not verified by this run". Kept, the drive re-runs it.
+    resetForRetry(record, { by: press ? 'operator' : 'console', override, journal: this.declarationSink(), keepOwed: true });
     this.ladderSeen.delete(phase);
     if (press) resetStreak(this.state);
     this.state.halt = null;
@@ -6390,6 +6977,7 @@ export abstract class RunnerControl extends RunnerBase {
     // phase 86, #128): the Retry used to re-set the hint and wait for that lane
     // to end, so a phase a person pressed for sat unqueued for the whole of it.
     if (this.driving) this.wake.resolve();
+    return null;
   }
 
   /**

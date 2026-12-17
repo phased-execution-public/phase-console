@@ -13,6 +13,9 @@ setup() {
   # The suites' re-export and the reporter it names, which the console ships.
   cp "$PE_DIR/viewer/test/suite-ledger.mjs" "$VIEWER_DIR/test/"
   cp "$PE_DIR/viewer/server/runner/suite-ledger.mjs" "$VIEWER_DIR/server/runner/"
+  # The preload every bounded `node --test` of gates.sh names (NODE_TEST_BOUND's
+  # --import, #666): without it node stops on ERR_MODULE_NOT_FOUND before a test runs.
+  cp "$PE_DIR/viewer/test/flush-stdout.mjs" "$VIEWER_DIR/test/"
   cat > "$VIEWER_DIR/test/whole.test.ts" <<'TS'
 import test from 'node:test';
 test('one', () => {});
@@ -62,9 +65,26 @@ TS
 }
 
 @test "gates-suite: a planned file the ledger never names is a gap" {
-  printf 'test/whole.test.ts\t3\t3\n' > "$BATS_TEST_TMPDIR/ledger"
+  printf 'test/whole.test.ts\t3\t3\t3\n' > "$BATS_TEST_TMPDIR/ledger"
   run "$SYS_BASH" -c 'g=$1 l=$2; set --; source "$g" && suite_gaps "$l" test/whole.test.ts test/missing.test.ts' _ \
     "$PE_SCRIPTS/gates.sh" "$BATS_TEST_TMPDIR/ledger"
   [ "$status" -eq 1 ]
   [[ "$output" == *"suite gap: test/missing.test.ts never reported"* ]]
+}
+
+@test "gates-suite: fewer reported than the fourth column declares names the late-registration gap" {
+  # N-40 (steady-console phase 33): a file that DECLARES more top-level tests
+  # than it reported lost the rest to a top-level await under --test-force-exit.
+  printf 'test/whole.test.ts\t1\t1\t3\n' > "$BATS_TEST_TMPDIR/ledger"
+  run "$SYS_BASH" -c 'g=$1 l=$2; set --; source "$g" && suite_gaps "$l" test/whole.test.ts' _ \
+    "$PE_SCRIPTS/gates.sh" "$BATS_TEST_TMPDIR/ledger"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"suite gap: test/whole.test.ts declares 3 top-level tests and reported 1 — a test registered after a top-level await never ran under --test-force-exit"* ]]
+}
+
+@test "gates-suite: a dash in the fourth column skips the declared check" {
+  printf 'test/whole.test.ts\t1\t1\t-\n' > "$BATS_TEST_TMPDIR/ledger"
+  run "$SYS_BASH" -c 'g=$1 l=$2; set --; source "$g" && suite_gaps "$l" test/whole.test.ts' _ \
+    "$PE_SCRIPTS/gates.sh" "$BATS_TEST_TMPDIR/ledger"
+  [ "$status" -eq 0 ]
 }

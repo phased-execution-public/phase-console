@@ -17,15 +17,16 @@
  * `fixture()`) — for the anchor their clock is fixed to, and to know the lane
  * is up before they look for it.
  */
+import { spawn } from 'node:child_process';
 import { appendFileSync, chmodSync, copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { environmentReport } from '../../server/env-doctor.ts';
-import { sandbox, spawnConsole } from '../../test/spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole } from '../../test/spawn-console.ts';
 import { reap } from './reap.ts';
-import { seed } from './seed.ts';
+import { TERMINAL_SESSION, seed } from './seed.ts';
 
 const VIEWER = fileURLToPath(new URL('../..', import.meta.url));
 const at = process.argv.indexOf('--port');
@@ -98,6 +99,8 @@ if (realMachine) {
   );
   box.env.HOME = home;
   stub('security', './stub-security.mjs');
+  // The seeded profiles' logins, which the stub answers beside the machine's (`seed.ts`).
+  box.env.PHASE_CONSOLE_E2E_KEYCHAIN = join(box.stateHome, 'e2e-keychain.json');
   box.env.PHASE_CONSOLE_TAILSCALE_BIN = stub('tailscale', './stub-tailscale.mjs');
   box.env.PHASE_CONSOLE_USAGE_BASE = await usageEndpoint(anchor);
 }
@@ -116,10 +119,19 @@ function usageEndpoint(at: number): Promise<string> {
     seven_day: { utilization: 34, resets_at: iso(4 * 86_400_000) },
     seven_day_opus: { utilization: 6, resets_at: iso(4 * 86_400_000) },
   };
+  // One seeded login's window is full (`seed.ts` `seedAccounts`), so a strip reads *At its limit*; the
+  // two the breaker set aside are never read — a good read would contradict them and lift them.
+  const walled = { ...reading, five_hour: { utilization: 100, resets_at: iso(2 * 3_600_000) } };
   const server = createServer((req, res) => {
     const usage = (req.url ?? '').split('?')[0] === '/api/oauth/usage';
+    const full = req.headers.authorization === 'Bearer e2e-walled';
+    if (usage && req.headers.authorization === 'Bearer e2e-unread') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(usage ? JSON.stringify(reading) : '{}');
+    res.end(usage ? JSON.stringify(full ? walled : reading) : '{}');
   });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -163,16 +175,23 @@ const sandboxDir = dirname(box.root);
 if (process.env.PHASE_CONSOLE_E2E_ROOTS)
   appendFileSync(process.env.PHASE_CONSOLE_E2E_ROOTS, `${sandboxDir}\n`);
 
+// A person's own terminal: a process that only stays, reported by the hook as
+// a session that edited `aws` — the Sessions row design §5 draws beside the lane.
+const terminal = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1 << 30)', sandboxDir], {
+  stdio: 'ignore',
+});
+
 let ending = false;
 function end(code: number): void {
   if (ending) return;
   ending = true;
+  terminal.kill('SIGKILL');
   // The console first, so its own shutdown ladders its lanes; then whatever
   // it left — a lane is detached, and survives a console that died before its
   // ladder ran — reaped by process group BEFORE the directory goes (#90).
   const done = (): void => {
-    void reap(sandboxDir).finally(() => {
-      box.cleanup();
+    void reap(sandboxDir).finally(async () => {
+      await endConsoles(box, [child]);
       process.exit(code);
     });
   };
@@ -232,6 +251,30 @@ function call(path: string, method = 'GET', body?: unknown): Promise<Reply> {
 }
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** The presence hook's word for that terminal: started four minutes ago on ttys003, one edit since. */
+async function reportTerminal(): Promise<void> {
+  const transcript = join(sandboxDir, 'terminal.jsonl');
+  const edit = {
+    timestamp: new Date(anchor - 4 * 60_000).toISOString(),
+    message: {
+      role: 'assistant',
+      content: [{ type: 'tool_use', name: 'Edit', input: { file_path: join(box.root, 'aws', 'main.tf') } }],
+    },
+  };
+  writeFileSync(transcript, `${JSON.stringify(edit)}\n`);
+  const reported = await call('/hooks/session', 'POST', {
+    session_id: TERMINAL_SESSION,
+    event: 'SessionStart',
+    cwd: box.root,
+    source: 'startup',
+    at: new Date(anchor - 4 * 60_000).toISOString(),
+    pid: terminal.pid,
+    tty: 'ttys003',
+    transcript_path: transcript,
+  });
+  if (reported.status !== 200) throw new Error(`the terminal's SessionStart answered ${reported.status}`);
+}
+
 async function goLive(): Promise<void> {
   for (let i = 0; i < 300; i++) {
     try {
@@ -241,6 +284,7 @@ async function goLive(): Promise<void> {
     }
     await sleep(100);
   }
+  await reportTerminal();
   // The prelude's three required answers, as a person gives them at the door.
   const started = await call(`/api/run/${info.tourPlan}/start`, 'POST', {
     resumeOnRestart: true,

@@ -38,7 +38,15 @@ test('BB-2: the wait answers when the predicate becomes true — not on the next
   const svc = await service(root);
   try {
     const run = storedRun(root, 'pausing');
+    // The predicate turns true 150 ms after the wait has started its clock, not after
+    // the request was sent: on a loaded machine the request's own dispatch outlasted
+    // most of the 150 ms, and the wait measured from its start answered after 15 ms.
+    let entered!: () => void;
+    const waitStarted = new Promise<void>((resolve) => { entered = resolve; });
+    const waitFor = svc.waitFor.bind(svc);
+    svc.waitFor = (...args: Parameters<typeof waitFor>) => { const answer = waitFor(...args); entered(); return answer; };
     const waiting = call(svc, 'GET', '/api/run/alpha/wait?for=status:paused&timeout=20');
+    await Promise.race([waitStarted, waiting]); // a refused request answers without waiting
     await new Promise((resolve) => setTimeout(resolve, 150));
     run.status = 'paused';
     saveRun(run);

@@ -64,7 +64,15 @@ const ALLOWED: string[] = [];
  */
 const WALLED: Array<[string, string]> = [];
 
-/** Every file under `scripts/` and `.github/scripts/`, all the way down, plus both package.json files. */
+/**
+ * The GitHub Actions workflows this repository may carry, by file name. None in
+ * the free tree. In the Pro tree, one: the read-only CI that runs
+ * `scripts/gates.sh --quick` (DX-004, the platform audit of 2026-12) — a
+ * `proPath`, so the free copy of this list stays empty with the tree it reads.
+ */
+const WORKFLOWS: string[] = [];
+
+/** Every file under `scripts/`, `.github/scripts/` and `.github/workflows/`, all the way down, plus both package.json files. */
 const surface = (root = REPO): string[] => {
   const out: string[] = [];
   const walk = (rel: string) => {
@@ -74,7 +82,7 @@ const surface = (root = REPO): string[] => {
       else out.push(child);
     }
   };
-  for (const dir of ['scripts', '.github/scripts']) {
+  for (const dir of ['scripts', '.github/scripts', '.github/workflows']) {
     if (existsSync(join(root, dir))) walk(dir);
   }
   for (const rel of ['package.json', 'viewer/package.json']) {
@@ -101,7 +109,7 @@ const channelsIn = (root = REPO, allowed = ALLOWED): string[] => {
 };
 
 describe('no registry, no tap — the channels this product withdrew', () => {
-  it('names none of them in scripts/, .github/scripts/ or either package.json', () => {
+  it('names none of them in scripts/, .github/scripts/, .github/workflows/ or either package.json', () => {
     const found = channelsIn();
     assert.deepEqual(
       found,
@@ -125,6 +133,7 @@ describe('no registry, no tap — the channels this product withdrew', () => {
         ['scripts/ship.sh', 'npm publish --access public\n'],
         ['scripts/deeper/still.sh', 'brew tap somebody/tools\n'],
         ['.github/scripts/fetch.sh', 'curl https://registry.npmjs.org/x\n'],
+        ['.github/workflows/ship.yml', 'jobs:\n  ship:\n    steps:\n      - run: npm publish\n'],
         ['package.json', '{"homepage": "https://github.com/x/homebrew-tools"}\n'],
         ['viewer/package.json', '{"notes": "see Formula/x.rb"}\n'],
       ];
@@ -149,9 +158,21 @@ describe('no registry, no tap — the channels this product withdrew', () => {
     }
   });
 
-  it('has no GitHub Actions at all', () => {
-    // There is no CI: scripts/gates.sh and the pre-push hook are the gates.
-    assert.equal(existsSync(join(REPO, '.github', 'workflows')), false, '.github/workflows is back');
+  it('has no GitHub Actions but the ones it names, and those read only', () => {
+    // scripts/gates.sh and the pre-push hook are the release gates. A workflow
+    // may run gates and nothing else: a new one is a deliberate act that names
+    // itself in WORKFLOWS, and none may ask for a write, read a secret or name
+    // a channel (the walk above reads `.github/workflows/`) — so nothing in
+    // this repository publishes on its own.
+    const dir = join(REPO, '.github', 'workflows');
+    const present = existsSync(dir) ? readdirSync(dir).sort() : [];
+    assert.deepEqual(present, [...WORKFLOWS].sort(), '.github/workflows holds a workflow WORKFLOWS does not name');
+    for (const name of WORKFLOWS) {
+      const text = read(`.github/workflows/${name}`);
+      assert.match(text, /^permissions:\n {2}contents: read\n(?! )/m, `${name}: the top-level permissions must be contents: read alone`);
+      assert.doesNotMatch(text, /:\s*write\b|write-all/, `${name} asks for a write`);
+      assert.doesNotMatch(text, /\$\{\{[^}]*\bsecrets\b|^\s*secrets\s*:/m, `${name} reads a secret`);
+    }
   });
 });
 

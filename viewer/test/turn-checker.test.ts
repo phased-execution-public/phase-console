@@ -191,14 +191,16 @@ test('CK-5 — an automatic start through its own door: counted, refused at the 
 
     const bag = h.svc as unknown as { prefs: Record<string, unknown>; fleetHoldFor: (slug: string) => unknown };
     const frozenBefore = bag.fleetHoldFor;
-    bag.fleetHoldFor = () => ({ by: 'operator' });
+    bag.fleetHoldFor = () => ({ at: '2026-12-12T10:00:00.000Z', by: 'operator' });
     const second = parked(h, { ...JUDGED, title: 'Turn Insights on' }, 4).step;
-    await call(h.svc, 'POST', `/api/human-steps/${second.id}/check`, {});
-    await judged(h, second.id);
+    const pressed = await call(h.svc, 'POST', `/api/human-steps/${second.id}/check`, { note: 'Done it.' });
+    // Steady-console phase 21 (#434): under a freeze the answer is kept and the check queued, never "check again".
+    assert.equal(pressed.status, 200);
     assert.equal(calls.length, 1, 'no session under a freeze');
-    assert.match(String(h.svc.humanStepsNow().get(second.id)!.read), /could not run — the console is frozen by operator — no check is started under a freeze/);
+    assert.equal(h.svc.humanStepsNow().get(second.id)!.state, 'checking');
+    assert.ok(h.svc.humanStepsNow().get(second.id)!.checkQueued, 'the check waits on the item');
     bag.fleetHoldFor = frozenBefore;
-
+    h.svc.humanStepsNow().move(second.id, 'notified', { by: 'test', verb: 'check', note: 'put back' });
     bag.prefs = { ...bag.prefs, ceilingStartsPerHour: 1 };
     const third = parked(h, { ...JUDGED, title: 'Turn Reports on' }, 5).step;
     await call(h.svc, 'POST', `/api/human-steps/${third.id}/check`, {});
@@ -218,14 +220,14 @@ test('CK-6 — model and effort are preferences: sonnet at low, resolved by mode
     const first = parked(h, JUDGED).step;
     await call(h.svc, 'POST', `/api/human-steps/${first.id}/check`, { note: 'It reads true now.' });
     await judged(h, first.id);
-    assert.equal(calls[0].model, 'claude-sonnet-5', 'the alias sonnet, as scripts/models.env resolves it');
+    assert.equal(calls[0].model, 'claude-sonnet-5-5', 'the alias sonnet, as scripts/models.env resolves it');
     assert.equal(calls[0].effort, 'low');
     const bag = h.svc as unknown as { prefs: Record<string, unknown> };
     bag.prefs = { ...bag.prefs, checkModel: 'haiku', checkEffort: 'medium' };
     const second = parked(h, { ...JUDGED, title: 'Turn Insights on' }, 4).step;
     await call(h.svc, 'POST', `/api/human-steps/${second.id}/check`, {});
     await judged(h, second.id);
-    assert.equal(calls[1].model, 'claude-haiku-4-5');
+    assert.equal(calls[1].model, 'claude-haiku-5-5');
     assert.equal(calls[1].effort, 'medium');
   } finally { h.cleanup(); }
 });
@@ -386,5 +388,73 @@ test('CK-8 — two presses of one probe item make one check, never two verdicts'
     assert.equal((await first).status, 200);
     const now = h.svc.humanStepsNow().get(step.id)!;
     assert.deepEqual([now.attempts, now.verdicts?.length], [1, 1]);
+  } finally { h.cleanup(); }
+});
+
+/* ------------------------------------------------------------------ *
+ * The judgement answer under a hold (steady-console phase 21, #434)
+ * ------------------------------------------------------------------ */
+
+const GATES_HOLD = {
+  at: '2026-12-12T10:00:00.000Z', by: 'gates', scope: 'machine' as const, kind: 'gates' as const,
+  owner: { slug: 'demo', phase: 3 }, until: '2999-01-01T00:00:00.000Z', repo: '/x/.git',
+};
+type Bag = { fleetHold: () => unknown; planRepoDirs: () => unknown; resumeQueuedChecks: () => void; machineHold: (now?: number) => unknown };
+
+test('TQ-1 (#434): under a gates hold POST /api/human-steps/<id>/check starts its checking session at once', async () => {
+  const h = harness();
+  try {
+    const calls = scriptedChecker(h, [PASSED]);
+    (h.svc as unknown as Bag).fleetHold = () => GATES_HOLD;
+    const { step } = parked(h, JUDGED);
+    const pressed = await call(h.svc, 'POST', `/api/human-steps/${step.id}/check`, { note: 'It reads true now.' });
+    assert.equal(pressed.status, 200);
+    await judged(h, step.id);
+    assert.equal(calls.length, 1, 'the judgement is a person’s answer: a release gate does not hold it');
+    assert.equal(h.svc.humanStepsNow().get(step.id)!.state, 'proven');
+    assert.equal(h.svc.humanStepsNow().get(step.id)!.checkQueued, undefined);
+  } finally { h.cleanup(); }
+});
+
+test('TQ-2 (#434): under an operator’s freeze the check answers 200, the note is on the item, turn.check-queued is logged, no session starts — and it runs by itself after the thaw', async () => {
+  const { recent } = await import('../server/log.ts');
+  const h = harness();
+  try {
+    const calls = scriptedChecker(h, [PASSED]);
+    const { step } = parked(h, JUDGED);
+    assert.equal((await call(h.svc, 'POST', '/api/fleet/freeze', { by: 'mo' })).status, 200);
+    const pressed = await call(h.svc, 'POST', `/api/human-steps/${step.id}/check`, { note: 'It reads true now.' });
+    assert.equal(pressed.status, 200, 'the answer is taken');
+    assert.equal((pressed.body.check as { state: string }).state, 'queued');
+    assert.equal(calls.length, 0, 'no session under a freeze');
+    const queued = h.svc.humanStepsNow().get(step.id)!;
+    assert.equal(queued.state, 'checking');
+    assert.equal(queued.checkQueued?.hold !== undefined && queued.checkQueued.since !== undefined, true);
+    assert.deepEqual(queued.notes?.map((note) => note.text), ['It reads true now.'], 'the person’s answer is kept on the item');
+    assert.equal(recent(500).filter((entry) => entry.event === 'turn.check-queued' && entry.data?.id === step.id).length, 1);
+
+    assert.equal((await call(h.svc, 'POST', '/api/fleet/thaw', { by: 'mo' })).status, 200);
+    await judged(h, step.id);
+    assert.equal(calls.length, 1, 'the thaw starts the check by itself');
+    assert.match(calls[0]!.prompt, /It reads true now\./, 'with the answer the person gave');
+    const done = h.svc.humanStepsNow().get(step.id)!;
+    assert.equal(done.state, 'proven');
+    assert.equal(done.checkQueued, undefined);
+    assert.equal(done.attempts, 1, 'the queue is no new attempt');
+  } finally { h.cleanup(); }
+});
+
+
+test('TQ-4 (#434): a queued check is not swept as interrupted while its hold stands', async () => {
+  const h = harness();
+  try {
+    scriptedChecker(h, [PASSED]);
+    const { step } = parked(h, JUDGED);
+    const bag = h.svc as unknown as Bag & { sweepInterruptedChecks: (now: number) => string[] };
+    bag.fleetHold = () => ({ at: '2026-12-12T10:00:00.000Z', by: 'mo' });
+    await call(h.svc, 'POST', `/api/human-steps/${step.id}/check`, { note: 'Done.' });
+    assert.ok(h.svc.humanStepsNow().get(step.id)!.checkQueued);
+    assert.deepEqual(bag.sweepInterruptedChecks(Date.now() + 3 * 3_600_000), [], 'hours of freeze leave it queued');
+    assert.equal(h.svc.humanStepsNow().get(step.id)!.state, 'checking');
   } finally { h.cleanup(); }
 });

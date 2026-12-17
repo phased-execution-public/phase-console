@@ -21,16 +21,22 @@
  *    local trunk without throwing, and says so;
  *  - WM-5 (#403) the runner refreshes at a phase boundary: phase 2 boards into
  *    an out-of-scope mount at the trunk origin reached during phase 1,
- *    journalled `run.mirror-refreshed`.
+ *    journalled `run.mirror-refreshed`;
+ *  - WM-6 (#516, steady-console phase 19) a BARE mirror links every entry of
+ *    the shared checkout around its mounts — the root's files, `docs/`, the
+ *    sibling repositories — recorded in the manifest's `layout`, never over
+ *    anything, never what holds the mirror; the walkers never take a link for
+ *    the run's own; unlinking removes links alone.
  */
 import './state-sandbox.ts';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import * as wt from '../server/runner/worktree.ts';
+import { configTreesOf } from '../server/git-guard.ts';
 import { drive, git, harness, journal, superRoot } from './lane-harness.ts';
 
 for (const key of ['PE_WORKTREE', 'PE_BRANCH', 'PE_SCOPE', 'PE_OWNER', 'PE_LOCK_MIRROR']) delete process.env[key];
@@ -199,4 +205,129 @@ test('WM-5 (#403): phase 2 boards into an out-of-scope mount at the trunk origin
   const lines = journal(root, 'run.mirror-refreshed');
   assert.equal(lines.length, 1, 'journalled once');
   assert.deepEqual(((lines[0]!.data as { moved: { mount: string }[] }).moved).map((m) => m.mount), ['api']);
+});
+
+/* ------------------------------------------------------------------ *
+ * WM-7 — the ROOT mount forks at the fetched origin trunk (N-7)
+ * ------------------------------------------------------------------ */
+
+/** The superproject gets a bare origin, and its local `main` goes `n` commits past it (the first private). */
+function rootAhead(base: string, root: string, n: number): { upstream: string } {
+  const origin = join(base, 'root-origin.git');
+  git(root, 'init', '--bare', '-q', '-b', 'main', origin);
+  git(root, 'remote', 'add', 'origin', origin);
+  git(root, 'push', '-q', 'origin', 'main');
+  const upstream = git(root, 'rev-parse', 'main');
+  for (let i = 0; i < n; i++) advance(root, i === 0 ? 'private' : `local-${i}`);
+  return { upstream };
+}
+
+test('WM-7 (N-7): the ROOT mount forks at origin/main whatever the local trunk holds; a submodule ahead of its origin keeps its local trunk — both say localAhead', async () => {
+  const { base, root } = superRoot();
+  const { upstream } = rootAhead(base, root, 3);
+  const webLocal = advance(join(root, 'web'), 'unpushed');
+
+  const { names } = await build(base, root, ['docs', 'web']);
+  assert.equal(git(root, 'rev-parse', 'refs/heads/pe/demo'), upstream, 'the root\'s run branch is cut at origin/main');
+  assert.equal(existsSync(join(names.integration, 'private.txt')), false, 'the private commit never rides the run branch');
+  assert.equal(git(join(root, 'web'), 'rev-parse', 'refs/heads/pe/demo'), webLocal,
+    'a submodule keeps #383\'s rule: its local trunk, unpushed commit and all');
+
+  const manifest = await wt.readMirror(names.integration) as wt.MirrorManifest & {
+    forks?: { mount: string; at: string; from: string; fetched?: string; localAhead?: number }[];
+  };
+  const rootFork = manifest.forks?.find((fork) => fork.mount === '');
+  assert.equal(rootFork?.from, 'origin/main', JSON.stringify(manifest.forks));
+  assert.equal(rootFork?.localAhead, 3, 'what the root fork left out is said');
+  const webFork = manifest.forks?.find((fork) => fork.mount === 'web');
+  assert.equal(webFork?.from, 'main');
+  assert.equal(webFork?.localAhead, 1, 'what the submodule fork kept is said');
+});
+
+test('WM-7 (N-7): a mirror RUN journals run.base-branch for its root — origin/main, fetched, localAhead — and the branch holds no private file', async () => {
+  const { base, root } = superRoot();
+  const { upstream } = rootAhead(base, root, 3);
+  const h = harness(root, { 1: 'web', 2: 'web' }, { planScope: () => ['docs', 'web'] });
+  const state = await drive(h, { onlyPhases: [1] });
+  assert.deepEqual((state.mountedRepos as string[]).slice().sort(), ['', 'api', 'web']);
+  assert.equal(git(root, 'merge-base', 'pe/demo', upstream), upstream, 'the root branch stands on origin/main');
+  const files = git(root, 'ls-tree', '-r', '--name-only', 'pe/demo').split('\n');
+  assert.ok(!files.includes('private.txt'), files.join(' '));
+  const lines = journal(root, 'run.base-branch');
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  const data = lines[0]!.data as Record<string, unknown>;
+  assert.equal(data.ref, 'origin/main');
+  assert.equal(data.sha, upstream);
+  assert.equal(data.localAhead, 3);
+});
+
+/* ------------------------------------------------------------------ *
+ * WM-6 — a bare mirror stands in the shared checkout's layout (#516)
+ * ------------------------------------------------------------------ */
+
+test('WM-6 (#516): a bare mirror links the shared checkout around its mounts — read as in place, recorded, and never walked as the run\'s own', async () => {
+  const { root } = superRoot();
+  // The shared checkout's own Claude settings: never the run session's.
+  mkdirSync(join(root, '.claude'));
+  writeFileSync(join(root, '.claude', 'settings.local.json'), '{"permissions":{"allow":["Bash(*)"]}}\n');
+  let seen: Record<string, unknown> | null = null;
+  let workRoot = '';
+  const h = harness(root, { 1: 'web' }, { planScope: () => ['web'] }, (_request, runner) => {
+    workRoot = String((runner.current() as unknown as { workRoot?: string }).workRoot ?? '');
+    seen = {
+      readme: readFileSync(join(workRoot, 'README.md'), 'utf8'),
+      readmeLinked: lstatSync(join(workRoot, 'README.md')).isSymbolicLink(),
+      plan: readFileSync(join(workRoot, 'web', '..', 'docs', 'plans', 'demo.md'), 'utf8'),
+      sibling: lstatSync(join(workRoot, 'web', '..', 'api')).isSymbolicLink(),
+      web: lstatSync(join(workRoot, 'web')).isSymbolicLink(),
+      git: existsSync(join(workRoot, '.git')),
+      claude: existsSync(join(workRoot, '.claude')),
+    };
+  });
+  const state = await drive(h, { onlyPhases: [1] });
+  assert.deepEqual(state.mountedRepos, ['web'], 'a bare mirror: the root is not mounted');
+  assert.deepEqual(seen, {
+    readme: 'root\n', readmeLinked: true, plan: '# demo\n', sibling: true, web: false, git: false, claude: false,
+  }, 'the root\'s files and the sibling read through links; the mount is its own; never the root\'s .git nor its .claude');
+  if (!existsSync(join(workRoot, 'web'))) return;
+  const manifest = await wt.readMirror(workRoot);
+  assert.deepEqual([...(manifest?.layout ?? [])].sort(), ['.gitmodules', 'README.md', 'api', 'docs'], 'every link, recorded');
+  assert.deepEqual(configTreesOf(workRoot, []), [workRoot, join(workRoot, 'web')], 'the linked sibling\'s config is nobody\'s in this run');
+  assert.deepEqual((await wt.detectMirror(workRoot)).map((mount) => mount.rel), ['web'], 'a link is never a mount');
+  assert.equal(await wt.throughLink(workRoot, 'api'), true);
+  assert.equal(await wt.throughLink(workRoot, 'web'), false);
+});
+
+test('WM-6 (#516): the layout never links what holds the mirror, nor over anything; unlinking removes links alone', async () => {
+  const { base, root } = superRoot();
+  const { names } = await build(base, root, ['web']);
+  const integration = names.integration;
+  // The shared checkout's own entries, linked around the mount.
+  writeFileSync(join(integration, 'README.md'), 'the mirror\'s own\n');
+  const made = await wt.linkMirrorLayout(integration, root, ['web']);
+  assert.deepEqual([...made.linked].sort(), ['.gitmodules', 'api', 'docs'], 'an existing entry is never replaced');
+  assert.equal(readFileSync(join(integration, 'README.md'), 'utf8'), 'the mirror\'s own\n');
+  // A level that is itself a mount is that repository's own checkout: with a
+  // nested mount under \`web\`, nothing of the shared \`web\` is linked into the mirror's.
+  writeFileSync(join(root, 'web', 'untracked.txt'), 'the shared checkout\'s own\n');
+  const nested = await wt.linkMirrorLayout(integration, root, ['web', join('web', 'inner')]);
+  assert.ok(!nested.linked.some((rel) => rel.startsWith('web/')), `nothing inside a mount: ${nested.linked.join(', ')}`);
+  assert.equal(existsSync(join(integration, 'web', 'untracked.txt')), false);
+    // An outer directory that HOLDS the mirror is never linked into it — that would be a cycle.
+  const outer = await wt.linkMirrorLayout(integration, base, ['web']);
+  assert.ok(!outer.linked.some((rel) => names.integration.startsWith(join(base, rel) + '/')), `no cycle: ${outer.linked.join(', ')}`);
+  // A recorded link replaced by a real file is kept.
+  rmSync(join(integration, 'docs'));
+  writeFileSync(join(integration, 'docs'), 'real\n');
+  const removed = await wt.unlinkMirrorLayout(integration);
+  assert.ok(removed.includes('api') && removed.includes('.gitmodules') && !removed.includes('docs'), removed.join(', '));
+  assert.equal(readFileSync(join(integration, 'docs'), 'utf8'), 'real\n', 'a file is never removed as a link');
+  assert.equal(existsSync(join(integration, 'api')), false);
+  assert.equal(readFileSync(join(root, 'README.md'), 'utf8'), 'root\n', 'what was linked is untouched');
+  assert.equal(existsSync(join(root, 'api', 'api.txt')), true);
+  assert.equal((await wt.readMirror(integration))?.layout, undefined, 'the record goes with the links');
+  // A mirror whose root is mounted is the root's own tree: nothing is linked.
+  const second = superRoot();
+  const rooted = await build(second.base, second.root, ['docs', 'web']);
+  assert.deepEqual((await wt.linkMirrorLayout(rooted.names.integration, second.root, ['', 'web'])).linked, []);
 });

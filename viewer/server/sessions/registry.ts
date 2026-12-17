@@ -29,6 +29,7 @@
  * and on a slow poll, then deleted.
  */
 
+import type { InferredScope } from './scope-inference.ts';
 import {
   appendFileSync,
   closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync,
@@ -198,6 +199,8 @@ export type HookPayload = {
   user?: string;
   host?: string;
   pid?: number;
+  /** The controlling terminal, `ps -o tty=` of the pid — absent for a session with none. */
+  tty?: string;
   root?: string;
   at?: string;
   /** Notification only: the CLI's own words for what it is waiting on. */
@@ -236,6 +239,15 @@ export type HookPayload = {
    */
   auth_env?: boolean;
   /**
+   * The session's tools cannot write (steady-console phase 8, #459): the
+   * console's spawn door set `PE_READ_ONLY=1` for it — the console's own chat
+   * and evaluator, any spawn whose `--tools` hold no write — and the hook
+   * forwards it. Such a session is registered and listed, and holds nothing
+   * (`inferSessionScope` answers `read-only`). A person's terminal never says
+   * so: its tools are unknown.
+   */
+  read_only?: boolean;
+  /**
    * The CLI's own cross-session inbox socket and this session's token for it
    * (5.1.0), both already exported when the `SessionStart` hook runs — phase 1,
    * arm S-B measured exactly that. It is the ONLY way the console learns them:
@@ -250,6 +262,20 @@ export type HookPayload = {
    */
   messaging_socket?: string;
   messaging_token?: string;
+};
+
+/**
+ * What this console has already said about a session, kept beside it so a
+ * restart does not say it again (steady-console phase 29, N-6). Bookkeeping,
+ * never on the wire.
+ */
+export type SessionMarks = {
+  /** The `since` of the silence `sessions.suspect` was last logged for. */
+  stuckSaid?: string;
+  /** The `since` of the wait episode an item of Your turn was last raised for. */
+  promptRaised?: string;
+  /** The `since` of the wait episode the `session-ask` push was last sent for. */
+  askAnnounced?: string;
 };
 
 export type SessionRecord = {
@@ -269,6 +295,8 @@ export type SessionRecord = {
   configDir?: string;
   /** An env credential outranks `configDir` — see `HookPayload.auth_env`. */
   authEnv?: true;
+  /** Its tools cannot write, so it holds nothing — see `HookPayload.read_only` (#459). */
+  readOnly?: true;
   /**
    * How to reach this session's CLI inbox — see `HookPayload.messaging_socket`.
    *
@@ -289,6 +317,8 @@ export type SessionRecord = {
   host?: string;
   /** The `claude` process, for the liveness probe. */
   pid?: number;
+  /** The controlling terminal of a person's session (`ttys003`), where the hook could read one (N-25). */
+  tty?: string;
   /** ISO — the first SessionStart seen (or the first event, when it was not a start). */
   startedAt: string;
   /**
@@ -387,7 +417,7 @@ export type SessionRecord = {
   };
   /** How the last wait ended, and when — written by every clear, so an answered wait still says it waited. */
   lastWait?: { since: string; kind: WaitingKind; note?: string; clearedAt: string; outcome: WaitOutcome };
-};
+} & SessionMarks;
 
 /**
  * Where a view's `turns` came from (REG-9 iii): `stream` — the runner's own
@@ -407,7 +437,9 @@ export type TurnsSource = 'stream' | 'hook' | 'unknown';
  * type is what stops a later `...record` spread putting the token back: a
  * writer that assigned the record's own block here is a type error.
  */
-export type SessionView = Omit<SessionRecord, 'messaging'> & {
+export type SessionView = Omit<SessionRecord, 'messaging' | keyof SessionMarks> & {
+  /** What it holds in this repository — only `GET /api/sessions/registry` says it (`registryViews`). */
+  holds?: InferredScope;
   messaging?: { socket: true };
   presence: SessionPresence;
   /** See `TurnsSource`. */
@@ -686,6 +718,8 @@ function str(value: unknown, max: number): string | undefined {
  * survive in `session_id`; every string is bounded; `pid` must be a positive
  * integer; `at` must parse as a date (else the receiver's clock is used).
  */
+const TTY_RE = /^(?:tty[A-Za-z0-9]{1,16}|pts\/\d{1,6}|console)$/;
+
 export function parseHookPayload(body: unknown): HookPayload | null {
   if (!body || typeof body !== 'object') return null;
   const b = body as Record<string, unknown>;
@@ -711,11 +745,14 @@ export function parseHookPayload(body: unknown): HookPayload | null {
   const user = str(b.user, 64); if (user) out.user = user;
   const host = str(b.host, 64); if (host) out.host = host;
   if (pid) out.pid = pid;
+  // `ttys003` on macOS, `pts/0` on Linux; `??` — no terminal — never matches.
+  const tty = str(b.tty, 32); if (tty && TTY_RE.test(tty)) out.tty = tty;
   const root = str(b.root, 1024); if (root && root.startsWith('/')) out.root = root;
   if (at && Number.isFinite(Date.parse(at))) out.at = at;
   if (b.probe === true || b.probe === 1 || b.probe === '1') out.probe = true;
   const configDir = str(b.config_dir, 1024); if (configDir && configDir.startsWith('/')) out.config_dir = configDir;
   if (b.auth_env === true || b.auth_env === 1 || b.auth_env === '1') out.auth_env = true;
+  if (b.read_only === true || b.read_only === 1 || b.read_only === '1') out.read_only = true;
   // The inbox socket and its token (5.1.0). Validated by SHAPE rather than
   // taken on trust, because the console will later `net.connect` to whatever
   // path lands here: an absolute path, ending `.sock`, with no separator
@@ -808,6 +845,9 @@ export function applyEvent(prev: SessionRecord | undefined, p: HookPayload, nowI
   if (p.probe) base.probe = true;
   if (p.config_dir) base.configDir = p.config_dir;
   if (p.auth_env) base.authEnv = true;
+  // Kept once said: the spawn door decided it from the session's tools, which
+  // a later event of the same session cannot widen (#459).
+  if (p.read_only) base.readOnly = true;
   // The inbox socket, from the one event that carries it. Never from a Stop or
   // a Notification: those fire for a session whose socket may already be gone,
   // and the CLI does not re-export it.
@@ -818,6 +858,7 @@ export function applyEvent(prev: SessionRecord | undefined, p: HookPayload, nowI
   if (p.user) base.user = p.user;
   if (p.host) base.host = p.host;
   if (p.pid) base.pid = p.pid;
+  if (p.tty) base.tty = p.tty;
   if (p.root) base.root = p.root;
   base.events = (base.events ?? 0) + 1;
   // An event from before the hand-over to a successor is history too (#172):
@@ -1781,6 +1822,14 @@ export class SessionRegistry {
 
   get(sessionId: string): SessionRecord | undefined { return this.records.get(sessionId); }
 
+  /** Keep what this console has said about a session — on the record, so it survives a restart. */
+  mark(sessionId: string, marks: SessionMarks): void {
+    const record = this.records.get(sessionId);
+    if (!record) return;
+    Object.assign(record, marks);
+    this.persist(record);
+  }
+
   /** Live first, then by most recently seen. */
   list(): SessionRecord[] {
     const nowMs = this.now().getTime();
@@ -1854,7 +1903,8 @@ export class SessionRegistry {
       // it: a later field added to `SessionRecord` beside it would otherwise
       // ride along on the next refactor, and the whole point of this line is
       // that the secret cannot leave by accident.
-      const { messaging, ...rest } = record;
+      // The console's own marks of what it has said stay with it.
+      const { messaging, stuckSaid, promptRaised, askAnnounced, ...rest } = record;
       return {
         ...rest,
         turns: turnsOf(record),

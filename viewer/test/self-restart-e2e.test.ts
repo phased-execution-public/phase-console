@@ -17,7 +17,7 @@ import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { sandbox, spawnConsole } from './spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole } from './spawn-console.ts';
 
 const VIEWER = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -97,12 +97,11 @@ test('an unsupervised console restarts itself: same port, same flags, and Shut d
   delete box.env.INVOCATION_ID;
   delete box.env.PHASE_CONSOLE_SUPERVISED;
   const { child } = spawnConsole(VIEWER, port, ['--allow-run'], { sandbox: box, withRoot: true });
-  t.after(() => {
+  t.after(async () => {
     // Whatever is still listening — the original or a successor the test lost — goes with the sandbox.
     const pid = listenerPid(port);
     if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
-    try { child.kill('SIGKILL'); } catch { /* already gone */ }
-    box.cleanup();
+    await endConsoles(box, [child]);
   });
 
   assert.ok(await waitUp(port), 'the console came up');

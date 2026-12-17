@@ -451,6 +451,12 @@ export function buildAgentLaunch(
   if (resume) label ??= resumedLabel(ctx.resumeTarget);
 
   const argv: string[] = [];
+  // A recovery session asks its question by ENDING ITS TURN on it (steady-console
+  // phase 25, N-22): without the CLI's question tool, whose answer only a person
+  // at this terminal could give, the console reads the question at the session's
+  // Stop and puts it on Your turn (`turn/terminal-question.ts`). First, so the
+  // flag after it ends the list and the prompt can never be read as a tool name.
+  if (recoveryMeta) argv.push('--disallowedTools', 'AskUserQuestion');
   if (resume) argv.push('--resume', resume);
   else argv.push('--session-id', claudeSessionId);
   // Guarded is the absence of the flag — the CLI's own "ask before acting",

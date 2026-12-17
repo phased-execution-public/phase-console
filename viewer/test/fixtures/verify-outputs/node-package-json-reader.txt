@@ -1,0 +1,2 @@
+could not parse counts from: node:internal/modules/package_json_reader:301
+task: Failed to run task "platform-map:check": exit status 2

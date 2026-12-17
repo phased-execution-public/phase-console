@@ -388,3 +388,35 @@ test('QV-8: every reason phase 100 adds is named on the entry it moved, and the 
   scheduler.close();
 });
 
+
+test('HJ-11 (#477): GET /api/queue lists every token under jobs.running and every marker under jobs.waiting — purpose, since, heavyBy, worstMs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pc-queue-jobs-'));
+  trash.push(root);
+  mkdirSync(join(root, 'docs', 'plans'), { recursive: true });
+  writeFileSync(join(root, 'docs', 'plans', 'alpha.md'), PLAN, 'utf8');
+  const { stateHome } = await import('../shared/instances.mjs');
+  const dir = join(stateHome(), 'fleet', 'jobs');
+  mkdirSync(join(dir, '.waiting'), { recursive: true });
+  const at = new Date(Date.now() - 5 * MIN).toISOString();
+  const since = Date.now() - 2 * MIN;
+  writeFileSync(join(dir, 'session-seat.json'), `${JSON.stringify({
+    id: 'seat', instance: 'session', slug: 'alpha', phase: 2, runId: RA, purpose: 'session-job', command: 'npm test',
+    heavyBy: 'suite', worstMs: 7 * MIN, pid: process.pid, at,
+  })}\n`);
+  writeFileSync(join(dir, '.waiting', 'hub-line.json'), `${JSON.stringify({
+    id: 'line', instance: 'hub', slug: 'beta', phase: 4, runId: RB, purpose: 'verify', command: 'task verify:local', since, urgent: false,
+    loadHeld: false, reason: 'budget', heavyBy: 'history', worstMs: 9 * MIN, pid: process.pid, seen: Date.now(),
+  })}\n`);
+  const svc = service(root);
+  try {
+    const read = await call(svc, 'GET', '/api/queue');
+    const jobs = read.body.jobs as { running: Record<string, unknown>[]; waiting: Record<string, unknown>[] };
+    const seat = jobs.running.find((row) => row.purpose === 'session-job')!;
+    assert.deepEqual([seat.instance, seat.slug, seat.phase, seat.heavyBy, seat.worstMs, seat.since], ['session', 'alpha', 2, 'suite', 7 * MIN, Date.parse(at)]);
+    const line = jobs.waiting.find((row) => row.purpose === 'verify')!;
+    assert.deepEqual([line.instance, line.slug, line.since, line.heavyBy, line.worstMs, line.own], ['hub', 'beta', since, 'history', 9 * MIN, false]);
+  } finally {
+    svc.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

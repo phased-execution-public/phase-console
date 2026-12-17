@@ -347,3 +347,11 @@ test('the inbox row of a plan operator act lights its REASON’s family — at t
   assert.equal(rowOf({ ...act, why: undefined })?.category?.word, 'decision');
   assert.equal(rowOf({ ...act, kind: 'browser-login', why: 'secret' })?.category?.word, 'credentials');
 });
+
+test('verify-cancelled (steady-console phase 18, #476): a verification family stop with its own cause, the same class row as verify-timeout', () => {
+  assert.ok((HALT_KINDS as readonly string[]).includes('verify-cancelled'));
+  assert.equal(HALT_KIND_CATEGORY['verify-cancelled' as keyof typeof HALT_KIND_CATEGORY], 'verification');
+  assert.equal(HALT_KIND_CATEGORY['verify-cancelled' as keyof typeof HALT_KIND_CATEGORY], HALT_KIND_CATEGORY['verify-timeout' as keyof typeof HALT_KIND_CATEGORY]);
+  assert.match(CAUSE_SENTENCE['verify-cancelled' as keyof typeof CAUSE_SENTENCE], /cancelled a verification command/);
+  assert.equal(HALT_KIND_SITUATION['verify-cancelled' as keyof typeof HALT_KIND_SITUATION], 'unknown', 'a person\'s, as a cut is');
+});

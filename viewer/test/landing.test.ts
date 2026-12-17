@@ -367,7 +367,7 @@ test('composeLanding: a packet directory that cannot be created is an answer, no
  * The ledger's order (one-pool phase 21, #249 #240)
  * ---------------------------------------------------------------- */
 
-const { LANDING_ORDER, LANDING_SETTLED, LANDING_STATES, landingMovesBack } = await import('../shared/landing-model.js');
+import { LANDING_ORDER, LANDING_SETTLED, LANDING_STATES, landingMovesBack } from '../shared/landing-model.js';
 
 test('#249 #240: a ledger row only moves forward — held never replaces pr-merged or landed', () => {
   for (const settled of LANDING_SETTLED) {

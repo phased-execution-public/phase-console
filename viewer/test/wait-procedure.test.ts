@@ -41,6 +41,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
@@ -80,7 +81,7 @@ function docsRoot(): string {
   return root;
 }
 
-const bootPrompt = (root: string, phase: number): string => String(execFileSync('/bin/bash',
+const bootPrompt = (root: string, phase: number): string => String(execFileSync(vettedBash(),
   [join(SCRIPTS, 'phase-graph.sh'), 'linear', '--boot-prompt', String(phase)],
   { encoding: 'utf8', env: { ...process.env, DOCS_ROOT: root }, stdio: ['ignore', 'pipe', 'pipe'] }));
 
@@ -400,10 +401,11 @@ test('(d) a later result whose num_turns restarts is a new turn, and turns sum a
   assert.equal(outcome.costUsd, 0.0468, 'cost stays cumulative: the last total wins');
   assert.equal(outcome.turnsSource, 'result');
 
-  // The background task, as the Stop hook and liveness need it: its type and the tool that started it.
+  // The background task, as the Stop hook and liveness need it: its type, the tool that started it, and
+  // that call's summary — what tells a background wait from the session's own work (steady-console phase 15, N-12).
   const background = events.filter((event) => event.kind === 'background');
   assert.deepEqual(background, [
-    { kind: 'background', op: 'started', taskId: 'a1b2c3d4', taskType: 'local_agent', tool: 'Agent', description: 'review', toolUseId: 'toolu_agent' },
+    { kind: 'background', op: 'started', taskId: 'a1b2c3d4', taskType: 'local_agent', tool: 'Agent', description: 'review', toolUseId: 'toolu_agent', summary: 'review' },
     { kind: 'background', op: 'ended', taskId: 'a1b2c3d4', status: 'completed' },
   ]);
   assert.equal(outcome.signal.backgroundTasks, undefined, 'a task that reported is not left open at exit');

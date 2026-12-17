@@ -28,8 +28,8 @@ import { join } from 'node:path';
 import {
   reconcileRun, reconcileRecordsAgainstBoard, newRun, phaseRecord, saveRun, loadRun,
   listRuns, latestRun, runDir, resetForRetry, settleFinishedRun, autoResolveRun,
-  flushRunSaves, pendingRunSaves,
-  IN_FLIGHT, CONSOLE_STOPPED_NOTE, type RunState,
+  flushRunSaves, pendingRunSaves, closesOnBoard, childrenOf, FOLLOW_UP_RUNG,
+  IN_FLIGHT, CONSOLE_STOPPED_NOTE, type PhaseRecord, type RunState,
 } from '../server/runner/state.ts';
 import { newLaneSignals } from '../server/runner/liveness.ts';
 
@@ -1018,5 +1018,45 @@ test('every OTHER failed record still reconciles — the D27 hold is narrow', ()
   const { closed } = reconcileRecordsAgainstBoard(state, { 1: 'done', 2: 'done', 3: 'done' });
 
   assert.deepEqual(closed.sort((a, b) => a - b), [1, 2, 3]);
+});
+
+/**
+ * steady-console phase 23, N-14 — `closesOnBoard` is the reconcile's own rule,
+ * said once so the slim run row can ask it without writing: on every case of
+ * the reconcile's table, what it answers is what the reconcile does.
+ */
+test('closesOnBoard agrees with reconcileRecordsAgainstBoard on every case of the reconcile\'s table', () => {
+  type Verdict = NonNullable<PhaseRecord['verification']>;
+  const red = { ok: false, ran: [{ command: 'pnpm verify:local', ok: false, code: 1, ms: 583_000, output: 'FAIL' }] } as unknown as Verdict;
+  const green = { ok: true, ran: [{ command: 'true', ok: true, code: 0, ms: 1, output: '' }] } as unknown as Verdict;
+  const at = new Date().toISOString();
+  const cases: { name: string; closes: boolean; shape: (record: PhaseRecord, state: RunState) => void }[] = [
+    { name: 'failed, nothing else', closes: true, shape: (r) => { r.status = 'failed'; } },
+    { name: 'failed, a no-handoff halt (the board reads the handoff now)', closes: true, shape: (r) => { r.status = 'failed'; r.halt = { kind: 'no-handoff', reason: 'no handoff', at }; } },
+    { name: 'failed, its verification green', closes: true, shape: (r) => { r.status = 'failed'; r.verification = green; } },
+    { name: 'failed, a verification that ran nothing', closes: true, shape: (r) => { r.status = 'failed'; r.verification = { ok: false, ran: [] } as unknown as Verdict; } },
+    { name: 'failed, its verification ran red (D27)', closes: false, shape: (r) => { r.status = 'failed'; r.verification = red; } },
+    { name: 'failed, a person said no (needs-human)', closes: false, shape: (r) => { r.status = 'failed'; r.halt = { kind: 'needs-human', reason: 'rejected', at }; } },
+    { name: 'failed, verify-failed over a green verdict (#45)', closes: true, shape: (r) => { r.status = 'failed'; r.halt = { kind: 'verify-failed', reason: 'x', at }; r.verification = green; } },
+    { name: 'parked', closes: true, shape: (r) => { r.status = 'parked'; } },
+    { name: 'waiting', closes: true, shape: (r) => { r.status = 'waiting'; } },
+    { name: 'pending', closes: true, shape: (r) => { r.status = 'pending'; } },
+    { name: 'interrupted', closes: true, shape: (r) => { r.status = 'interrupted'; } },
+    { name: 'running — never reconciled from under its loop', closes: false, shape: (r) => { r.status = 'running'; } },
+    { name: 'a verification owed (#69)', closes: false, shape: (r) => { r.status = 'interrupted'; r.reverify = { at, cause: 'shutdown' } as PhaseRecord['reverify']; } },
+    { name: 'a checkpoint owes none', closes: true, shape: (r) => { r.status = 'interrupted'; r.reverify = { at, cause: 'checkpoint' } as PhaseRecord['reverify']; } },
+    { name: 're-opened on a red verdict (#68)', closes: false, shape: (r) => { r.status = 'failed'; r.reopened = { at } as PhaseRecord['reopened']; } },
+    { name: 'sent back for a follow-up', closes: false, shape: (r) => { r.status = 'pending'; r.boardingHint = { rung: FOLLOW_UP_RUNG } as PhaseRecord['boardingHint']; } },
+    { name: 'a child of this run still holds it', closes: false, shape: (r, state) => { r.status = 'interrupted'; state.children = { 3: { pid: process.pid, phase: 3, sessionId: 's', startedAt: at } }; } },
+  ];
+  for (const { name, closes, shape } of cases) {
+    const state = newRun({ slug: 'demo', root: '/tmp/whatever', model: 'opus' });
+    const record = phaseRecord(state, 3);
+    shape(record, state);
+    const said = closesOnBoard(record, childrenOf(state));
+    const { closed } = reconcileRecordsAgainstBoard(state, { 3: 'done' });
+    assert.equal(said, closes, `${name}: closesOnBoard`);
+    assert.equal(closed.includes(3), said, `${name}: the reconcile does what closesOnBoard said`);
+  }
 });
 

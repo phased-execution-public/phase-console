@@ -30,7 +30,7 @@ import { join } from 'node:path';
 import './state-sandbox.ts';
 
 const {
-  run: engineRun, readLint, timeoutFor, ENGINE_TIMEOUT_MS, LINT_TIMEOUT_MS,
+  run: engineRun, readLint, timeoutFor, ENGINE_TIMEOUT_MS, LINT_TIMEOUT_MS, ENGINE_RETRY_BACKOFF_MS, setEngineRetryBackoff,
 } = await import('../server/engine.ts');
 const { Runner } = await import('../server/runner/runner.ts');
 type EngineResult = import('../server/engine.ts').EngineResult;
@@ -147,7 +147,7 @@ test('LC-5: lint reads get 180 s (#44); every other engine read keeps 45 s', () 
  * that reads it done once the session says so, and a `validate.sh` that dies
  * the way the allocator killed the real one.
  */
-function stubbedPlan(): { root: string; scripts: string; state: string; crashLint: () => void } {
+function stubbedPlan(): { root: string; scripts: string; state: string; crashLint: () => void; unrunLint: () => void } {
   // The crash, as a real process death: no output on either stream, and a
   // signal to name it. `crash-lint` is what turns it on, so the same harness
   // proves the ordinary green path first.
@@ -181,11 +181,20 @@ exit 0
 set -u
 S="${state}"
 [ -f "$S/crash-lint" ] && kill -TRAP $$
+if [ -f "$S/unrun-lint" ]; then
+  echo "LINT OK: demo — 1 phase"
+  echo "VALIDATE UNRUN: the engine could not read the plan graph for phase 1 (exit 139): " >&2
+  exit 70
+fi
 echo "VALIDATE OK"
 `,
     }),
   });
-  return { ...made, crashLint: () => writeFileSync(join(made.state, 'crash-lint'), '', 'utf8') };
+  return {
+    ...made,
+    crashLint: () => writeFileSync(join(made.state, 'crash-lint'), '', 'utf8'),
+    unrunLint: () => writeFileSync(join(made.state, 'unrun-lint'), '', 'utf8'),
+  };
 }
 
 function session(r: { state: string }): SpawnFn {
@@ -237,6 +246,57 @@ test('LC-4: a crashed lint after a complete phase neither halts, charges, nor wi
   assert.equal(state.phases['1'].lint?.ok, true);
 });
 
+test('LC-7: a lint whose graph sub-call could not run says so after its `LINT OK` — exit 70 and `VALIDATE UNRUN` are could-not-run, never a verdict (steady-console phase 2, #474)', () => {
+  // `validate.sh` prints the plan's `LINT OK` BEFORE it reads the handoffs, so
+  // a dead `--deps` sub-call used to leave that line as the last verdict — or
+  // a `VALIDATE FAIL` over an empty graph read.
+  const unrun = readLint(result({
+    code: 70, stdout: 'LINT OK: demo — 3 phases\n',
+    stderr: 'VALIDATE UNRUN: the engine could not read the plan graph for phase 2 (exit 139): \n',
+  }));
+  assert.equal(unrun.crashed, true);
+  assert.equal(unrun.ok, true, 'nothing reads it as a broken plan');
+  assert.match(unrun.summary, /^validation could not run: the engine could not read the plan graph for phase 2 \(exit 139\)/);
+  // The exit alone says it, whatever is on the streams.
+  const bare = readLint(result({ code: 70, stdout: 'LINT OK: demo — 3 phases\n' }));
+  assert.equal(bare.crashed, true);
+  assert.match(bare.summary, /^validation could not run/);
+  // …and the line alone, whatever the exit.
+  const line = readLint(result({ code: 1, stdout: 'LINT OK: demo — 3 phases\nVALIDATE UNRUN: the engine could not read the plan graph for phase 4 (exit 2): x\n' }));
+  assert.equal(line.crashed, true);
+  // A real verdict is still one.
+  const fail = readLint(result({ code: 1, stdout: 'LINT OK: demo — 3 phases\nVALIDATE FAIL: demo — 1 handoff problem(s)\n' }));
+  assert.equal(fail.crashed, false);
+  assert.equal(fail.ok, false);
+});
+
+test('LC-7: a post-finish lint that could not run — exit 70 after `LINT OK` — charges nothing and is journalled `phase.lint-unrun`', async () => {
+  setEngineRetryBackoff(10);
+  const r = stubbedPlan();
+  r.unrunLint();
+  const events: { event: string; data: Record<string, unknown> }[] = [];
+  try {
+    const instance = new Runner({
+      scriptsDir: r.scripts,
+      spawn: session(r),
+      verificationText: () => '`true`',
+      onEvent: (event, data) => events.push({ event, data }),
+    });
+    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going' } as never);
+    await instance.wait();
+
+    const state = instance.current()!;
+    assert.equal(state.phases['1'].status, 'done');
+    assert.ok(!state.halt, 'a lint that could not run halts nothing');
+    assert.equal(state.consecutiveFailures, 0);
+    const unrun = journalled(events, 'phase.lint-unrun');
+    assert.equal(unrun.length, 1);
+    assert.equal(unrun[0].why, 'crashed');
+    assert.match(String(unrun[0].summary), /^validation could not run: the engine could not read the plan graph for phase 1/);
+    assert.equal(state.phases['1'].lint?.crashed, true);
+  } finally { setEngineRetryBackoff(ENGINE_RETRY_BACKOFF_MS); }
+});
+
 test('LC-4: a genuinely failing lint after a complete phase still halts', async () => {
   // The guard on the guard: the halt exists for a reason, and this change must
   // not be a way to stop hearing about a plan that really is broken.
@@ -264,7 +324,9 @@ test('LC-4: a genuinely failing lint after a complete phase still halts', async 
 });
 
 /* ------------------------------------------------------------------ *
- * LC-6 — a live sibling's half-written handoff is not this phase's lint (#225)
+ * LC-6 — another phase's broken handoff is not this phase's lint (#225; widened
+ * by steady-console phase 4, #510: live or lapsed, it is the other phase's
+ * warning, and only this phase's own handoff or the plan's structure charges)
  * ------------------------------------------------------------------ */
 
 /** A sibling's `complete` scaffold — "What this phase did" still the template — and its lock. */
@@ -310,10 +372,16 @@ test('LC-6: a LIVE sibling\'s half-written handoff neither halts nor charges the
   const skipped = journalled(events, 'phase.lint-sibling-skipped');
   assert.equal(skipped.length, 1, 'the skip is named in the journal');
   assert.deepEqual(skipped[0].siblings, [2]);
+  assert.deepEqual(skipped[0].live, [2], 'its lock is live');
   assert.match(String((skipped[0].issues as string[])[0]), /handoff-scaffold-complete/);
+  assert.match(String(state.phases['2']?.lintWarning?.lines[0]), /handoff-scaffold-complete/, 'the line is the sibling\'s warning');
+  assert.equal(state.phases['2']?.lintWarning?.by, 1);
 });
 
-test('LC-6: the same scaffold with its lock LAPSED is a plan problem, and the halt stands', async () => {
+test('LC-6: the same scaffold with its lock LAPSED is still the sibling\'s, and nothing halts (#510)', async () => {
+  // #225 halted here: a lapsed lock made the scaffold "a plan problem". It is
+  // phase 2's handoff, and phase 2's to finish; the phase that finished green
+  // is not failed, charged or halted for it, live or lapsed.
   const r = stubbedPlan();
   scaffoldLint(r);
   halfWrittenSibling(r.root, { leaseFromNow: -60 });
@@ -326,21 +394,35 @@ test('LC-6: the same scaffold with its lock LAPSED is a plan problem, and the ha
   await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going' });
   await instance.wait();
 
-  assert.equal(instance.current()!.halt?.kind, 'plan-lint');
-  assert.equal(journalled(events, 'phase.lint-sibling-skipped').length, 0);
+  const state = instance.current()!;
+  assert.equal(state.phases['1'].status, 'done');
+  assert.ok(!state.halt, 'a lapsed sibling\'s scaffold halts nothing now');
+  assert.equal(state.consecutiveFailures, 0);
+  assert.equal(journalled(events, 'run.failure-charged').length, 0);
+  const skipped = journalled(events, 'phase.lint-sibling-skipped');
+  assert.equal(skipped.length, 1);
+  assert.deepEqual(skipped[0].siblings, [2]);
+  assert.deepEqual(skipped[0].live, [], 'and the journal says its lock had lapsed');
+  assert.match(String(state.phases['2']?.lintWarning?.lines[0]), /handoff-scaffold-complete/);
 });
 
-test('LC-6: one problem besides the sibling\'s scaffold and the skip is off', async () => {
-  const { siblingLintSkip, issuePhaseOf } = await import('../server/runner/lint-siblings.ts');
+test('LC-6: beside a sibling\'s scaffold, a second problem charges only when it is this phase\'s or the plan\'s', async () => {
+  const { lintCharge, issuePhaseOf } = await import('../server/runner/lint-siblings.ts');
   const scaffold = 'phase 2: handoff-scaffold-complete — phase-02-beta.md says complete but …';
   assert.equal(issuePhaseOf(scaffold), 2);
   assert.equal(issuePhaseOf('  ✗ phase-07-x.md: missing the boot section'), 7);
   assert.equal(issuePhaseOf('F15 plan: something'), undefined);
   const live = () => true;
-  assert.deepEqual(siblingLintSkip({ summary: 'LINT FAIL: demo (1 issue[s])', issues: [scaffold, 'F15 plan: advisory'] }, 1, live),
-    { phases: [2], lines: [scaffold] }, 'an advisory line is not a counted problem');
-  assert.equal(siblingLintSkip({ summary: 'LINT FAIL: demo (2 issue[s])', issues: [scaffold, 'phase 3: undefined dependency 9'] }, 1, live), null);
-  assert.equal(siblingLintSkip({ summary: 'LINT FAIL: demo (1 issue[s])', issues: ['phase 1: handoff-scaffold-complete — mine'] }, 1, live), null,
-    'the finishing phase\'s own scaffold is its own problem');
-  assert.equal(siblingLintSkip({ summary: 'LINT FAIL: demo (1 issue[s])', issues: [scaffold] }, 1, () => false), null);
+  const alone = lintCharge({ summary: 'LINT FAIL: demo (1 issue[s])', issues: [scaffold, 'F15 plan: advisory'] }, 1, live);
+  assert.equal(alone.charged, false, 'an advisory line is not a counted problem');
+  assert.deepEqual(alone.others, [{ phase: 2, live: true, lines: [scaffold] }]);
+  const plan = lintCharge({ summary: 'LINT FAIL: demo (2 issue[s])', issues: [scaffold, 'phase 3: undefined dependency 9'] }, 1, live);
+  assert.equal(plan.charged, true, 'the plan\'s structure is every finishing phase\'s');
+  assert.deepEqual(plan.structure, ['phase 3: undefined dependency 9']);
+  const mine = lintCharge({ summary: 'LINT FAIL: demo (2 issue[s])', issues: [scaffold, 'phase 1: handoff-scaffold-complete — mine'] }, 1, live);
+  assert.equal(mine.charged, true, 'the finishing phase\'s own scaffold is its own problem');
+  assert.deepEqual(mine.own, ['phase 1: handoff-scaffold-complete — mine']);
+  const two = lintCharge({ summary: 'LINT FAIL: demo (2 issue[s])', issues: [scaffold, 'phase 3: handoff-scaffold-complete — x'] }, 1, () => false);
+  assert.equal(two.charged, false, 'two other phases\' scaffolds, lapsed, charge nothing');
+  assert.deepEqual(two.others.map((sibling) => [sibling.phase, sibling.live]), [[2, false], [3, false]]);
 });

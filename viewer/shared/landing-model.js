@@ -228,10 +228,14 @@ export const PUSH_ARGV = Object.freeze(/** @type {const} */ (['push', '--porcela
  * The head of the ONE fetch the console runs (one-pool phase 21, #370): the
  * landing proof refreshes `origin/<trunk>` before it compares a run branch
  * with it, because a mirror nobody fetched called a merged branch unlanded.
- * One remote (`origin`), one refspec (`+refs/heads/<trunk>:refs/remotes/origin/<trunk>`
- * — only the remote-tracking ref of the trunk moves), no tags, no FETCH_HEAD,
- * no submodules. Here and not beside its caller for `PUSH_ARGV`'s reason: the
- * scanner in `test/never-push.test.ts` holds the one argv to this head.
+ * One remote (`origin`), the trunk's refspec (`+refs/heads/<trunk>:refs/remotes/origin/<trunk>`)
+ * and at most one more of the same shape, the judged branch's own
+ * (`+refs/heads/<branch>:refs/remotes/origin/<branch>` — steady-console phase
+ * 10, N-9: a local ref behind its pushed tip was judged stale) — only
+ * remote-tracking refs move, never a local branch — no tags, no FETCH_HEAD,
+ * no submodules, no other flag. Here and not beside its caller for
+ * `PUSH_ARGV`'s reason: the scanner in `test/never-push.test.ts` holds the one
+ * argv to this head and the branch refspec to its template.
  */
 export const PROOF_FETCH_ARGV = Object.freeze(
   /** @type {const} */ ([

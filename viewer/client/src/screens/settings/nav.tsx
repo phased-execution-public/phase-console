@@ -54,7 +54,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = Object.freeze([
   {
     id: 'accounts',
     title: 'Accounts',
-    blurb: 'Which account a session runs as, its usage, and what happens at a wall.',
+    blurb: 'Which account a session runs as, what each has left, and what happens at a wall.',
   },
   { id: 'mcp', title: 'MCP servers', blurb: 'The servers a session may reach, and the catalog to add from.' },
   {

@@ -19,7 +19,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 
 const REPO = join(import.meta.dirname, '..', '..');
-const { MAX_BYTES, buildPluginTree, firstParagraph } = await import('../../scripts/build-plugin-tree.mjs');
+const { MAX_BYTES, TREE_PATHS, buildPluginTree, firstParagraph } = await import('../../scripts/build-plugin-tree.mjs');
+const { SKILL_TREE_PATHS } = await import('../server/skill-copy.ts');
 const { ensurePluginTree, pluginDirFor, pluginTreesDir } = await import('../server/plugin-tree.ts');
 
 function put(root: string, rel: string, body: string | Buffer, mode?: number): void {
@@ -165,6 +166,22 @@ test('the console builds its revision\'s tree under the instance state once, ans
   repo.cleanup();
 });
 
+test('a console under test builds no tree — PHASE_CONSOLE_PLUGIN_TREE=0 answers null and builds nothing (#550)', async () => {
+  const repo = fixtureRepo();
+  const state = mkdtempSync(join(tmpdir(), 'pc-ptree-off-'));
+  const before = process.env.PHASE_CONSOLE_PLUGIN_TREE;
+  process.env.PHASE_CONSOLE_PLUGIN_TREE = '0';
+  try {
+    assert.equal(await ensurePluginTree({ root: repo.root, stateDir: state }), null);
+    assert.equal(existsSync(pluginTreesDir(state)), false, 'the builder never ran');
+  } finally {
+    if (before === undefined) delete process.env.PHASE_CONSOLE_PLUGIN_TREE;
+    else process.env.PHASE_CONSOLE_PLUGIN_TREE = before;
+    rmSync(state, { recursive: true, force: true });
+    repo.cleanup();
+  }
+});
+
 test('a checkout git cannot read builds from its files, and a build that fails answers null rather than throwing', async () => {
   const repo = fixtureRepo();
   rmSync(join(repo.root, '.git'), { recursive: true, force: true });
@@ -177,4 +194,8 @@ test('a checkout git cannot read builds from its files, and a build that fails a
   assert.equal(await ensurePluginTree({ root: repo.root, stateDir: state }), null);
   rmSync(state, { recursive: true, force: true });
   repo.cleanup();
+});
+
+test('the doctor compares the paths the plugin tree is built from — TREE_PATHS plus viewer/shared, a superset (N-43)', () => {
+  assert.deepEqual([...SKILL_TREE_PATHS], [...TREE_PATHS, 'viewer/shared']);
 });

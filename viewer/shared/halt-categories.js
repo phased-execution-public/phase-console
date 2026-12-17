@@ -103,6 +103,7 @@ export const SITUATION_CATEGORY = Object.freeze({
   superseded: 'operator',
   'qa-failed': 'decision',
   'qa-pending': 'decision',
+  'identity-changed': 'credentials',
   'foreign-live': 'conflict',
   'foreign-stale': 'conflict',
   'waiting-external': 'external',
@@ -213,6 +214,7 @@ const KIND_CATEGORY_OVERRIDE = Object.freeze({
   'run-preflight': 'credentials',
   'failure-streak': 'verification',
   'verify-timeout': 'verification',
+  'verify-cancelled': 'verification',
   'worktree-merge': 'conflict',
   'landing-conflict': 'conflict',
   'isolation-refused': 'conflict',
@@ -273,6 +275,7 @@ export const CAUSE_SENTENCE = Object.freeze({
   'credential-refused': 'The run’s Claude account was refused.',
   'identity-changed': 'The run’s account now signs in as somebody else.',
   'verify-timeout': 'A verification command ran past its time limit twice.',
+  'verify-cancelled': 'A person cancelled a verification command while it ran.',
   'isolation-refused': 'The run asked for a checkout of its own and could not have one.',
   unlanded: 'Every phase is done, but the run’s branch is not on its trunk yet.',
   'run-tree-config': 'A session changed its tree’s git configuration in a way the console will not run.',
@@ -303,6 +306,7 @@ export const HOLDER_LABELS = Object.freeze({
   qa: 'QA verdict',
   mcp: 'MCP server',
   verification: 'Verification line',
+  withdrawn: 'Withdrawn',
 });
 
 /** Each holder's family. @type {Readonly<Record<string, HaltCategory>>} */
@@ -316,6 +320,8 @@ export const HOLDER_CATEGORY = Object.freeze({
   qa: 'decision',
   mcp: 'environment',
   verification: 'plan',
+  // A person's deliberate word on the queue (steady-console phase 22, #483).
+  withdrawn: 'decision',
 });
 
 /**
@@ -331,6 +337,8 @@ export const HOLDER_ACTIONS = Object.freeze({
   'qa-recover': { label: 'Open the QA verdict', press: null },
   'mcp-continue': { label: 'Continue without the server', press: 'mcp-continue' },
   'errand-answered': { label: 'Done — continue', press: 'errand-answered' },
+  // The queue's Re-queue (steady-console phase 22, #483) — Retry refuses a withdrawn phase.
+  requeue: { label: 'Re-queue it', press: 'requeue' },
 });
 
 /** An automatic gate that has not cleared is a wait: it is looked at again, never approved. */
@@ -401,6 +409,7 @@ const HOLDER_SITUATION = Object.freeze({
   qa: 'qa-pending',
   mcp: 'mcp-unavailable',
   verification: 'plan-broken:verification',
+  withdrawn: 'unknown',
 });
 
 /**

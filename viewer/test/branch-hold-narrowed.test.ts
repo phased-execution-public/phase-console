@@ -12,7 +12,9 @@
  * no verb offered a way out.
  *
  *  - BH-1 the root's own name reaches only the root repository for a branch
- *    hold; a token naming the held repository (or `all`) still reaches it;
+ *    hold, and so does a path inside the root (`docs`, `docs/plans` —
+ *    steady-console phase 8, #573); a token naming the held repository (or
+ *    `all`) still reaches it;
  *  - BH-2 the runner's admission probe (`treeWatch`) answers the same way, so a
  *    hub-root phase is disjoint from a submodule on another run's branch;
  *  - BH-3 the two escapes: `isolate-phase` releases a waiter at the next scan,
@@ -60,6 +62,22 @@ test('BH-1 — the root\'s own name no longer reaches a submodule held on anothe
   assert.equal(branchHoldNow(root, ['web'], holds, me, claim)?.run, 'r-trade');
   assert.equal(branchHoldNow(root, [hub, 'web'], holds, me, claim)?.run, 'r-trade');
   assert.equal(branchHoldNow(root, ['all'], holds, me, claim)?.run, 'r-trade', '`all` still reaches everything');
+  // A PATH inside the root reaches the root repository alone too, as the
+  // root's name does (steady-console phase 8, #573): a docs-only phase queued
+  // behind another run's ten held submodules on hub 4123.
+  assert.equal(branchHoldNow(root, ['docs'], holds, me, claim), null, 'a docs-only phase waits on a submodule it never stages');
+  assert.equal(branchHoldNow(root, ['docs/plans'], holds, me, claim), null, 'nor does a deeper path inside the root');
+  // …while the same scope still reaches a hold on the root repository itself,
+  // and the held submodule's own name still reaches it.
+  git(root, 'switch', '-q', '-c', 'pe/root-holder');
+  const rootHold: TreeHold = {
+    run: 'r-root', slug: 'root-holder', owner: 'autopilot/r-root',
+    repo: realpathSync(root), rel: '', root: realpathSync(root),
+    branch: 'pe/root-holder', at: new Date().toISOString(),
+  };
+  assert.equal(branchHoldNow(root, ['docs'], [...holds, rootHold], me, claim)?.run, 'r-root');
+  assert.equal(branchHoldNow(root, ['docs/plans'], [...holds, rootHold], me, claim)?.run, 'r-root');
+  assert.equal(branchHoldNow(root, ['web'], [...holds, rootHold], me, claim)?.run, 'r-trade');
 });
 
 /* ------------------------------------------------------------------ BH-2 */

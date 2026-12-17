@@ -83,8 +83,14 @@ export type NoteHandoff = {
   source: string;
   /** Is this phase DONE on the board? Only a finished phase has handed anything over. */
   done: boolean;
-  /** The handoff's `completed:` frontmatter, when it has one. */
+  /** The handoff's `completed:` frontmatter, when it has one — what its notes print as `at`. */
   completed?: string;
+  /**
+   * When the file was last WRITTEN, `YYYY-MM-DDTHH:MM:SSZ` (UTC): its last
+   * commit's time, else its mtime — what the engine orders its notes by, and
+   * `completed` when absent (#661). The caller reads it, as it reads the file.
+   */
+  writtenAt?: string;
   /** The whole file. */
   body: string;
 };
@@ -214,7 +220,8 @@ export function noteReaches(target: string, writer: number, want: number, deps: 
   return target === String(want);
 }
 
-type Candidate = Note & { urgency: 0 | 1; seq: number };
+/** `written` is the ordering key: `at` for a ledger line, a handoff's `writtenAt` (#661). */
+type Candidate = Note & { urgency: 0 | 1; seq: number; written: string };
 
 const clip = (text: string): string => text.slice(0, NOTE_TEXT_MAX);
 
@@ -243,9 +250,13 @@ export function collectNotes(input: CollectNotesInput): Note[] {
   for (const handoff of [...input.handoffs].sort((a, b) => a.phase - b.phase)) {
     if (!handoff.done || handoff.phase === phase) continue;
     const at = handoff.completed?.trim() || '-';
+    // Written when its handoff was: a day cannot order two phases that
+    // finished on the same one, so same-day notes used to fall to their phase
+    // numbers at the bound (#661).
+    const written = handoff.writtenAt?.trim() || at;
     for (const { target, text } of parseNoteSection(handoff.body)) {
       if (!noteReaches(target, handoff.phase, phase, deps)) continue;
-      candidates.push({ urgency: 1, seq: ++seq, source: handoff.source, kind: 'handoff', id: '-', at, text: clip(text) });
+      candidates.push({ urgency: 1, seq: ++seq, source: handoff.source, kind: 'handoff', id: '-', at, written, text: clip(text) });
     }
   }
 
@@ -260,7 +271,7 @@ export function collectNotes(input: CollectNotesInput): Note[] {
     if (!noteReaches(target, ruling.phase, phase, deps)) continue;
     candidates.push({
       urgency: 1, seq: ++seq, source: `phase-${ruling.phase}`, kind: 'deferral',
-      id: ruling.id || '-', at: ruling.at || '-', text: clip(ruling.what),
+      id: ruling.id || '-', at: ruling.at || '-', written: ruling.at || '-', text: clip(ruling.what),
     });
   }
 
@@ -287,7 +298,7 @@ export function collectNotes(input: CollectNotesInput): Note[] {
       candidates.push({
         urgency: message.priority === 'high' ? 0 : 1, seq: ++seq,
         source: `phase-${writer}`, kind: 'message', id: message.id,
-        at: message.writtenAt || '-', text: clip(message.text),
+        at: message.writtenAt || '-', written: message.writtenAt || '-', text: clip(message.text),
       });
     }
   }
@@ -295,13 +306,13 @@ export function collectNotes(input: CollectNotesInput): Note[] {
   if (!candidates.length) return [];
 
   const newestFirst = [...candidates].sort(
-    (a, b) => a.urgency - b.urgency || cmp(b.at, a.at) || b.seq - a.seq,
+    (a, b) => a.urgency - b.urgency || cmp(b.written, a.written) || b.seq - a.seq,
   );
   const kept = newestFirst.slice(0, max);
   const dropped = candidates.length - kept.length;
   const out: Note[] = kept
-    .sort((a, b) => a.urgency - b.urgency || cmp(a.at, b.at) || a.seq - b.seq)
-    .map(({ urgency: _u, seq: _s, ...note }) => note);
+    .sort((a, b) => a.urgency - b.urgency || cmp(a.written, b.written) || a.seq - b.seq)
+    .map(({ urgency: _u, seq: _s, written: _w, ...note }) => note);
   if (dropped > 0) {
     out.push({ source: '-', kind: 'trailer', id: '-', at: '-', text: `… and ${dropped} older notes, not shown` });
   }

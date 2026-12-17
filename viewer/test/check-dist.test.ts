@@ -18,6 +18,10 @@
  * failure mode from the header.
  */
 
+// First, before any test reports: every one of this file's tests reaches the
+// runner under `--test-force-exit`, run by the suite or by a line of its own (#666).
+import './flush-stdout.mjs';
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';

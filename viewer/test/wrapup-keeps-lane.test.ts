@@ -22,8 +22,12 @@
  *         has nothing to see;
  *   RS-7  `keepsLane` ranks right after a person's re-board in `boardingOrder`,
  *         and it is spent the moment the phase boards;
- *   RS-7  a wrap-up whose work is all committed keeps no lane — its siblings
- *         board by seniority as before.
+ *   RS-7  a wrap-up whose work is all committed keeps its lane all the same
+ *         (steady-console phase 14, #451, overturning control-tower phase
+ *         109's "keeps no lane"): `phase.lane-kept {reason: 'context', paths:
+ *         0, wrapup: true}`, asked by the notice or climbed by the ladder, and
+ *         it re-boards before a same-scope sibling that queued earlier — the
+ *         sibling reads `serial-behind` it and is never admitted past it.
  */
 
 import './state-sandbox.ts';
@@ -56,7 +60,8 @@ function gitIn(root: string, args: string[]): string {
  * to wrap up and declares `partial --reason context`; every later session marks
  * its phase done.
  */
-async function wrapupRace(opts: { wip: 'uncommitted' | 'committed' }) {
+async function wrapupRace(opts: { wip: 'uncommitted' | 'committed'; asked?: boolean; siblingQueuedFirst?: boolean }) {
+  const asked = opts.asked ?? true;
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pc-rs7-')));
   TRASH.push(root);
   const scripts = join(root, 'scripts');
@@ -104,7 +109,10 @@ exit 0
         gitIn(root, ['add', 'ledger.py']);
         gitIn(root, ['commit', '-q', '-m', 'wip: ledger']);
       }
-      record.contextWrapup = { sessionId: 'sid-7a', at: new Date().toISOString(), context: 610_000, window: 1_000_000, delivered: true, attempts: 1 };
+      if (asked) record.contextWrapup = { sessionId: 'sid-7a', at: new Date().toISOString(), context: 610_000, window: 1_000_000, delivered: true, attempts: 1 };
+      // A sibling that has waited for the tree since before the wrap-up — by
+      // seniority alone it would board first.
+      if (opts.siblingQueuedFirst) phaseRecord(runner.current()!, 13).queueSince = new Date(Date.now() - 3_600_000).toISOString();
       const file = req.env?.PE_OUTCOME_FILE;
       assert.ok(file, 'the session was handed its outcome file');
       mkdirSync(dirname(file!), { recursive: true });
@@ -136,12 +144,14 @@ exit 0
     verify: async () => ({ ok: true, reason: 'green', notRun: [], ran: [] }),
     onEvent: (event: string, data: Record<string, unknown>) => events.push({ event, data }),
   } as never);
-  const stored: RunState = newRun({ slug: 'demo', root, autonomy: 'keep-going', autoRecover: false } as never);
+  // The ladder climbs a partial the notice did not ask for only with recovery on.
+  const stored: RunState = newRun({ slug: 'demo', root, autonomy: 'keep-going', autoRecover: !asked } as never);
   stored.status = 'parked';
   Object.assign(phaseRecord(stored, 7), {
     status: 'pending', attempts: 1,
     boardingHint: { situation: 'work-in-progress', rung: 'reboard-resume-brief', brief: 'resume', at: new Date(Date.now() - 60_000).toISOString(), by: 'console' },
   });
+
   saveRun(stored);
   try {
     await runner.start({ slug: 'demo', root, resumeRunId: stored.id, maxParallel: 2 } as never);
@@ -149,7 +159,7 @@ exit 0
   } finally {
     scheduler.close();
   }
-  const journalled = (name: string) => events
+  const journalled = (name: string): (Record<string, unknown> & { phase: number })[] => events
     .filter((e) => e.event === 'run:journal' && e.data.event === name)
     .map((e) => ({ ...((e.data.data ?? {}) as Record<string, unknown>), phase: e.data.phase as number }));
   return { spawned, journalled, state: runner.current()! };
@@ -184,12 +194,28 @@ function events13(journalled: (name: string) => Record<string, unknown>[]): numb
   return at < 0 ? null : at;
 }
 
-test('RS-7: a wrap-up whose work is all committed keeps no lane — the shared tree holds nothing of it', async () => {
-  const { journalled } = await wrapupRace({ wip: 'committed' });
-  assert.deepEqual(journalled('phase.lane-kept'), [], 'nothing uncommitted, no lane kept');
-});
+for (const asked of [true, false]) {
+  test(`RS-7 (#451): a wrap-up whose work is all committed keeps its lane — ${asked ? 'asked by the notice' : 'climbed by the ladder'} — and re-boards before the sibling that queued first`, async () => {
+    const { spawned, journalled, state } = await wrapupRace({ wip: 'committed', asked, siblingQueuedFirst: true });
+    const kept = journalled('phase.lane-kept');
+    assert.equal(kept.length, 1, `the wrap-up kept its lane, once: ${JSON.stringify(kept)}`);
+    assert.equal(kept[0]!.phase, 7);
+    assert.equal(kept[0]!.reason, 'context');
+    assert.equal(kept[0]!.paths, 0, 'nothing of it is uncommitted');
+    assert.equal(kept[0]!.wrapup, true, 'kept as a wrap-up, whatever the tree reads');
+    assert.deepEqual(spawned, [7, 7, 13], `the wrapped phase re-boards first, the senior sibling after it: ${JSON.stringify(spawned)}`);
+    const serial = journalled('phase.serial-behind').filter((line) => line.phase === 13);
+    assert.ok(serial.length >= 1, 'the sibling read serial behind it');
+    assert.ok(serial.every((line) => line.behind === 7), `behind phase 7, every time: ${JSON.stringify(serial)}`);
+    assert.deepEqual(journalled('phase.serial-behind').filter((line) => line.phase === 7), [], 'the wrapped phase is never behind its sibling');
+    const admitted13 = events13(journalled);
+    assert.ok(admitted13 === null || admitted13 >= 2, "phase 13 started only after phase 7's second boarding");
+    assert.equal(state.phases['7']!.keepsLane, undefined, 'spent at boarding');
+    assert.equal(state.phases['13']!.status, 'done');
+  });
+}
 
-test('RS-7: `keepsLane` boards right after a person\'s re-board — ahead of a pin, a red WIP and every seniority clock', async () => {
+test('RS-7 (#533): a keep over uncommitted work boards first, ahead of a person\'s re-board — and ahead of a pin, a red WIP and every seniority clock', async () => {
   const h = { root: realpathSync(mkdtempSync(join(tmpdir(), 'pc-rs7-order-'))) };
   TRASH.push(h.root);
   const runner = new Runner({ scriptsDir: '/nonexistent', spawn: async () => { throw new Error('no spawn'); }, verificationText: () => '' } as never);
@@ -205,5 +231,9 @@ test('RS-7: `keepsLane` boards right after a person\'s re-board — ahead of a p
   handle.state = state;
   handle.record = () => {};
   const order = (handle.boardingOrder as (phases: number[]) => number[]).call(runner, [1, 2, 3, 4, 5]);
-  assert.deepEqual(order, [4, 3, 5, 2, 1], 'a person\'s re-board, then the kept lane, then a pin, a red WIP, the oldest queue');
+  assert.deepEqual(order, [3, 4, 5, 2, 1], 'the lane kept over uncommitted work, then a person\'s re-board, then a pin, a red WIP, the oldest queue');
+  // A keep over nothing uncommitted ranks right after the person slot (#533).
+  phaseRecord(state, 3).keepsLane = { at: now, reason: 'context', sessionId: 's', paths: 0, wrapup: true };
+  const clean = (handle.boardingOrder as (phases: number[]) => number[]).call(runner, [1, 2, 3, 4, 5]);
+  assert.deepEqual(clean, [4, 3, 5, 2, 1], 'a person\'s re-board, then the clean keep');
 });

@@ -77,6 +77,27 @@ test('an engine subprocess never inherits the console\'s own PE_*/PHASE_* vocabu
   });
 });
 
+test('an engine subprocess is handed LANG=C when the console names no locale, keeps one it does, and gets PATH byte-identical (#509)', () => {
+  withEnv({ LANG: undefined, LC_ALL: undefined }, () => {
+    const env = scriptEnv(OPTS);
+    // A unit's environment names no locale, and a libintl-linked bash then dies
+    // restoring the default one in about one process in fifteen (#509).
+    assert.equal(env.LANG, 'C');
+    assert.equal(env.PATH, process.env.PATH, 'the PATH is never reordered — only the locale is added');
+  });
+  withEnv({ LANG: 'en_US.UTF-8', LC_ALL: undefined }, () => {
+    assert.equal(scriptEnv(OPTS).LANG, 'en_US.UTF-8', 'a locale the console was given is kept');
+  });
+  withEnv({ LANG: undefined, LC_ALL: 'C' }, () => {
+    const env = scriptEnv(OPTS);
+    assert.equal(env.LANG, undefined, 'LC_ALL names a locale: nothing is added');
+    assert.equal(env.LC_ALL, 'C');
+  });
+  withEnv({ LANG: undefined, LC_ALL: undefined }, () => {
+    assert.equal(scriptEnv(OPTS, { env: { LANG: 'fr_FR.UTF-8' } }).LANG, 'fr_FR.UTF-8', 'a deliberate extra env wins');
+  });
+});
+
 test('the denial is a PREFIX rule, so the next PE_ variable is covered for free', () => {
   withEnv({ PE_SOMETHING_INVENTED_LATER: 'x', PHASE_ALSO_NEW: 'y' }, () => {
     const env = scriptEnv(OPTS);

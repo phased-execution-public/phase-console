@@ -454,8 +454,9 @@ Slack or a webhook of your own work the same way.
 
 ## What is actually enforced
 
-Once a console has a hostname — `--remote`, or `remoteHost` from the profile — strict `Host` checking
-turns on, and every request is judged by this table:
+Every console checks the `Host`. With no hostname it answers to its loopback names alone —
+`127.0.0.1`, `localhost` and `[::1]` — and refuses any other `Host` with a 421. Once a console has a
+hostname — `--remote`, or `remoteHost` from the profile — every request is judged by this table:
 
 | Request | Verdict |
 |---|---|

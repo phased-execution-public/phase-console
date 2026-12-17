@@ -1273,7 +1273,89 @@ test('L-B — the level vocabulary is checked against every kind in the catalogu
   // +1 from measured-console phase 35 (2809aade): `phase.first-edit` (phase 31)
   // moved out of its Pro region, since both editions write it — one Pro row
   // fewer, one free row more.
-  assert.equal(kinds.length, 525 + proRows, `the catalogue has ${kinds.length} kinds (${proRows} Pro); the parser found a different number`);
+  // +1 from #454: a session's verdict about an account the run had already
+  // left (`phase.left-account-verdict`). Free — both editions switch accounts.
+  // +2 from steady-console phase 2 (#522, #485): a board that could not answer
+  // when a phase's session ended (`phase.board-unreadable`) and a verify limit
+  // read from the plan because the engine could not answer for it
+  // (`phase.verify-limit-fallback`). Free — both editions run the engine.
+  // +1 from steady-console phase 8 (#488, #489): a lane's held scope widened by
+  // its own session's `claim --scope` (`phase.lock-scope-widened`). Free — both
+  // editions keep a lane's lease.
+  // +3 from steady-console phase 3 (#508, #504): a gate read nobody answered
+  // (`phase.gate-unreadable`), a boot prompt read again in place
+  // (`phase.boot-prompt-retry`) and a phase waiting on the engine for its boot
+  // prompt (`phase.boot-prompt-unreadable`). Free — both editions run the engine.
+  // +1 from steady-console phase 3 (#540): a standing declared wait a relaunch
+  // restated instead of boarding (`phase.wait-restored`). Free.
+  // +1 from steady-console phase 3 (#553): a phase the shutdown took out of the
+  // queue put back by the boot (`phase.readopt-requeued`). Free.
+  // +2 from steady-console phase 4 (#487, #496): a red post-finish lint read a
+  // second time once the lock mirror settled (`phase.lint-reread`) and the Stop
+  // hook's check of a leaving session's own handoff (`phase.handoff-lint`).
+  // Free — both editions lint and hold.
+  // +1 from steady-console phase 5 (N-1): the healer standing down on a run
+  // halted for a person's press (`run.heal-refused`). Free — both editions heal.
+  // +1 from steady-console phase 5 (#539): the context wrap-up's own `partial`
+  // acted on and not charged to the cap (`phase.declaration-uncounted`). Free.
+  // +1 from steady-console phase 5 (#531): a stop boundary boarding the phases
+  // a person retried (`run.carry-on`). Free — both editions drive runs.
+  // +1 from steady-console phase 9 (#536): a hook the console serves that could
+  // not be reached, apart from every denial (`phase.hook-transport-error`). Free.
+  // +1 from steady-console phase 10 (#530): a retry-storm park released by the
+  // connectivity probe or by its clock (`phase.retry-storm-released`). Free.
+  // +2 from steady-console phase 14 (#475, N-30): a kept lane let go — by its
+  // job's end or a person's `unkeep` (`phase.lane-unkept`) — and a person's
+  // boarding on a parent whose verdict is owed (`phase.boarded-unverified`).
+  // Free — both editions keep lanes and hold dependents.
+  // +1 from steady-console phase 15 (#503): a session that recorded its outcome
+  // and outlived its input's close, settled without it and ended before the
+  // phase boards or verifies again (`phase.session-lingered`). Free.
+  // +1 from steady-console phase 15 (N-12): a local wait past its budget kept
+  // because the session's own work is alive (`phase.own-work-kept`). Free.
+  // +1 from console hotfix 2 (#657): a §Verification line's one recorded
+  // retry about to run (`phase.verify-retry`). Free — both editions verify.
+  // +1 from steady-console phase 16 (#466): a save from a copy behind the
+  // stored record that kept an operator's edit (`run.persist-stale`). Free.
+  // +5 from steady-console phase 17 (#422, #470, #479, #566, N-32): a pass
+  // that went on past a red not the phase's own (`phase.verify-continued`),
+  // the Docker engine's probe (`phase.verify-probe`), an `environment`
+  // baseline line measured again at the verdict
+  // (`phase.verify-baseline-remeasured`), a red put to a person
+  // (`phase.verify-undetermined`) and a line three verdicts left unverified
+  // (`run.verify-inherited-streak`). Free — both editions verify.
+  // +3 from steady-console phase 18 (#476, #481): a verdict's pass a person
+  // cancelled (`phase.verify-cancelled`), and a wake door asking every
+  // outstanding ref before it re-parks (`run.refs-probed`, and its log twin
+  // `run.refs-probe-failed`). Free — both editions verify and watch.
+  // +3 from steady-console phase 20 (#428, #696): a baseline line that binds a
+  // port (`phase.verify-port-bound`), its wait behind a live lane of the run
+  // (`phase.verify-port-wait`) and the deferred lines measured with no session
+  // in the lane (`phase.verify-baseline-deferred`). Free — both editions verify.
+  // +3 from steady-console phase 22 (#483, #460): a verb refused on a phase
+  // withdrawn from the queue (`phase.withdrawn-refused`), and the two answers
+  // to configuration a session planted in its run tree
+  // (`phase.tree-config-removed`, `phase.tree-config-confirmed`). Free.
+  // +1 from steady-console phase 24 (N-29): the console's own stale, empty,
+  // unheld index lock removed instead of halting (`phase.index-lock-removed`).
+  // Free — both editions audit their run trees.
+  // +1 from steady-console phase 25 (N-27): a held human step released when its
+  // ref landed, or taken back (`phase.human-step-released`). Free.
+  // +1 from steady-console phase 26 (#564): a waived §Verification line taken
+  // back (`phase.verify-waive-revoked`). Free — both editions waive.
+  // +1 from steady-console phase 45 (#671): a sibling's `serialBehind` swept by
+  // the settle of the lane it named (`phase.serial-cleared`). Free.
+  // +1 from steady-console phase 45 (#682): an orphaned index.lock a person
+  // moved aside through `tree-lock` (`phase.index-lock-moved`). Free.
+  // +2 from steady-console phase 46 (#694): a run's delta log folded into its
+  // record before a proof reads it (`run.delta-folded`, and its failure
+  // `run.delta-fold-failed`). Free — both editions check human steps.
+  // +2 from steady-console phase 47 (#674, #677): a lane whose session ended
+  // keeps its place without a seat (`phase.place-held`) and takes a seat back
+  // before a session spawns on it again (`phase.place-seated`). Free.
+  // +1 from steady-console phase 47 (#699): a `# ci:` line's CI verdict, taken
+  // or declined (`phase.verify-ci`). Free.
+  assert.equal(kinds.length, 574 + proRows, `the catalogue has ${kinds.length} kinds (${proRows} Pro); the parser found a different number`);
 
   const segments = new Set(kinds.flatMap((kind) => kind.split(/[.-]/)));
   const dead = [...ERROR_SEGMENTS, ...WARN_SEGMENTS, ...RESOLVED_SEGMENTS]
@@ -1377,8 +1459,31 @@ test('L-B — the level vocabulary is checked against every kind in the catalogu
   // 68 since measured-console phase 17: `journal.rotate-failed` — a journal
   // that could not rotate at its cap — reads as error through `failed`.
   // (Exclusive bound, so it moves to 69.)
-  assert.ok(tally.error > 0 && tally.error < 69, `${tally.error} kinds read as error — check the vocabulary`);
-  assert.ok(tally.warn > 0 && tally.warn < 80, `${tally.warn} kinds read as warn — check the vocabulary`);
+  // 69 since steady-console phase 5 (N-1): `run.heal-refused` — the healer
+  // standing down on a run halted for a person's press — reads as error
+  // through `refused`, like `run.relaunch-refused` beside it. (Exclusive
+  // bound, so it moves to 70.)
+  // 70 since steady-console phase 18 (#481): `run.refs-probe-failed` — a wake
+  // door's ask of the outstanding refs that threw — reads as error through
+  // `failed`. (Exclusive bound, so it moves to 71.)
+  // 71 since steady-console phase 22 (#483): `phase.withdrawn-refused` — a
+  // verb that would board a phase withdrawn from the queue, refused by name —
+  // reads as error through `refused`, like the refusals before it. (Exclusive
+  // bound, so it moves to 72.)
+  // 72 since steady-console phase 46 (#694): `run.delta-fold-failed` — a run's
+  // delta log that could not be folded before a proof read it — reads as error
+  // through `failed`. (Exclusive bound, so it moves to 73.)
+  assert.ok(tally.error > 0 && tally.error < 73, `${tally.error} kinds read as error — check the vocabulary`);
+  // Warn: 80 since steady-console phase 3 (#504): `phase.boot-prompt-retry` —
+  // a boot prompt the engine could not compose, read again in place — reads as
+  // warn through `retry`, like every retry before it. (Exclusive bound, so it
+  // moves to 81.) 81 since console hotfix 2 (#657): `phase.verify-retry` — a
+  // verification line's one recorded retry about to run — reads as warn through
+  // `retry`, like every retry before it. (Exclusive bound, so it moves to 82.)
+  // 82 since steady-console phase 18 (#476): `phase.verify-cancelled` — a
+  // verdict's pass a person cancelled — reads as warn through `cancelled`.
+  // (Exclusive bound, so it moves to 83.)
+  assert.ok(tally.warn > 0 && tally.warn < 83, `${tally.warn} kinds read as warn — check the vocabulary`);
 });
 
 test('L-C — nothing on the bundle skips the scrub, including metrics and env kinds', async () => {

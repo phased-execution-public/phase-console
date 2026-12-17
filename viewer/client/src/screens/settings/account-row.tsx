@@ -21,6 +21,7 @@
 import { apiKeyWords } from '@/lib/account-line';
 import { useState } from 'react';
 import { SWITCH_WHEN, type SwitchWhen } from '@shared/run-lifecycle.js';
+import { standingOf } from '@shared/account-standing.js';
 import type { RecoveryParts } from '@/cards/recovery-actions';
 import { useAccounts, useSwitchAccount, useSwitchPreview } from '@/data/accounts';
 import type { AccountView } from '@/data/api';
@@ -82,10 +83,20 @@ export function accountChoiceWords(account: AccountView, current: string): strin
     apiKeyWords(account),
     account.plan ?? null,
     typeof five === 'number' ? `5-hour ${Math.round(five)} %` : null,
+    // Where it stands, when it cannot simply take work (steady-console phase 27, #545).
+    choiceStanding(account),
     account.id === current ? 'now' : null,
   ]
     .filter(Boolean)
     .join(', ');
+}
+
+/** The shared standing's words when the account cannot simply take work — `Signed out` — else null. */
+function choiceStanding(account: AccountView): string | null {
+  const standing = standingOf(account, { now: Date.now() });
+  // An API key says its standing in its own words (`apiKeyWords`); only the mark is added.
+  if (apiKeyWords(account) && standing.standing !== 'not-used') return null;
+  return standing.group === 'can-take-work' ? null : standing.words;
 }
 
 /** The words a choice's button title gives: what pressing it will do. */

@@ -58,15 +58,58 @@ export type FleetHold = {
    */
   scope?: 'machine' | 'restart';
   /**
-   * The plans this hold binds, when it binds only some. Absent — every hold
-   * but one — means every plan of the console. A restart WAITING for its
-   * lanes sets it (control-tower phase 48, #70): the plans whose scope
-   * intersects the lanes it waits for, so an update never again freezes
-   * boarding for plans that could not have touched the copy it replaces.
-   * Read through `holdBinds`, never as a truthiness test on the hold.
+   * The plans this hold binds, when it binds only some. Absent means every
+   * plan of the console. A restart WAITING for its lanes set it from
+   * control-tower phase 48 (#70) to steady-console phase 11 (N-8) — the plans
+   * whose scope met the lanes' — and no longer does: a disjoint plan boarded
+   * behind every lane that ended, and the wait never reached idle. No hold
+   * sets it now; the readers keep the rule for one that will. Read through
+   * `holdBinds`, never as a truthiness test on the hold.
    */
   plans?: readonly string[];
+  /**
+   * What wrote it, when it is a release gate's `--drain` (steady-console phase
+   * 21, #434). Absent on every other hold, which binds as it always did.
+   */
+  kind?: 'gates';
+  /** The gate's own plan and phase — the one phase a `gates` hold never binds. */
+  owner?: { slug: string; phase: number };
+  /** ISO. The ceiling of the quiet part; nothing moves a clock, each reader compares `now`. */
+  until?: string;
+  /** The gated repository's git common directory (what `--scope-only` and the lapse bind by). */
+  repo?: string;
+  /** `false` from the start under `--drain=scope`; absent reads as quiet. */
+  quiet?: boolean;
 };
+
+/** What a caller of `holdBinds` says about the start it asks for. */
+export type HoldStart = 'lane' | 'paperwork' | 'check' | 'heavy';
+
+/** What `holdBinds` may be told about the start beyond the plan's slug. */
+export type HoldAt = {
+  /** The phase the start belongs to; null when it is no phase's (a judgement check). */
+  phase?: number | null;
+  /** `lane` when absent: the start every hold has always bound. */
+  start?: HoldStart;
+  /** The git common directories of the plan's repositories, when known. */
+  repos?: readonly string[];
+  /** ms epoch; the clock the ceiling is read against. */
+  now?: number;
+};
+
+/**
+ * A `gates` hold whose quiet part has ended: its ceiling passed, or it was
+ * written `quiet: false` (`--drain=scope`). Binds only plans reaching `repo`.
+ */
+export function holdLapsed(
+  hold: Pick<FleetHold, 'kind' | 'until' | 'quiet'> | null | undefined,
+  now = Date.now(),
+): boolean {
+  if (!hold || hold.kind !== 'gates') return false;
+  if (hold.quiet === false) return true;
+  const until = hold.until ? Date.parse(hold.until) : NaN;
+  return Number.isFinite(until) && now >= until;
+}
 
 /**
  * Does this hold keep `slug`'s automatic starts waiting?
@@ -77,11 +120,25 @@ export type FleetHold = {
  * less than total, so the rule cannot be spelled two ways.
  */
 export function holdBinds(
-  hold: Pick<FleetHold, 'plans'> | null | undefined, slug?: string | null,
+  hold: Partial<Pick<FleetHold, 'at' | 'by' | 'plans' | 'kind' | 'owner' | 'until' | 'repo' | 'quiet'>> | null | undefined,
+  slug?: string | null,
+  at: HoldAt = {},
 ): boolean {
   if (!hold) return false;
-  if (!hold.plans || slug == null) return true;
-  return hold.plans.includes(slug);
+  if (hold.plans && slug != null && !hold.plans.includes(slug)) return false;
+  if (hold.kind === 'gates') {
+    const start = at.start ?? 'lane';
+    // Short read-only sessions and a person's judgement answer never wait on a gate.
+    if (start === 'paperwork' || start === 'check') return false;
+    // Its owner's phase is the work the gate waits for.
+    if (hold.owner && slug != null && slug === hold.owner.slug && at.phase === hold.owner.phase) return false;
+    if (!holdLapsed(hold, at.now)) return true;
+    // Past its ceiling (or scope-only): only a plan reaching the gated repository. A reader
+    // that cannot say which repositories a plan reaches is answered as the conservative one.
+    if (!hold.repo || !at.repos) return true;
+    return at.repos.includes(hold.repo);
+  }
+  return true;
 }
 
 /**
@@ -109,7 +166,20 @@ function readHoldFile(file: string): FleetHold | null {
     const at = typeof parsed.at === 'string' ? parsed.at : '';
     if (!Number.isFinite(Date.parse(at))) return null;
     const by = typeof parsed.by === 'string' && parsed.by ? parsed.by : 'console';
-    return { at, by };
+    const hold: FleetHold = { at, by };
+    if (parsed.kind === 'gates') {
+      // A newer writer's fields: read with the same one-directional tolerance — a field that
+      // is not usable is absent, never a reason to read the hold as lifted.
+      hold.kind = 'gates';
+      const o = parsed.owner as { slug?: unknown; phase?: unknown } | undefined;
+      if (o && typeof o.slug === 'string' && o.slug && typeof o.phase === 'number' && Number.isInteger(o.phase)) {
+        hold.owner = { slug: o.slug, phase: o.phase };
+      }
+      if (typeof parsed.until === 'string' && Number.isFinite(Date.parse(parsed.until))) hold.until = parsed.until;
+      if (typeof parsed.repo === 'string' && parsed.repo) hold.repo = parsed.repo;
+      if (parsed.quiet === false) hold.quiet = false;
+    }
+    return hold;
   } catch {
     log.warn('fleet.freeze-unreadable', { file });
     return null;

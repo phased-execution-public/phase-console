@@ -5,4 +5,4 @@
  * `server/runner/suite-ledger.mjs`, because the console ships it and injects it
  * into every §Verification node line (measured-console phase 7).
  */
-export { default, ledgerGaps } from '../server/runner/suite-ledger.mjs';
+export { default, ledgerGaps, declaredTopLevelTests, lateRegistrations } from '../server/runner/suite-ledger.mjs';

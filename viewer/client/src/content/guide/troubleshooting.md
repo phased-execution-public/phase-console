@@ -76,6 +76,13 @@ hour when it named no reset), and `retired` once the API refused the credential 
 account's five-hour window already reads 97 % or more, with the time it resets, rather than finding
 the wall the expensive way.
 
+A row that reads **unusable** while its login is fine is held by that memory, not by the login. The
+row says when and why it was set aside, and what the API said. **Probe entitlement** asks the API
+with one small capped session, and **Clear retired** takes the hold off on your word; a sign-in you
+finish from the console is checked the same way at once. A refusal for the bill is lifted by paying,
+never by signing in again. A login also ends about four weeks after its sign-in, whatever happens
+in between: the row reads *signed in until* that date, and warns five days before it.
+
 ## Interrupted
 
 *A phase was cut off partway.*

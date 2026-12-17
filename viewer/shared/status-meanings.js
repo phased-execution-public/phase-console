@@ -295,8 +295,8 @@ export const STATUS_MEANINGS = Object.freeze({
     ),
     unknown: say('The console has not checked this account yet.', 'Nothing to do: the next check reads it.'),
     unusable: say(
-      'The provider refused this credential on a ground a new sign-in does not mend, such as a policy or a billing hold.',
-      'Fix the cause with the provider, then clear the account in Settings.',
+      'The console set this account aside: the provider refused its credential, for a policy or for a subscription it could not bill, and a new sign-in alone does not lift that.',
+      'See why under Entitlement in Settings, then check the account there, or clear it once the cause is mended.',
     ),
   }),
   entitlement: Object.freeze({
@@ -311,11 +311,11 @@ export const STATUS_MEANINGS = Object.freeze({
     ),
     suspect: say(
       'The credential was set aside as refused, but a later reading disagrees.',
-      'Nothing to do: a successful check or session clears it, or check it now.',
+      'Nothing to do: half an hour of good readings clears it. To use it sooner, check it now or clear it in Settings.',
     ),
     retired: say(
       'The provider refused this credential, and every account in its organisation is left out.',
-      'Fix the cause with the provider, then clear it in Settings.',
+      'Mend the cause with the provider, then check the account or clear it in Settings.',
     ),
   }),
   delivery: Object.freeze({
@@ -453,6 +453,10 @@ export const STATUS_MEANINGS = Object.freeze({
       'Nothing to do: it says nothing about the remedy, so the step may be tried again.',
     ),
     'never-ran': say('The step never started.', 'Nothing to do: it may run later.'),
+    guard: say(
+      'A guard refused the step before it ran: the phase was already being worked, leased or busy.',
+      'Nothing to do: it counts for nothing and may run later.',
+    ),
   }),
   health: Object.freeze({
     error: say(

@@ -87,6 +87,12 @@ export interface ToolbarProps {
   view?: ToolbarSlot;
   /** The `⋯` menu. */
   more?: readonly ToolbarVerb[];
+  /**
+   * The page's one primary act ("Add an account"), on the bar at every width,
+   * just before Everything: a list whose first job is to grow keeps its door to
+   * grow in sight (steady-console phase 28).
+   */
+  action?: ReactNode;
   /** The page's Everything switch (`useEverything`), the grammar's last word. */
   everything?: Everything;
   /** The line under the bar, at every width — how many rows a filter left, and how to clear it. */
@@ -102,6 +108,7 @@ export function Toolbar({
   sort,
   view,
   more,
+  action,
   everything,
   note,
   className,
@@ -110,10 +117,17 @@ export function Toolbar({
   const slots = { filter, group, sort, view };
   const verbs = more?.length ? more : undefined;
 
+  const primary = action != null && (
+    <div data-slot="action" className="flex shrink-0">
+      {action}
+    </div>
+  );
+
   const bar = phone ? (
-    <div className="flex min-w-0 items-center gap-2">
-      {search && <ToolbarSearch {...search} className="min-w-0 flex-1" />}
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {search && <ToolbarSearch {...search} className="min-w-0 flex-1 basis-40" />}
       <ViewSheet label={label} slots={slots} verbs={verbs} everything={everything} />
+      {primary}
     </div>
   ) : (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -122,11 +136,12 @@ export function Toolbar({
         const slot = slots[id];
         return slot ? <SlotControl key={id} id={id} slot={slot} /> : null;
       })}
-      {(verbs || everything) && (
+      {(verbs || primary || everything) && (
         // The trailing pair keeps its place in the grammar's order and its
         // place at the bar's end; it wraps as one when the bar runs out.
         <div className="ms-auto flex min-w-0 items-center gap-2">
           {verbs && <MoreMenu verbs={verbs} />}
+          {primary}
           {everything && <EverythingSwitch everything={everything} />}
         </div>
       )}

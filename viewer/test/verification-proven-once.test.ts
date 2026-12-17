@@ -34,6 +34,7 @@ import { Runner } from '../server/runner/runner.ts';
 import { verifyPhase } from '../server/runner/verify.ts';
 import { isPaperwork, judgeProofs, proofsFile, readProofs } from '../server/runner/proofs.ts';
 import { workingTreeOf } from '../server/runner/worktree.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const OUTCOME = join(REPO_ROOT, 'scripts', 'phase-outcome.sh');
@@ -53,7 +54,7 @@ function seededRepo(): { dir: string; cleanup: () => void } {
 
 /** Record a proof exactly as a session would — through the script. */
 function prove(dir: string, ledger: string, command: string, code: number, phase = 1): void {
-  execFileSync('bash', [OUTCOME, 'demo', String(phase), 'verified', '--command', command, '--exit', String(code), '--in', dir], {
+  execFileSync(vettedBash(), [OUTCOME, 'demo', String(phase), 'verified', '--command', command, '--exit', String(code), '--in', dir], {
     env: { ...process.env, PE_PROOFS_FILE: ledger, PE_SESSION_ID: 'sess-proof', PE_NOW: '2026-09-25T10:00:00Z' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

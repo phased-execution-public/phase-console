@@ -140,6 +140,25 @@ export function bullet(list: Bullet[], ...prefixes: string[]): string | undefine
   return undefined;
 }
 
+/**
+ * Look up a bullet whose label IS the word — or the word with a parenthetical
+ * annotation, `Verification (90m)` — never a longer directive that merely
+ * begins with it: `bullet()`'s prefix match took a `- **Verification tier:**`
+ * bullet for the phase's whole `Verification` field whenever the tier bullet
+ * came first, and the phase's real commands were silently dropped (#577).
+ * Order inside the block does not matter.
+ */
+export function bulletExact(list: Bullet[], label: string): string | undefined {
+  const want = label.trim().toLowerCase();
+  const hit = list.find((b) => {
+    const got = b.label.trim().toLowerCase();
+    if (got === want) return true;
+    const rest = got.startsWith(`${want} `) ? got.slice(want.length).trim() : null;
+    return rest !== null && /^\([^)]*\)$/.test(rest);
+  });
+  return hit?.body;
+}
+
 export type Fence = { lang: string; code: string; line: number };
 
 /** Every fenced code block in `text`, in order. */

@@ -27,7 +27,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { SLUG, call, harness, type Harness } from './turn-harness.ts';
+import { SLUG, call, harness, journal, type Harness } from './turn-harness.ts';
 
 const {
   GRANT_RISK, GRANT_SCOPES, HOST_COMMANDS, RULE_FAMILIES, WALLS, grantScopesOf, itemRiskOf, neverReason, riskOf, riskRowOf,
@@ -38,6 +38,7 @@ const {
 type RecordedWall = import('../server/permissions/walls.ts').RecordedWall;
 const { DEFAULT_DENY, PUSH_DENY_CARVED } = await import('../server/runner/approvals.ts');
 const { newRun, phaseRecord, saveRun } = await import('../server/runner/state.ts');
+const { parkOnStep } = await import('../server/human-steps.ts');
 const { buildInbox } = await import('../server/inbox.ts');
 const { guideCommands } = await import('../shared/guide-grammar.js');
 
@@ -239,8 +240,109 @@ test('PI-4: a permission item is answered, never checked — a check would pass 
     const { id } = parkedOnWall(h);
     const checked = await call(h.svc, 'POST', `/api/human-steps/${id}/check`, { note: 'done' });
     assert.equal(checked.status, 409);
-    assert.match(String(checked.body.error), /Grant it, Deny it, or press I'll do it myself/);
+    // The refusal names the presses the item offers, by their labels (steady-console phase 25, #444).
+    assert.match(String(checked.body.error), /^A permission item is answered, not checked: press "Grant — [^"]+", "Deny" or "I'll do it myself"\.$/);
     assert.equal(h.svc.humanStepsNow().get(id)!.state, 'notified', 'still open');
+    assert.equal(h.resumed.length, 0);
+  } finally { h.cleanup(); }
+});
+
+/** The labels a refusal quotes — every one must be a label of the item's own actions. */
+const quoted = (sentence: string): string[] => [...sentence.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+
+/** A plan bullet's permission errand (#444): proven by `test -s <file>`, no `permission` block, phase 3 parked on it. */
+function planPermission(h: Harness, file: string) {
+  const state = newRun({ slug: SLUG, root: h.root, onlyPhases: [3] } as never);
+  const record = phaseRecord(state, 3);
+  const at = new Date().toISOString();
+  record.status = 'parked';
+  record.sessionId = 'sess-3';
+  record.endedAt = at;
+  record.declared = { status: 'needs-human', reason: 'the plan asks a person first', needs: 'human-acts', at } as never;
+  const declared = h.svc.recordHumanStep({
+    slug: SLUG, phase: 3, birth: 'plan', runId: state.id,
+    step: { kind: 'permission', title: 'Approve the issue drafts phase 1 files (E-8)', proof: `cmd:"test -s ${file}"`, proof_type: 'grant', unblocks: [3] },
+  });
+  assert.ok(declared && !('refused' in declared), JSON.stringify(declared));
+  const step = declared as import('../server/human-steps.ts').HumanStep;
+  assert.equal(step.permission, undefined, 'a plan bullet records no wall');
+  parkOnStep(record, step, 'session', at);
+  state.status = 'parked' as never;
+  saveRun(state);
+  return { state, id: step.id };
+}
+
+test('PI-25a (steady-console phase 25, #444): a plan bullet\'s permission errand proven by a command offers check and Deny; the check RUNS the probe — absent: Redo quoting what it read; present: proven, journalled, the phase it unblocks boards', async () => {
+  const h = harness();
+  const dir = mkdtempSync(join(tmpdir(), 'pc-pi25-'));
+  const file = join(dir, 'E-8.md');
+  try {
+    const { state, id } = planPermission(h, file);
+    // On the screen: its row offers I've done this — check and Deny, and the card offers the check.
+    const rowOf = () => buildInbox({
+      plans: [], runs: [], flags: { allowRun: true }, approvals: [], humanSteps: [h.svc.humanStepsNow().get(id)!],
+    } as never, Date.now()).items.find((item) => item.kind === 'human-step')!;
+    const row = rowOf();
+    assert.deepEqual(row.actions.map((a) => a.verb), ['check', 'deny']);
+    assert.deepEqual(row.actions.map((a) => a.label), ["I've done this — check", 'Deny']);
+    assert.ok(row.humanStep?.offers.includes('check'), 'the card offers the check its row offers');
+    // A Grant it cannot offer is refused naming only the presses it has.
+    const grant = await call(h.svc, 'POST', `/api/human-steps/${id}/grant`, { scope: 'call' });
+    assert.equal(grant.status, 409);
+    assert.deepEqual(quoted(String(grant.body.error)), ["I've done this — check", 'Deny']);
+
+    // The file absent: the probe runs and reads it missing — Redo, quoting what the proof read.
+    const missed = await call(h.svc, 'POST', `/api/human-steps/${id}/check`, {});
+    assert.equal(missed.status, 200, JSON.stringify(missed.body));
+    const back = h.svc.humanStepsNow().get(id)!;
+    assert.equal(back.state, 'returned');
+    assert.equal(back.verdict?.state, 'rejected');
+    assert.equal(back.verdict?.by, 'probe', 'the probe read it — nobody\'s word');
+    assert.match(back.verdict!.note, /^The proof did not hold: .+ — not yet/);
+    assert.ok(back.verdict!.read.every((line) => /not yet/.test(line)), `the Redo quotes what it read: ${back.verdict!.read.join(' | ')}`);
+    assert.equal(h.resumed.length, 0, 'nothing boards on a miss');
+
+    // The file written: the same press proves it — journalled, and the phase it unblocks boards.
+    writeFileSync(file, 'the issues it filed\n');
+    const held = await call(h.svc, 'POST', `/api/human-steps/${id}/check`, {});
+    assert.equal(held.status, 200, JSON.stringify(held.body));
+    assert.equal((held.body.check as { state: string }).state, 'passed');
+    assert.equal(h.svc.humanStepsNow().get(id)!.state, 'proven');
+    const lines = journal(h.root, state).filter((line) => line.event === 'phase.human-step-proven');
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0]!.data.proof, `cmd:"test -s ${file}"`);
+    assert.deepEqual(h.resumed.map((r) => r.phase), [3], 'the phase it unblocks boards, once');
+  } finally {
+    h.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PI-25b (steady-console phase 25, #444): an item WITH a permission block is still never checked — 409 — and every refusal names only labels of its own actions', async () => {
+  const h = harness();
+  try {
+    // A grantable wall: Grant, Deny and I'll do it myself.
+    const { id } = parkedOnWall(h);
+    const labels = (stepId: string) => buildInbox({
+      plans: [], runs: [], flags: { allowRun: true }, approvals: [], humanSteps: [h.svc.humanStepsNow().get(stepId)!],
+    } as never, Date.now()).items.find((item) => item.kind === 'human-step')!.actions.map((a) => a.label);
+    const own = labels(id);
+    assert.ok(!own.includes("I've done this — check"), 'a walled item offers no check');
+    const checked = await call(h.svc, 'POST', `/api/human-steps/${id}/check`, {});
+    assert.equal(checked.status, 409);
+    assert.deepEqual(quoted(String(checked.body.error)), own);
+    // A never wall with no command: the refusal names Deny alone — no Grant, no I'll do it myself.
+    const never = h.svc.raisePermissionItem({
+      slug: SLUG, runId: 'r-never', phase: 4, sessionId: 'sess-4',
+      wall: { wall: 'deny', tool: 'Bash', rule: 'Bash(git push --force:*)', at: AT, source: 'hook' }, need: 'force the branch',
+    });
+    assert.ok(never);
+    assert.deepEqual(labels(never!), ['Deny']);
+    for (const verb of ['check', 'convert']) {
+      const refused = await call(h.svc, 'POST', `/api/human-steps/${never}/${verb}`, {});
+      assert.equal(refused.status, 409, `${verb}: ${JSON.stringify(refused.body)}`);
+      assert.deepEqual(quoted(String(refused.body.error)), ['Deny'], `${verb} names only Deny: ${refused.body.error}`);
+    }
     assert.equal(h.resumed.length, 0);
   } finally { h.cleanup(); }
 });

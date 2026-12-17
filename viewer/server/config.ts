@@ -7,6 +7,7 @@
  */
 
 import { DEFAULT_STARTS_PER_HOUR, DEFAULT_USD_PER_HOUR } from './start-ceiling.ts';
+import { execFile, execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
@@ -47,6 +48,7 @@ import { planEffortOf } from '../shared/run-settings.js';
 import { CAPABILITY_WORDS } from '../shared/capability-model.js';
 import { DENSITIES, PALETTES, PREF_META, THEMES, type PrefSource } from '../shared/prefs-model.js';
 import { DEFAULT_ISSUES, ISSUE_MODES, issueReposOf } from '../shared/issues-model.js';
+import { hiddenPlansOf } from '../shared/plan-vocab.js';
 import { sanitiseCategories, type CategoryId } from './push/catalogue.ts';
 import { parseQuietHours, type QuietHours } from './push/quiet.ts';
 // A value import, and it is safe because `retention-policy.ts` imports nothing.
@@ -169,9 +171,9 @@ export type Flags = {
    * Hostnames this console answers to besides localhost, reached through an
    * authenticating proxy that puts the caller's identity in a header.
    *
-   * Empty — the default — means the console is local-only and every Host is
-   * treated exactly as it was before this existed. Naming even one turns on
-   * strict Host validation, so an unknown Host is refused rather than served.
+   * Empty — the default — means the console is local-only: it answers to its
+   * loopback names alone and refuses every other Host (DX-001). Naming one adds
+   * it, for a caller the proxy says is on `remoteUsers`.
    */
   remoteHosts: string[];
   /** Logins allowed to arrive through `remoteHosts`. See `server/api/access.ts`. */
@@ -445,11 +447,31 @@ export function legacyFootprint(env: NodeJS.ProcessEnv = process.env): boolean {
  */
 export function electInstance(
   instance: Instance = INSTANCE,
+  options: { flagPort?: number } = {},
 ): { default: boolean; lost: boolean; winner: string | null } {
   if (!instance.root) return { default: instance.default, lost: false, winner: null };
+  // The port the launch was already TOLD — the flag, the env, the project
+  // file, or the one this instance bound last — goes on the row NOW, so a
+  // registry reader in the boot window between election and `claimInstance`
+  // names the port this process will ask for rather than the derived slot it
+  // would otherwise guess (which phase 44 proved can belong to a stranger,
+  // #702). `claimInstance` corrects the row with the port that actually bound
+  // at `listen`. The derived fallback is deliberately not written: nothing
+  // said it, so the row stays unset and readers derive exactly what this
+  // process will try.
+  const fromRegistry = getInstance(instance.id)?.port;
+  const told =
+    (Number.isInteger(options.flagPort) && (options.flagPort ?? 0) > 0)
+    || Number(process.env.PHASE_CONSOLE_PORT) > 0
+    || readProjectFile(instance.root).port !== undefined
+    || (Number.isInteger(fromRegistry) && fromRegistry > 0);
+  const port = told
+    ? preferredPort(instance.root, { flagPort: options.flagPort, isDefault: instance.default })
+    : undefined;
   const elected = registerInstance(instance.root, {
     name: instance.name,
     default: instance.default ? 'auto' : undefined,
+    ...(port === undefined ? {} : { port }),
   });
   const isDefault = elected?.default === true;
   const lost = instance.default && !isDefault;
@@ -494,6 +516,7 @@ export function claimInstance(port: number, extra: { unit?: string } = {}): void
     unit: extra.unit ?? process.env.PHASE_CONSOLE_UNIT ?? (adopting ? LEGACY_UNIT : undefined),
   });
 }
+
 
 export function parseFlags(argv: string[], instance: Instance = INSTANCE): Flags {
   // Sentinel rather than a default, because "the operator did not say" and "the
@@ -798,10 +821,13 @@ export function flagsRefusal(flags: Flags): string | null {
  * A wide bind with no capability flag and no `--remote` is not a refusal: a
  * read-only console inside a container has to bind `0.0.0.0` for a published
  * port to reach it, and that is a real thing people do. It is still not
- * private — `classify()` admits every caller when `--remote` is unset, so the
- * plan library, every run journal and session transcript, the account list and
- * the `POST /api/prefs` and `/api/root` verbs are all reachable from whatever
- * network that interface is on. Said at start rather than discovered.
+ * private. `classify()` holds the Host to the loopback names (DX-001), which
+ * stops a browser on another name and does nothing about a client that writes
+ * `Host: 127.0.0.1` itself — so the plan library, every run journal and session
+ * transcript, the account list and the `POST /api/prefs` and `/api/root` verbs
+ * are all reachable from whatever network that interface is on. A published
+ * port is reached as `localhost:<port>` and still answers. Said at start
+ * rather than discovered.
  */
 export function flagsWarning(flags: Flags): string | null {
   if (isLoopbackHost(flags.host)) return null;
@@ -953,22 +979,72 @@ export function staticRootDir(): string | null {
  * with a DIFFERENT one, rather than guessing how long a restart takes.
  */
 export const BOOTED_AT = Date.now();
-let mtimeCache: { at: number; newest: number } | null = null;
 
 /**
- * Node reads the server once, at startup. Pulling the skill — or editing it —
- * under a running console leaves a process executing code that no longer exists
- * on disk, while the browser happily loads the new client from the same
- * directory. Every symptom of that is misleading: a route that 404s, a fix that
- * "did not work", an error that was corrected twenty minutes ago.
- *
- * So the console checks its own freshness and says so, because the alternative
- * is the operator debugging a version they are not running.
+ * What a console process loads from its copy, beside `node_modules`: the server,
+ * the shared modules both halves import, the engine scripts it shells out to and
+ * the bin the CLI runs. A commit that touches none of these (the client, the
+ * docs) changes nothing this process is running (steady-console phase 11, N-44).
  */
-export function serverIsStale(): boolean {
-  const now = Date.now();
-  if (mtimeCache && now - mtimeCache.at < 5_000) return mtimeCache.newest > BOOTED_AT;
+export const SERVER_LOADS = ['viewer/server', 'viewer/shared', 'scripts', 'bin'] as const;
 
+/** A git child's environment: nothing a caller's hook exported (`GIT_DIR` …) may redirect it. */
+function copyGitEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? '/usr/bin:/bin:/usr/local/bin',
+    HOME: process.env.HOME ?? '',
+    LC_ALL: 'C',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_TERMINAL_PROMPT: '0',
+  };
+}
+
+const FULL_SHA = /^[0-9a-f]{40}$/;
+
+/**
+ * The commit a console copy stands on: git's HEAD (bounded at 5 s), else a
+ * packaged copy's `.build-rev` (the Pro package stamps its root), else null.
+ * Synchronous on purpose — it runs once, at boot, before anything listens.
+ */
+export function readCopyRev(copy: string): string | null {
+  try {
+    const out = execFileSync('git', ['-C', copy, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {
+      encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'], env: copyGitEnv(),
+    }).trim();
+    if (FULL_SHA.test(out)) return out;
+  } catch { /* no git here, or no commit: a packaged copy may still say */ }
+  try {
+    const stamp = readFileSync(join(copy, '.build-rev'), 'utf8').trim();
+    if (FULL_SHA.test(stamp)) return stamp;
+  } catch { /* unstamped */ }
+  return null;
+}
+
+let bootRevValue: string | null = null;
+let bootRevPrimed = false;
+
+/**
+ * Record the commit this process BOOTED (N-42, N-43) — read once, at the top of
+ * `server/index.ts` and `fleet/index.ts`, so a test that only imports this module
+ * spawns nothing. `distRev()` is the client the process serves, which a build can
+ * move under a running process; `bootRev` is the code it loaded, which nothing
+ * moves but a restart.
+ */
+export function primeBootRev(copy: string = SKILL_DIR): string | null {
+  if (!bootRevPrimed) {
+    bootRevValue = readCopyRev(copy);
+    bootRevPrimed = true;
+  }
+  return bootRevValue;
+}
+
+/** The commit this process booted; null before `primeBootRev()`, or when the copy could not say. */
+export function bootRev(): string | null {
+  return bootRevValue;
+}
+
+/** The newest `.ts` mtime under `<copy>/viewer/server` — the fallback where git cannot answer. */
+function newestServerMtime(copy: string): number {
   let newest = 0;
   const walk = (dir: string, depth = 0): void => {
     if (depth > 4) return;
@@ -982,10 +1058,70 @@ export function serverIsStale(): boolean {
       } catch { /* a file that vanished mid-walk is not a signal */ }
     }
   };
-  walk(join(VIEWER_DIR, 'server'));
+  walk(join(copy, 'viewer', 'server'));
+  return newest;
+}
 
-  mtimeCache = { at: now, newest };
-  return newest > BOOTED_AT;
+/**
+ * Has the code this process loaded changed on disk since it booted (N-44)?
+ * `git -C <copy> diff --quiet <bootRev> HEAD -- viewer/server viewer/shared
+ * scripts bin`: exit 0 is fresh, 1 is stale. Anything else — no `bootRev`, a
+ * commit the copy cannot place, a copy with no git, git missing — falls back to
+ * the old rule, "a `.ts` under viewer/server is newer than the boot".
+ */
+export function serverStaleOf(input: { copy: string; bootRev: string | null; bootedAt?: number }): Promise<boolean> {
+  const bootedAt = input.bootedAt ?? BOOTED_AT;
+  const byMtime = () => newestServerMtime(input.copy) > bootedAt;
+  if (!input.bootRev || !FULL_SHA.test(input.bootRev)) return Promise.resolve(byMtime());
+  return new Promise((done) => {
+    execFile('git', ['-C', input.copy, 'diff', '--quiet', input.bootRev!, 'HEAD', '--', ...SERVER_LOADS], {
+      timeout: 10_000, env: copyGitEnv(),
+    }, (error) => {
+      if (!error) return done(false);
+      // A child's exit status arrives as a number on `code`; a spawn failure
+      // (ENOENT, a timeout's kill) as a string — read as "git could not say".
+      const code: unknown = (error as { code?: unknown }).code;
+      done(code === 1 ? true : byMtime());
+    });
+  });
+}
+
+/** How often the cached verdict may be renewed — the heartbeat asks; a request never does. */
+export const SERVER_STALE_REFRESH_MS = 30_000;
+let staleVerdict: { at: number; stale: boolean } | null = null;
+let staleRefresh: Promise<boolean> | null = null;
+
+/**
+ * Node reads the server once, at startup. Pulling the skill — or editing it —
+ * under a running console leaves a process executing code that no longer exists
+ * on disk, while the browser happily loads the new client from the same
+ * directory. Every symptom of that is misleading: a route that 404s, a fix that
+ * "did not work", an error that was corrected twenty minutes ago.
+ *
+ * So the console checks its own freshness and says so, because the alternative
+ * is the operator debugging a version they are not running. The answer is the
+ * last verdict `refreshServerStale()` reached — this read walks nothing and
+ * spawns nothing, so `/api/state` never pays for it (N-44).
+ */
+export function serverIsStale(): boolean {
+  return staleVerdict?.stale ?? false;
+}
+
+/**
+ * Renew `serverIsStale()`'s verdict, at most once per `SERVER_STALE_REFRESH_MS`
+ * (the heartbeat calls it; one renewal in flight is shared). Never rejects.
+ */
+export function refreshServerStale(now: number = Date.now()): Promise<boolean> {
+  if (staleVerdict && now - staleVerdict.at < SERVER_STALE_REFRESH_MS) return Promise.resolve(staleVerdict.stale);
+  if (staleRefresh) return staleRefresh;
+  staleRefresh = serverStaleOf({ copy: SKILL_DIR, bootRev: bootRev() })
+    .catch(() => staleVerdict?.stale ?? false)
+    .then((stale) => {
+      staleVerdict = { at: now, stale };
+      staleRefresh = null;
+      return stale;
+    });
+  return staleRefresh;
 }
 
 export function expandHome(input: string): string {
@@ -1011,6 +1147,13 @@ export type Prefs = {
    * once each, at most `ISSUE_REPOS_MAX` — and absent when there are none.
    */
   issueRepos?: string[];
+  /**
+   * The plans this console leaves out of `GET /api/plans`, the inbox and the
+   * sweeps (steady-console phase 7, N-33, #611), by slug. A display choice of
+   * THIS console — the plan's files are never touched — and absent when there
+   * are none. Written through `POST /api/plans/:slug/visibility`.
+   */
+  hiddenPlans?: string[];
   lastRoot?: string;
   theme?: (typeof THEMES)[number];
   density?: (typeof DENSITIES)[number];
@@ -1284,6 +1427,11 @@ export type Prefs = {
   schedulingPolicies?: Record<string, string>;
   loadGuardFactor?: number;
   /**
+   * What the supervisor does about machine load this console did not make
+   * (steady-console phase 21, N-11): `suggest` (default) or `never`.
+   */
+  capacityPause?: string;
+  /**
    * The account forecast (control-tower phase 92, #141): how many hours before
    * an account serving live runs is projected to wall `usage-climbing` warns
    * (`FORECAST_LEAD_HOURS`, 2, by default), and whether that projection also
@@ -1314,6 +1462,19 @@ export type Prefs = {
    */
   allowUnverifiedPhases?: boolean;
   ladderExtendOnProgress?: boolean;
+  /**
+   * CI's verdict for a §Verification line the plan marks `# ci: <check>`
+   * (steady-console phase 47, #699) — off by default on every console, an
+   * owner's decision. On, such a line takes the verdict of `<check>` concluded
+   * on the phase's exact head commit (`success` green, `failure` red and the
+   * phase's own), and a line waiting for a heavy seat stops waiting when it
+   * lands. `ciRouter` is the operator's optional read-only command, run once
+   * per marked line with `PE_CI_CHECK`, `PE_CI_COMMAND`, `PE_CI_SHA` and
+   * `PE_CI_REPO` set: exit 0 takes CI's verdict, anything else runs the line
+   * here. Empty takes it for every marked line.
+   */
+  ciVerdicts?: boolean;
+  ciRouter?: string;
   /**
    * `ask` (shipped) · `auto` · `off` — see `RESUME_AT_BOOT_MODES`. Stored as
    * a boolean before 3.5.0, and `resumeAtBootMode` reads both.
@@ -1489,6 +1650,7 @@ const DEFAULT_PREFS: Prefs = {
   usageForecastLeadHours: FORECAST_LEAD_HOURS, usageForecastHold: false,
   unblockAttempts: true, staleClaimTakeover: true, resumeAtBoot: 'ask', autoAccountSwitch: true,
   delegateHumanGates: true, policy: {}, allowUnverifiedPhases: false, ladderExtendOnProgress: false,
+  ciVerdicts: false, ciRouter: '',
   convergeEveryMs: 300_000,
   budgetAutoRaisePct: 25, mcpRequireTimeoutMs: 1_800_000,
   boardingSchedule: sanitiseSchedule(undefined),
@@ -1652,6 +1814,7 @@ export function sanitiseAutomation(parsed: Partial<Prefs>): Pick<Prefs,
   | 'ceilingStartsPerHour' | 'ceilingUsdPerHour' | 'usageForecastLeadHours' | 'usageForecastHold'
   | 'unblockAttempts' | 'staleClaimTakeover' | 'resumeAtBoot' | 'autoAccountSwitch'
   | 'delegateHumanGates' | 'policy' | 'allowUnverifiedPhases' | 'ladderExtendOnProgress' | 'convergeEveryMs'
+  | 'ciVerdicts' | 'ciRouter'
   | 'budgetAutoRaisePct' | 'mcpRequireTimeoutMs' | 'boardingSchedule' | 'relayRules'
   | 'stallSilentMs' | 'stallSpinTurns' | 'stallStalemateAttempts' | 'stallRetryBurst'
   | 'stallExternalWaitMs' | 'stallLocalJobMs' | 'stallEscalateMs' | 'stallAutomaticPark'
@@ -1765,6 +1928,8 @@ export function sanitiseAutomation(parsed: Partial<Prefs>): Pick<Prefs,
     policy: sanitisePolicyPrefs(parsed.policy),
     allowUnverifiedPhases: bool(parsed.allowUnverifiedPhases, false),
     ladderExtendOnProgress: bool(parsed.ladderExtendOnProgress, false),
+    ciVerdicts: bool(parsed.ciVerdicts, false),
+    ciRouter: typeof parsed.ciRouter === 'string' ? parsed.ciRouter.trim() : '',
     staleClaimTakeover: bool(parsed.staleClaimTakeover, true),
     resumeAtBoot: resumeAtBootMode(parsed.resumeAtBoot),
     autoAccountSwitch: bool(parsed.autoAccountSwitch, true),
@@ -1911,6 +2076,11 @@ export function loadPrefs(instance: Instance = INSTANCE): Prefs {
   const issueRepos = issueReposOf(scoped.issueRepos);
   if (issueRepos.length) prefs.issueRepos = issueRepos;
   else delete prefs.issueRepos;
+  // The hidden plans (steady-console phase 7, N-33): slugs only, once each, so a
+  // hand-edited file cannot carry a path or an object into a plan lookup.
+  const hiddenPlans = hiddenPlansOf(scoped.hiddenPlans);
+  if (hiddenPlans.length) prefs.hiddenPlans = hiddenPlans;
+  else delete prefs.hiddenPlans;
   return prefs;
 }
 
@@ -2174,9 +2344,12 @@ export function checkRoot(input: string): RootCheck {
     ? safeList(handoffsDir).filter((f) => statSync(join(handoffsDir, f)).isDirectory()).length
     : 0;
 
+  // `handoffsDir` is named whether or not it exists yet (steady-console phase
+  // 7, #556): a console opened before the first handoff was written watches
+  // for it, and every reader copes with a folder that is not there.
   return {
     path, ok: true, docsDir, plansDir,
-    handoffsDir: existsSync(handoffsDir) ? handoffsDir : undefined,
+    handoffsDir,
     planCount, handoffCount,
     label: basename(path) || path,
   };

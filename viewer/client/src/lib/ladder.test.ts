@@ -56,6 +56,16 @@ describe('the shared table, by identity', () => {
     expect(untriedRungs('blocked-declared:unknown', [])[0].vehicle).toBe('unblock-session');
     expect(untriedRungs('gated-manual', [])).toEqual([]);
   });
+
+  it("gives a login change no rung: the identity park's errand is the one ask (N-1)", () => {
+    expect(untriedRungs('identity-changed', [])).toEqual([]);
+    expect(situationLabelFor('identity-changed')).toBe('Login changed — a person chooses');
+    const run = { recoveries: {}, errand: errand({ phase: 0, situation: 'identity-changed', tried: [] }) };
+    const view = ladderView({ run });
+    expect(view.errand?.situation).toBe('identity-changed');
+    expect(view.situation?.label).toBe('Login changed — a person chooses');
+    expect(view.next).toBeUndefined();
+  });
 });
 
 describe('ladderView', () => {

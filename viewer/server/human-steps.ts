@@ -45,11 +45,12 @@
  * step's window and never by a wait budget, and a landing proves the step.
  */
 
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
 import { log } from './log.ts';
+import { countRead } from './read-meter.ts';
 import {
   CREDENTIAL_ID_RE, DEVICE_CODE_RE, HUMAN_STEP_DEFAULT_WINDOW_MS, HUMAN_STEP_MOVES, HUMAN_STEP_OPEN_STATES,
   HUMAN_STEP_STATES, HUMAN_STEP_STILL_MOVES, HUMAN_STEP_WHERE, KIND_META, REMINDER_SERIES_MS,
@@ -99,6 +100,8 @@ export type DeclaredStep = {
   credential?: string;
   /** The watch ref the step is `upcoming` until (control-tower phase 121). */
   due_when?: string;
+  /** A plan step only: the phases the board must read done before it is due (steady-console phase 23, #486). */
+  due_after?: (number | string)[];
   /** Your turn (control-tower phase 130): why only a person fits it, and where that came from. */
   why?: string;
   why_source?: 'declared' | 'inferred';
@@ -153,6 +156,13 @@ export type HumanStep = {
    * phase 121, #182) — `phase-outcome.sh --due-when`, a plan bullet's `due:`.
    */
   dueWhen?: string;
+  /**
+   * A PLAN step that names what it unblocks and no `due:` (steady-console phase
+   * 23, #486): the phases the earliest one it unblocks waits on, still open at
+   * the door. It is `upcoming` until the board reads every one done; the due
+   * pass then makes it due with ONE push, its window running from then.
+   */
+  dueAfter?: number[];
   /** When its due-when ref landed and it became `declared`. */
   dueAt?: string;
   /** An upcoming step's window, in minutes — it starts at `dueAt`, not at the birth. */
@@ -181,8 +191,21 @@ export type HumanStep = {
   checkedAt?: string;
   /** What the proof read at the last check, in its own words — the card says it when a check does not land. */
   read?: string;
-  /** No reminder before this — a person's snooze. */
+  /** No reminder before this — a person's snooze; the item is NOT YET until it (steady-console phase 25, #561). */
   snoozeUntil?: string;
+  /**
+   * A person's hold (steady-console phase 25, N-27): the watch ref the item
+   * waits on — NOT YET, never reminded — until the due pass reads it landed
+   * and releases it with ONE push, or a person takes it back.
+   */
+  heldUntil?: string;
+  /**
+   * Whom a held item waits for, in words (steady-console phase 46, #692) — "the
+   * next session of Phase 10": a decision answered whose proof the console
+   * could not make hold went to that session as a pinned note, and the card
+   * says it waits for it instead of coming back as Redo.
+   */
+  heldFor?: string;
   /** The person's last act on the step (an open or a check) — the reminder series waits after it. */
   actedAt?: string;
   /** Who proved it: a person's name, `watch` (the proof's watch landed) or `terminal` (its command exited 0). */
@@ -249,6 +272,12 @@ export type HumanStep = {
    * a probe's, an answer's or an attest's is shown on the item all the same.
    */
   notes?: StepNote[];
+  /**
+   * The judgement check this attempt asked is waiting for a hold to lift (steady-console phase 21, #434):
+   * since when, and the hold's sentence. The person's answer is kept on the item (`notes`); the check
+   * starts by itself at the thaw or the release.
+   */
+  checkQueued?: { since: string; hold: string };
 };
 
 /** The most a check's note keeps — what the check route already bounds it to. */
@@ -278,6 +307,10 @@ type MoveLine = {
   where?: 'here' | 'host' | 'terminal';
   /** `snooze`: no reminder before this. */
   snoozeUntil?: string;
+  /** `snooze` as a hold (steady-console phase 25, N-27): the ref it waits on; `null` lifts the hold and the snooze. */
+  heldUntil?: string | null;
+  /** `snooze` as a hold for a session (#692): whom it waits for, in words. */
+  heldFor?: string;
   /** `due`: the window it now has, starting at the due moment. */
   until?: string;
   /** `wait` (G7): the session that met the same wall again. */
@@ -307,12 +340,17 @@ type MoveLine = {
    * — the item reads it from this line on (`turn.proof-reread`).
    */
   proof?: string;
+  /**
+   * `check` (steady-console phase 21, #434): a marker line, no new attempt — the judgement check this
+   * attempt asked is queued behind a hold (`{since, hold}`), or runs now (`null`).
+   */
+  queued?: { since: string; hold: string } | null;
 };
 
 /** One line of a step's history, as `history` answers it — the datums a card shows. */
 export type StepMove = {
   state: HumanStepState; verb: HumanStepMove; at: string;
-  by?: string; note?: string; where?: MoveLine['where']; pushed?: boolean; snoozeUntil?: string;
+  by?: string; note?: string; where?: MoveLine['where']; pushed?: boolean; snoozeUntil?: string; heldUntil?: string | null;
   /** The verdict the move carried (phase 134). */
   verdict?: StepVerdict;
 };
@@ -352,7 +390,9 @@ function foldMove(known: HumanStep, state: HumanStepState, move: MoveLine): Huma
     case 'check':
       // The start of a check (`checking`) is the act; its unlanded end (back to
       // `notified`) carries what the proof read.
-      if (state === 'checking') {
+      if (move.queued !== undefined) {
+        // A marker (#434): the check this attempt asked is queued, or starts now — no new attempt.
+      } else if (state === 'checking') {
         next.checks = (known.checks ?? 0) + 1; next.checkedAt = move.at; next.actedAt = move.at;
         if (typeof move.sent === 'string' && move.sent) {
           const note: StepNote = { attempt: (known.attempts ?? 0) + 1, text: move.sent, at: move.at, ...(move.by ? { by: move.by } : {}) };
@@ -366,7 +406,26 @@ function foldMove(known: HumanStep, state: HumanStepState, move: MoveLine): Huma
       if (typeof move.note === 'string') next.read = move.note;
       if (move.by) next.provenBy = move.by;
       break;
-    case 'snooze': if (move.snoozeUntil) next.snoozeUntil = move.snoozeUntil; break;
+    case 'snooze':
+      // A hold replaces a snooze and a snooze a hold (steady-console phase 25,
+      // N-27); `heldUntil: null` lifts both — the item is due now — and the
+      // reminder gap starts again from it, so a release is ONE push.
+      if (typeof move.heldUntil === 'string' && move.heldUntil) {
+        next.heldUntil = move.heldUntil;
+        delete next.snoozeUntil;
+        if (typeof move.heldFor === 'string' && move.heldFor) next.heldFor = move.heldFor;
+        else delete next.heldFor;
+      } else if (move.heldUntil === null) {
+        delete next.heldUntil;
+        delete next.heldFor;
+        delete next.snoozeUntil;
+        next.actedAt = move.at;
+      } else if (move.snoozeUntil) {
+        next.snoozeUntil = move.snoozeUntil;
+        delete next.heldUntil;
+        delete next.heldFor;
+      }
+      break;
     case 'due': next.dueAt = move.at; if (move.until) next.until = move.until; break;
     case 'wait':
       if (move.waiter && typeof move.moves === 'string' && move.moves) {
@@ -390,7 +449,10 @@ function foldMove(known: HumanStep, state: HumanStepState, move: MoveLine): Huma
     case 'attach': if (move.evidence) next.evidence = [...(known.evidence ?? []), move.evidence]; break;
     default: break;
   }
-  if (verb === 'check' && state === 'checking') next.attempts = (known.attempts ?? 0) + 1;
+  if (verb === 'check' && state === 'checking' && move.queued === undefined) next.attempts = (known.attempts ?? 0) + 1;
+  // A judgement check kept behind a hold (#434) stays on the item until it starts or the item moves on.
+  if (move.queued) next.checkQueued = { since: move.queued.since, hold: move.queued.hold };
+  else if (verb === 'check' || state !== 'checking') delete next.checkQueued;
   // The check (phase 134): a verdict rides its move — kept as the item's last
   // and appended to its history, one per attempt.
   if (move.verdict && typeof move.verdict === 'object' && typeof move.verdict.state === 'string') {
@@ -543,6 +605,17 @@ export function sanitiseStep(raw: unknown, birth: HumanStepBirth): CleanStep | n
   if (due !== undefined) {
     if (dueRefOk(due)) step.dueWhen = due;
     else dropped.push('due_when');
+  }
+  // …or the phases the board must read done first (steady-console phase 23,
+  // #486): the launch door's answer for a bullet naming what it unblocks. A
+  // plan's word only — a session's own start is its due-when.
+  const after = input.due_after ?? (input as { dueAfter?: unknown }).dueAfter;
+  if (after !== undefined) {
+    const phases = Array.isArray(after)
+      ? [...new Set(after.slice(0, 20).map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < 100_000))].sort((a, b) => a - b)
+      : [];
+    if (birth === 'plan' && phases.length && !step.dueWhen) step.dueAfter = phases;
+    else dropped.push('due_after');
   }
   // The rest of Your turn's record (control-tower phase 130).
   const guide = guideOf(input.guide);
@@ -707,16 +780,141 @@ export type LedgerRead = { steps: Map<string, HumanStep>; torn: boolean; skipped
  * Read one ledger file's lines. A last line with no newline is TORN — the
  * writer appends a whole line and its newline in one call — and is dropped.
  */
-function linesOf(path: string): { lines: string[]; torn: boolean } {
+function linesOf(path: string): { lines: string[]; torn: boolean; bytes: number } {
   let raw: string;
   try {
     raw = readFileSync(path, 'utf8');
   } catch {
-    return { lines: [], torn: false };
+    return { lines: [], torn: false, bytes: 0 };
   }
+  const bytes = Buffer.byteLength(raw, 'utf8');
+  countRead('human-steps', bytes);
   const parts = raw.split('\n');
   const tail = parts.pop() ?? '';
-  return { lines: parts, torn: tail.trim().length > 0 };
+  return { lines: parts, torn: tail.trim().length > 0, bytes };
+}
+
+/**
+ * The live file's bytes from `from` on (steady-console phase 6, N-56) — what a
+ * reader pays for a ledger that only grew since it last looked: the lines
+ * appended, and the torn line it stopped short of. The ledger's own file, like
+ * `linesOf`; nothing else is read here.
+ */
+function tailOf(path: string, from: number): { lines: string[]; torn: boolean; bytes: number } {
+  let fd: number;
+  try { fd = openSync(path, 'r'); } catch { return { lines: [], torn: false, bytes: 0 }; }
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  try {
+    const chunk = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, from + bytes);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(chunk.subarray(0, n)));
+      bytes += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  countRead('human-steps', bytes);
+  const parts = Buffer.concat(chunks).toString('utf8').split('\n');
+  const tail = parts.pop() ?? '';
+  return { lines: parts, torn: tail.trim().length > 0, bytes };
+}
+
+/** One fold step: a line into the steps map, as `readLedger` folds it. Answers the step's id, or null for a line it skips. */
+function foldLine(steps: Map<string, HumanStep>, line: string, moves: Map<string, StepMove[]> | undefined): string | null {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const id = typeof parsed.id === 'string' ? parsed.id : '';
+  const state = parsed.state as HumanStepState;
+  if (!HUMAN_STEP_LINE_VERSIONS.includes(parsed.v as number) || !id || !(HUMAN_STEP_STATES as readonly string[]).includes(state)) {
+    return null;
+  }
+  const known = steps.get(id);
+  if (!known) {
+    // A step is born `declared`, or `upcoming` when it waits on a due-when
+    // ref (control-tower phase 121).
+    if ((state !== 'declared' && state !== 'upcoming') || !humanStepKindOf(parsed.kind)) return null;
+    const { v: _v, ...rest } = parsed;
+    const step = rest as unknown as HumanStep;
+    steps.set(id, withTurnDefaults({ ...step, opened: typeof step.opened === 'number' ? step.opened : 0 }));
+    return id;
+  }
+  const move = parsed as unknown as MoveLine;
+  // A waiter (G7), a question and a piece of evidence (phase 133) move no
+  // state: each is accepted only at the state the step is already in.
+  // A still line naming another state is torn history, never a move.
+  const still = (HUMAN_STEP_STILL_MOVES as readonly string[]).includes(String(move.verb));
+  if (still ? state !== known.state : !canTransition(known.state, state)) return null;
+  steps.set(id, foldMove(known, state, move));
+  if (moves) {
+    const list = moves.get(id) ?? [];
+    list.push({
+      state, verb: moveVerbOf(move, state), at: move.at,
+      ...(move.by ? { by: move.by } : {}),
+      ...(typeof move.note === 'string' ? { note: move.note } : {}),
+      ...(move.where ? { where: move.where } : {}),
+      ...(typeof move.pushed === 'boolean' ? { pushed: move.pushed } : {}),
+      ...(move.snoozeUntil ? { snoozeUntil: move.snoozeUntil } : {}),
+      ...(move.heldUntil !== undefined ? { heldUntil: move.heldUntil } : {}),
+      ...(move.verdict ? { verdict: move.verdict } : {}),
+    });
+    moves.set(id, list);
+  }
+  return id;
+}
+
+/** Freeze a folded step all the way down: a cached step is every reader's, and none of them may change it. */
+function frozen<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const inner of Object.values(value)) frozen(inner);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * The ledger as last folded, per file (steady-console phase 6, N-56). Every
+ * reader used to read and fold the whole file — the inbox, the turn, every
+ * step's `get` (twice per move) — and the hub's was 660 KB. Now a file that
+ * only GREW since is read from where the fold stopped (the end of its last
+ * whole line) and its new lines folded onto the held steps; one that rotated
+ * (a new `.1`), shrank, or was replaced (another inode) is read whole again;
+ * one that did not move is not read at all. The fold is the same left fold
+ * over the same lines either way, so a tail read answers what a whole read
+ * would (`human-steps.test.ts` holds the two equal). The held steps are
+ * frozen, and each read gets its own map.
+ */
+type HeldFold = {
+  /** The rotated copy's stamp, `absent` when there is none. */
+  rotated: string;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  /** How far into the live file the fold has read: the end of its last whole line. */
+  offset: number;
+  steps: Map<string, HumanStep>;
+  torn: boolean;
+  skipped: number;
+};
+const heldFolds = new Map<string, HeldFold>();
+/** Files whose fold is held — a console has one ledger; tests make many. */
+const HELD_FOLDS_MAX = 8;
+
+const stampOf = (path: string): string => {
+  const info = statSync(path, { throwIfNoEntry: false });
+  return info ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}` : 'absent';
+};
+
+/** Forget every held fold — tests. */
+export function forgetLedgerFolds(): void {
+  heldFolds.clear();
 }
 
 /**
@@ -724,63 +922,86 @@ function linesOf(path: string): { lines: string[]; torn: boolean } {
  * step per id, last state winning. A move the state machine refuses (out of
  * a settled state, or into a word that is not a state) is skipped and counted,
  * as is a line that is not JSON or names a step nobody declared.
+ *
+ * A read without `history` is served from the held fold (`HeldFold`); one
+ * with it reads both files whole, as every read used to.
  */
 export function readLedger(file: string, opts: { history?: boolean } = {}): LedgerRead {
-  const steps = new Map<string, HumanStep>();
-  const moves = opts.history ? new Map<string, StepMove[]>() : undefined;
-  let skipped = 0;
-  let torn = false;
-  for (const path of [`${file}.1`, file]) {
-    const read = linesOf(path);
-    if (path === file) torn = read.torn;
-    for (const line of read.lines) {
-      if (!line.trim()) continue;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        skipped++;
-        continue;
+  if (opts.history) {
+    const { liveBytes: _bytes, liveOffset: _offset, ...read } = foldWhole(file, true);
+    return read;
+  }
+  const rotated = stampOf(`${file}.1`);
+  const live = statSync(file, { throwIfNoEntry: false });
+  const held = heldFolds.get(file);
+  if (held && live && held.rotated === rotated && held.dev === live.dev && held.ino === live.ino) {
+    if (live.size === held.size && live.mtimeMs === held.mtimeMs) return answerOf(held);
+    if (live.size > held.size) {
+      const tail = tailOf(file, held.offset);
+      const steps = new Map(held.steps);
+      let skipped = held.skipped;
+      let consumed = 0;
+      for (const line of tail.lines) {
+        consumed += Buffer.byteLength(line, 'utf8') + 1;
+        if (!line.trim()) continue;
+        const id = foldLine(steps, line, undefined);
+        if (id === null) skipped++;
+        else frozen(steps.get(id));
       }
-      const id = typeof parsed.id === 'string' ? parsed.id : '';
-      const state = parsed.state as HumanStepState;
-      if (!HUMAN_STEP_LINE_VERSIONS.includes(parsed.v as number) || !id || !(HUMAN_STEP_STATES as readonly string[]).includes(state)) {
-        skipped++;
-        continue;
-      }
-      const known = steps.get(id);
-      if (!known) {
-        // A step is born `declared`, or `upcoming` when it waits on a due-when
-        // ref (control-tower phase 121).
-        if ((state !== 'declared' && state !== 'upcoming') || !humanStepKindOf(parsed.kind)) { skipped++; continue; }
-        const { v: _v, ...rest } = parsed;
-        const step = rest as unknown as HumanStep;
-        steps.set(id, withTurnDefaults({ ...step, opened: typeof step.opened === 'number' ? step.opened : 0 }));
-        continue;
-      }
-      const move = parsed as unknown as MoveLine;
-      // A waiter (G7), a question and a piece of evidence (phase 133) move no
-      // state: each is accepted only at the state the step is already in.
-      // A still line naming another state is torn history, never a move.
-      const still = (HUMAN_STEP_STILL_MOVES as readonly string[]).includes(String(move.verb));
-      if (still ? state !== known.state : !canTransition(known.state, state)) { skipped++; continue; }
-      steps.set(id, foldMove(known, state, move));
-      if (moves) {
-        const list = moves.get(id) ?? [];
-        list.push({
-          state, verb: moveVerbOf(move, state), at: move.at,
-          ...(move.by ? { by: move.by } : {}),
-          ...(typeof move.note === 'string' ? { note: move.note } : {}),
-          ...(move.where ? { where: move.where } : {}),
-          ...(typeof move.pushed === 'boolean' ? { pushed: move.pushed } : {}),
-          ...(move.snoozeUntil ? { snoozeUntil: move.snoozeUntil } : {}),
-          ...(move.verdict ? { verdict: move.verdict } : {}),
-        });
-        moves.set(id, list);
-      }
+      const next: HeldFold = {
+        rotated, dev: live.dev, ino: live.ino, size: held.offset + tail.bytes, mtimeMs: live.mtimeMs,
+        offset: held.offset + consumed, steps, torn: tail.torn, skipped,
+      };
+      hold(file, next);
+      return answerOf(next);
     }
   }
-  return { steps, torn, skipped, ...(moves ? { moves } : {}) };
+  const whole = foldWhole(file, false);
+  if (live) {
+    for (const step of whole.steps.values()) frozen(step);
+    hold(file, {
+      rotated, dev: live.dev, ino: live.ino, size: whole.liveBytes, mtimeMs: live.mtimeMs,
+      offset: whole.liveOffset, steps: new Map(whole.steps), torn: whole.torn, skipped: whole.skipped,
+    });
+  } else {
+    heldFolds.delete(file);
+  }
+  return { steps: whole.steps, torn: whole.torn, skipped: whole.skipped };
+}
+
+function hold(file: string, fold: HeldFold): void {
+  heldFolds.delete(file);
+  heldFolds.set(file, fold);
+  while (heldFolds.size > HELD_FOLDS_MAX) {
+    const oldest = heldFolds.keys().next();
+    if (oldest.done) break;
+    heldFolds.delete(oldest.value);
+  }
+}
+
+const answerOf = (held: HeldFold): LedgerRead => ({ steps: new Map(held.steps), torn: held.torn, skipped: held.skipped });
+
+/** Both files read whole and folded — the rotated copy first. `liveOffset` is where the live file's last whole line ends. */
+function foldWhole(file: string, history: boolean): LedgerRead & { liveBytes: number; liveOffset: number } {
+  const steps = new Map<string, HumanStep>();
+  const moves = history ? new Map<string, StepMove[]>() : undefined;
+  let skipped = 0;
+  let torn = false;
+  let liveBytes = 0;
+  let liveOffset = 0;
+  for (const path of [`${file}.1`, file]) {
+    const read = linesOf(path);
+    if (path === file) {
+      torn = read.torn;
+      liveOffset = read.lines.reduce((sum, line) => sum + Buffer.byteLength(line, 'utf8') + 1, 0);
+      liveBytes = read.bytes;
+    }
+    for (const line of read.lines) {
+      if (!line.trim()) continue;
+      if (foldLine(steps, line, moves) === null) skipped++;
+    }
+  }
+  return { steps, torn, skipped, ...(moves ? { moves } : {}), liveBytes, liveOffset };
 }
 
 /** Why a move was refused. */
@@ -790,6 +1011,10 @@ export type MoveRefusal = { refused: 'unknown-step' | 'transition'; from?: Human
 export type MoveExtra = {
   by?: string; pushed?: boolean; stored?: 'keychain' | 'file'; note?: string;
   verb?: HumanStepMove; where?: MoveLine['where']; snoozeUntil?: string; until?: string;
+  /** A hold's ref, or `null` to lift it (steady-console phase 25, N-27) — `snooze` only. */
+  heldUntil?: string | null;
+  /** Whom a hold waits for, in words (#692) — with `heldUntil` only. */
+  heldFor?: string;
   /** `answer` (phase 133) — the decision's answer, already shaped by the verb. */
   answer?: StepAnswer;
   /** The check (phase 134) — a verdict already shaped by `shapeVerdict`, whether it escalated, and what the proof read. */
@@ -800,6 +1025,8 @@ export type MoveExtra = {
   sent?: string;
   /** `check` (one-pool phase 13, #345): the proof the plan's bullet says NOW, when it changed since the item was raised. */
   proof?: string;
+  /** `check` (steady-console phase 21, #434): the judgement check is queued behind `hold` (since), or `null`: it starts now. */
+  queued?: { since: string; hold: string } | null;
 };
 
 /**
@@ -929,7 +1156,7 @@ export class HumanStepLedger {
     const declaredAt = this.now().toISOString();
     const { windowMinutes, ...fields } = input.clean;
     const id = stepIdFor({ slug: input.slug, phase: input.phase, declaredAt, kind: fields.kind, title: fields.title });
-    const upcoming = Boolean(fields.dueWhen);
+    const upcoming = Boolean(fields.dueWhen) || Boolean(fields.dueAfter?.length);
     const until = windowMinutes && !upcoming ? new Date(Date.parse(declaredAt) + windowMinutes * 60_000).toISOString() : undefined;
     const own: StepWaiter = {
       slug: input.slug, phase: input.phase,
@@ -1006,6 +1233,8 @@ export class HumanStepLedger {
       ...(extra.note ? { note: redactSecrets(extra.note.replace(/[\u0000-\u001f]+/g, ' ')).slice(0, 300) } : {}),
       ...(extra.where ? { where: extra.where } : {}),
       ...(extra.snoozeUntil ? { snoozeUntil: extra.snoozeUntil } : {}),
+      ...(extra.heldUntil !== undefined ? { heldUntil: extra.heldUntil } : {}),
+      ...(extra.heldFor && typeof extra.heldUntil === 'string' ? { heldFor: redactSecrets(extra.heldFor.replace(/[\u0000-\u001f]+/g, ' ')).slice(0, 120) } : {}),
       ...(extra.until ? { until: extra.until } : {}),
       ...(extra.answer ? { answer: extra.answer } : {}),
       ...(extra.verdict ? { verdict: extra.verdict } : {}),
@@ -1013,6 +1242,7 @@ export class HumanStepLedger {
       ...(extra.read ? { read: redactSecrets(extra.read.replace(/[\u0000-\u001f]+/g, ' ')).slice(0, 280) } : {}),
       ...(extra.sent ? { sent: redactSecrets(extra.sent.replace(/[\u0000-\u001f]+/g, ' ')).slice(0, CHECK_NOTE_MAX) } : {}),
       ...(extra.proof ? { proof: redactSecrets(extra.proof.replace(/[\u0000-\u001f]+/g, ' ')).slice(0, PROOF_MAX) } : {}),
+      ...(extra.queued !== undefined ? { queued: extra.queued === null ? null : { since: extra.queued.since, hold: redactSecrets(extra.queued.hold).slice(0, 200) } } : {}),
     };
     this.append(line);
     const moved = this.get(id)!;
@@ -1180,15 +1410,18 @@ export function declareHumanStep(
 export function dueHumanStep(
   deps: { ledger: HumanStepLedger; announce: (step: HumanStep) => boolean },
   id: string,
-  opts: { ref: string; detail?: string },
+  opts: { ref: string; detail?: string } | { after: readonly number[]; detail?: string },
 ): HumanStep | MoveRefusal {
   const step = deps.ledger.get(id);
   if (!step) return { refused: 'unknown-step', to: 'declared' };
   if (step.state !== 'upcoming') return { refused: 'transition', from: step.state, to: 'declared' };
   const at = deps.ledger.clock().getTime();
+  // Its start, in words: the ref that landed, or (steady-console phase 23,
+  // #486) the phases the board now reads done.
+  const landed = 'ref' in opts ? `${opts.ref} landed` : `the board reads ${phaseWords(opts.after)} done`;
   const due = deps.ledger.move(id, 'declared', {
     by: 'console', verb: 'due',
-    note: `due — ${opts.ref} landed${opts.detail ? `: ${opts.detail}` : ''}`,
+    note: `due — ${landed}${opts.detail ? `: ${opts.detail}` : ''}`,
     ...(step.windowMinutes ? { until: new Date(at + step.windowMinutes * 60_000).toISOString() } : {}),
   });
   if ('refused' in due) return due;
@@ -1199,8 +1432,46 @@ export function dueHumanStep(
     log.warn('human-steps.announce-failed', { id, error: (error as Error)?.message ?? String(error) });
   }
   const moved = deps.ledger.move(id, 'notified', { by: 'console', pushed, verb: 'notify' });
-  log.info('human-steps.due', { id, kind: step.kind, slug: step.slug, phase: step.phase, ref: opts.ref, pushed });
+  log.info('human-steps.due', {
+    id, kind: step.kind, slug: step.slug, phase: step.phase, ...('ref' in opts ? { ref: opts.ref } : { after: [...opts.after] }), pushed,
+  });
   return 'refused' in moved ? due : moved;
+}
+
+/**
+ * A held item's ref landed — or can never land (steady-console phase 25,
+ * N-27): the hold is lifted by the snooze verb's own move (`heldUntil: null`,
+ * which restarts the reminder gap) and the person is told with ONE push. No
+ * new verb, move or state: `scripts/human-steps.env` does not move.
+ */
+export function releaseHumanStep(
+  deps: { ledger: HumanStepLedger; announce: (step: HumanStep) => boolean },
+  id: string,
+  opts: { ref: string; detail?: string },
+): { step: HumanStep; pushed: boolean } | MoveRefusal {
+  const step = deps.ledger.get(id);
+  if (!step) return { refused: 'unknown-step', to: 'notified' };
+  const to: HumanStepState = step.state === 'checking' ? 'checking' : 'notified';
+  if (!step.heldUntil || !isOpenStep(step)) return { refused: 'transition', from: step.state, to };
+  const moved = deps.ledger.move(id, to, {
+    by: 'console', verb: 'snooze', heldUntil: null,
+    note: `back — ${opts.ref} landed${opts.detail ? `: ${opts.detail}` : ''}`,
+  });
+  if ('refused' in moved) return moved;
+  let pushed = false;
+  try {
+    pushed = deps.announce(moved);
+  } catch (error) {
+    log.warn('human-steps.announce-failed', { id, error: (error as Error)?.message ?? String(error) });
+  }
+  log.info('human-steps.released', { id, kind: step.kind, slug: step.slug, phase: step.phase, ref: opts.ref, pushed });
+  return { step: moved, pushed };
+}
+
+/** `phase 5`, `phases 5 and 6`, `phases 3, 4 and 5`. */
+function phaseWords(phases: readonly number[]): string {
+  if (phases.length === 1) return `phase ${phases[0]}`;
+  return `phases ${phases.slice(0, -1).join(', ')} and ${phases[phases.length - 1]}`;
 }
 
 /**
@@ -1515,8 +1786,11 @@ export function outsideQuiet(at: number, quiet: ReminderQuietHours, minuteOf: (m
 export function nextReminderAt(
   step: HumanStep, opts: { quiet?: ReminderQuietHours; minuteOf?: (ms: number) => number } = {},
 ): number | null {
-  // An upcoming step is unreminded: nobody has been told of it yet.
-  if (!isOpenStep(step) || step.state === 'upcoming') return null;
+  // An upcoming step is unreminded: nobody has been told of it yet. Nor is a
+  // held one (steady-console phase 25, N-27): the person said when. Nor is the
+  // item of a session's prompt (steady-console phase 29): it says once, and
+  // closes itself when the session moves.
+  if (!isOpenStep(step) || step.state === 'upcoming' || step.heldUntil || step.source?.kind === SESSION_PROMPT_SOURCE) return null;
   const anchor = Math.max(
     ...[step.notifiedAt ?? step.declaredAt, step.remindedAt, step.actedAt]
       .map((stamp) => Date.parse(stamp ?? ''))
@@ -1529,6 +1803,9 @@ export function nextReminderAt(
   due = outsideQuiet(due, opts.quiet, opts.minuteOf);
   return due < windowEndOf(step) ? due : null;
 }
+
+/** The `source.kind` of the item a session's wait raises (steady-console phase 29, N-6): one per wait episode. */
+export const SESSION_PROMPT_SOURCE = 'session-prompt';
 
 /** How often the reminder clock passes over the open steps — a reminder is late by at most this. */
 export const HUMAN_STEP_CLOCK_MS = 60_000;

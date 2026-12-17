@@ -519,7 +519,7 @@ test('a named binary that is missing is not silently replaced by another one', a
  * endpoint answers at all and asks about the console's OWN port — a probe
  * against the wrong port reports a working setup as a mismatch. */
 
-const { handleApi } = await import('../server/api/routes.ts');
+import { handleApi } from '../server/api/routes.ts';
 
 async function get(path: string, port: number) {
   let status = 0;

@@ -39,7 +39,7 @@ const { commandFingerprint, extractCommands } = await import('../server/runner/v
 const { loadRun, newRun, phaseRecord, saveRun } = await import('../server/runner/state.ts');
 const { journalFile } = await import('../server/runner/run-paths.ts');
 const { readRulings, rulingsFile } = await import('../server/runner/rulings.ts');
-const { AUTHORITY_ROUTES } = await import('../shared/door-model.js');
+const { AUTHORITY_ROUTES, doorMay } = await import('../shared/door-model.js');
 type RunState = import('../server/runner/state.ts').RunState;
 
 const TRASH: string[] = [];
@@ -227,4 +227,44 @@ test('VW-4: the route is an authority press, a session cannot make it, and the s
   assert.match(surface, /route\('POST', '\/api\/run\/:slug\/verify-waive', at\(runView, 'api\/runs#runsApi\.runVerifyWaive'\)/);
   const fold = readFileSync(join(dirname(new URL(import.meta.url).pathname), '..', 'client', 'src', 'screens', 'plan', 'run', 'verification.tsx'), 'utf8');
   assert.match(fold, /runsApi\.runVerifyWaive\(/, 'the door is on the run\'s verification section');
+});
+
+test('VW-5 (steady-console phase 26): a waiver is taken back with one press — journalled, and the line runs again at the next verification; no manifest and no grant carries either press', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'pc-vw5-')));
+  TRASH.push(root);
+  mkdirSync(join(root, 'docs', 'plans'), { recursive: true });
+  writeFileSync(join(root, 'docs', 'plans', 'alpha.md'), PLAN);
+  const svc = new Service({
+    port: 0, host: '127.0.0.1', open: false, allowWrites: true, allowRun: true, allowAgent: true,
+    scriptsDir: join(SKILL_DIR, 'scripts'), logFile: null,
+  } as never);
+  svc.push.announce = (() => {}) as unknown as typeof svc.push.announce;
+  assert.equal(svc.open(root).ok, true);
+  const state = newRun({ slug: 'alpha', root });
+  state.status = 'parked';
+  Object.assign(phaseRecord(state, 1), { status: 'parked', note: 'line 2 is red on a contract window' });
+  saveRun(state);
+  const actor = { by: 'owner@desk', door: 'operator' } as never;
+  assert.equal((await svc.waiveVerifyLine('alpha', 1, CONTRACT, 'the window is another plan\'s', actor, state.id)).ok, true);
+
+  const stale = await svc.revokeVerifyWaiver('alpha', 1, CONTRACT, actor, 'run-that-moved-on');
+  assert.equal((stale as { status: number }).status, 409, 'a press bound to another run takes nothing back');
+  const back = await svc.revokeVerifyWaiver('alpha', 1, CONTRACT, { by: 'mobin', door: 'operator' } as never, state.id);
+  assert.equal(back.ok, true, JSON.stringify(back));
+  const stored = loadRun(root, 'alpha', state.id, null)!;
+  assert.equal((stored.verifyWaivers ?? []).length, 0, 'the waiver is gone from the run');
+  const journal = readFileSync(journalFile(root, 'alpha', state.id), 'utf8');
+  assert.match(journal, /"event":"phase\.verify-waive-revoked"[^\n]*"by":"mobin"[^\n]*"waivedBy":"owner@desk"/);
+  const again = extractCommands(`- \`${GREEN}\`\n- \`${CONTRACT}\``, 'verify',
+    { waive: new Set((stored.verifyWaivers ?? []).map((one) => one.fp)) });
+  assert.deepEqual(again.commands, [GREEN, CONTRACT], 'the line runs again');
+  const twice = await svc.revokeVerifyWaiver('alpha', 1, CONTRACT, actor, state.id);
+  assert.equal((twice as { status: number }).status, 404, 'nothing is left to take back');
+
+  // Both presses are `override`: no manifest row carries one, and no grant does either.
+  const row = AUTHORITY_ROUTES.find((one) => one.path === '/api/run/:slug/verify-waive')!;
+  assert.equal(doorMay('local', row.authority, { mode: 'enrolled', manifest: true }), 'request');
+  assert.equal(doorMay('session', row.authority, { manifest: true }), 'refuse');
+  const carried = svc.delegationCarries({ door: 'local' } as never, row, { delegation: 'abcdef012345', phase: 1, line: CONTRACT, revoke: true });
+  assert.equal(typeof carried, 'object', 'a delegation never carries a waiver or its taking back');
 });

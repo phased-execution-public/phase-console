@@ -68,6 +68,9 @@
  * @property {number} ms
  * @property {string} output
  * @property {'terminal'} [via] - `terminal` when a person re-ran it in the integrated terminal.
+ * @property {{ pid: number; command: string; ports: number[] }[]} [survivors] - What a cut line left alive after the kill ladder, with the ports each still holds (steady-console phase 18, #480).
+ * @property {number[]} [ports] - The TCP ports the line's process tree listened on while it ran, sampled once it was up and every 30 s (steady-console phase 20, #428).
+ * @property {{ check: string; id: number; url: string | null; sha: string; repo: string; conclusion: string }} [ci] - CI's verdict the line took instead of running (steady-console phase 47, #699): the `# ci:` check, CI's run id and url, and the exact head commit it concluded on. A red one is the phase's own.
  */
 
 /**
@@ -738,7 +741,8 @@
  *   failures?: string[];
  *   tail?: string;
  *   environment?: string;
- *   from: 'reused' | 'measured';
+ *   from: 'reused' | 'measured' | 'remeasured' | 'deferred';
+ *   portBound?: { by: 'marker' | 'history' | 'e2e-lead'; ports?: number[] };
  *   once?: true;
  * }[]} commands
  */
@@ -952,6 +956,9 @@
  * @property {number} [frozenMs]
  * @property {string} [parkedUntil] - When a `waiting` park elapses and the runner resumes the phase's session.
  * @property {string} [parkReason] - The session's own words for what it is waiting on.
+ * @property {{ at: string; until: string; waits: number; why: string; code: number | null; error: string }} [engineWait] - The phase waits on the ENGINE (steady-console phase 3, #504): its boot prompt could not be read three times in a row; parked `waiting` on the next engine-busy step with its queue age kept. Never a declared wait's resume.
+ * @property {string} [heldBootMail] - Mail a failed boarding claimed for its boot prompt (#504), carried by the phase's next prompt ahead of newer mail.
+ * @property {{ at: string; intent: string; as: 'hint' | 'park' | 'recovery' | 'ready'; since?: string; reserving?: true }} [requeue] - The phase was waiting in the queue when the console shut down (steady-console phase 3, #553): the shutdown checkpoint's stamp, which the next boot spends putting it back in the queue at its `since` age, before the ladder classifies anything (`phase.readopt-requeued`).
  * @property {string[]} [watch] - Refs for the external things being waited on (`gh:…#run/N`, `lock:slug/N`).
  * @property {{
  *   at: string;
@@ -1035,7 +1042,11 @@
  *   is spawned and clears it when the round ends. The record reads `done` the
  *   whole time (a review happens after the work), so this is what makes the
  *   session a lane: a tab, a console and a task list on the run page and Now.
- * @property {{ ok: boolean; summary: string }} [lint]
+ * @property {{ ok: boolean; summary: string; crashed?: boolean; issues?: string[] }} [lint] - The post-finish lint this phase was
+ *   charged with (steady-console phase 4): `ok` false only for a red charged to it — its own handoff or the
+ *   plan's structure — with the counted lines in `issues` (#487: at most 20, each at most 300 characters).
+ * @property {{ at: string; by: number; lines: string[] }} [lintWarning] - Another phase's finish (`by`) read a lint naming
+ *   THIS phase's handoff (#510): a warning, never this phase's failure, cleared by the next lint that no longer names it.
  * @property {{ at: string; ok: boolean; sessionId?: string; note?: string }} [closeout]
  * @property {string} [said]
  * @property {PhaseTask[]} [tasks] - The session's own task list — what `scripts/phase-tasks.sh` published, or
@@ -1112,6 +1123,8 @@
  *   retryRecycles?: number;
  *   retryRecycledAt?: string;
  *   retryParkedAt?: string;
+ *   retryParkUntil?: string;
+ *   retryReleased?: { at: string; by: 'probe' | 'clock'; was: string };
  *   localNudges?: number;
  *   localNudgedAt?: string;
  *   externalNudges?: number;
@@ -1128,11 +1141,11 @@
  * @property {string} [baselineSince] - When the baseline measurement started; absent while it is not running.
  * @property {{
  *   at: string;
- *   cause: 'shutdown' | 'stop' | 'crash' | 'checkpoint';
+ *   cause: 'shutdown' | 'stop' | 'crash' | 'checkpoint' | 'verify-timeout' | 'verify-cancelled';
  *   ran?: number;
  *   notRun?: number;
  *   jobs?: string[];
- * }} [reverify] - A §Verification the console cut short — the proof the phase is still owed.
+ * }} [reverify] - A §Verification the console cut short, or its own clock cut twice (`verify-timeout`, #690) — the proof the phase is still owed.
  * @property {{
  *   ms: number;
  *   source: VerifyLimitSource;
@@ -1198,7 +1211,7 @@
  *   by: string;
  *   mounts: { rel: string; sha: string; pushed: boolean }[];
  * }} [errandTree] - ---- Isolation and trees ---- The errand tree a person asked for: its directory, who, and each mounted repository's sha.
- * @property {{ at: string; reason: string; sessionId: string | null; paths: number }} [keepsLane] - A wrap-up kept its lane: uncommitted work (`paths` files) in a shared tree, scope held.
+ * @property {LaneKeep} [keepsLane] - The phase kept its lane on a fact (steady-console phase 14): its uncommitted `paths`, its session's live `jobs`, its `probed` files, or a wrap-up (`wrapup`); scope held.
  * @property {{
  *   at: string;
  *   handedOffAt: string | null;
@@ -1309,6 +1322,18 @@
  */
 
 /**
+ * One lane holding its PLACE without a session — mirrors `server/runner/state.ts`
+ * `LanePlaceView` (steady-console phase 47, #674, #677). The session ended and
+ * the phase only waits for, or runs, the console's own §Verification or
+ * baseline: it keeps its scope and its order, and its seat went back to the
+ * machine. A surface reads it `PLACE_WORDS` (`shared/queue-model.js`).
+ * @typedef {object} LanePlaceView
+ * @property {number} phase
+ * @property {string} since - ISO, when the seat went back.
+ * @property {'verification' | 'baseline'} for - What the lane waits for, or runs, without a session.
+ */
+
+/**
  * One of the console's OWN lanes — mirrors `server/runner/state.ts`
  * `VerifyingLane` (control-tower phase 89, #68's 2026-09-25 05:44Z comment).
  *
@@ -1324,10 +1349,16 @@
  * @property {number} index - 1-based position of that command in the pass, out of `total`.
  * @property {number} total
  * @property {string} startedAt - ISO — when the PASS started.
- * @property {string} commandStartedAt - ISO — when THIS command started.
+ * @property {string} commandStartedAt - ISO — when THIS command started: stamped when it is named and again when its process is up (#476).
  * @property {boolean} [exported] - It runs in a clean checkout of the phase's HEAD, not the working tree.
- * @property {number} pid - The console's own pid — the process whose children the commands are.
+ * @property {number} [pid] - The running command's own pid (steady-console phase 18, #476) — absent until its process is up; the console's own on a record written before that phase.
+ * @property {number} [consolePid] - The console's own pid — the process whose children the commands are (#476).
+ * @property {string} [queuedSince] - ISO — the command is named and its process is not up yet (a heavy-job seat, a probe) since then (#476).
+ * @property {number} [limitMs] - The command's own limit (#476).
+ * @property {'phase' | 'plan' | 'history' | 'default'} [limitSource] - Where that limit came from (#476).
+ * @property {string} [externalWait] - The clock outside this machine the command waits on, as the in-turn wait guard reads it (#476).
  * @property {'setup'} [stage] - The pass is in its `Setup:` preamble — `command` is the bring-up command (control-tower phase 105).
+ * @property {number} [attempt] - The line's attempt when it is a retry (2) — `commandStartedAt` is the retry's own start (#657).
  * @property {{ pid: number; procStartedAt: string }} [child] - The running command's own process (control-tower phase 105, #173).
  */
 
@@ -1420,6 +1451,8 @@
  *   legacy: `reconcileRun` and every console built before lanes answer "is
  *   something running" from it. `children` is the full picture.
  * @property {Record<string, ChildRef>} [children] - Every live lane, keyed by phase — STRING keys, like `phases`.
+ * @property {Record<string, LanePlaceView>} [places] - The lanes holding their place without a session, keyed by phase like
+ *   `children` (steady-console phase 47, #677) — "verifying, no session".
  * @property {Record<string, VerifyingLane>} [verifying] - The console's own lanes, keyed by phase like `children` (control-tower
  *   phase 89) — `GET /api/runs` sends only the ones the live console is
  *   running now. Absent or empty when nothing is verifying, and on a server
@@ -1627,6 +1660,10 @@
  * @property {HaltHolder[]} [holders] - A `nothing-ready` park's holders, one per phase (server `HaltHolder`, phase 5).
  * @property {import('./accounts.js').RetirementEvidence} [evidence] - What a credential refusal stood on (#57) — the retirement's evidence.
  * @property {string} [approvalId] - The approval card whose timeout raised this park — the park lifts when its phase completes (control-tower phase 97, #140).
+ * @property {string[]} [issues] - A `plan-lint` halt's problem lines (steady-console phase 4, #487): every line the verdict counted,
+ *   at most 20 of at most 300 characters, the charged ones first.
+ * @property {string} [healRefused] - When the convergence loop said, once, that it will not heal this press-only halt
+ *   (`run.heal-refused`, steady-console phase 5).
  */
 
 /**
@@ -2028,7 +2065,7 @@
  * @property {string | null} said
  * @property {VerifySummary | null} verification
  * @property {string | null} verifiedIn - Where the commands ran, relative to the root — `.` when it is the root.
- * @property {{ ok: boolean; summary: string } | null} lint
+ * @property {{ ok: boolean; summary: string; crashed?: boolean; issues?: string[] } | null} lint
  * @property {{
  *   at: string;
  *   ok: boolean;
@@ -2039,6 +2076,7 @@
  * @property {boolean} resumable
  * @property {string | null} note
  * @property {string[]} workingTree
+ * @property {string} [workingTreeUnreadable]
  * @property {string | null} lock
  * @property {RecoveryAction[]} actions
  * @property {{
@@ -2398,6 +2436,8 @@
  * @typedef {object} SlimPhaseFacts
  * @property {boolean} resumable
  * @property {{ key: string } | null} situation
+ * @property {true} [redOnDone] - The board reads the phase done but this run's own §Verification of it ran red, so the
+ *   record stays `failed`; the row's wait line names Re-check (steady-console phase 23, N-14). Absent otherwise.
  */
 
 /**
@@ -2418,6 +2458,7 @@
  * @property {RunState['halt']} halt
  * @property {NonNullable<RunState['children']>} children
  * @property {NonNullable<RunState['verifying']>} verifying
+ * @property {NonNullable<RunState['places']>} places - The lanes holding their place without a session (steady-console phase 47).
  * @property {LaneLiveness[]} liveness
  * @property {Record<string, PhaseRecord['status']>} phases
  * @property {Record<string, SlimPhaseFacts>} records
@@ -2442,6 +2483,7 @@
  * @property {string | null} effort
  * @property {number} maxConsecutiveFailures
  * @property {NonNullable<RunState['undriven']>} undriven - The phases the board reads in progress that nothing of this run drives (#114) — empty unless live.
+ * @property {{ phase: number, at: string, by: string, reason?: string }[]} [withdrawn] - Every open phase withdrawn from the queue, its moment, author and reason (steady-console phase 22, #483) — the Runs row's wait line.
  */
 
 /**
@@ -2666,9 +2708,11 @@
  * `server/api/routes.ts` and the service method it calls. */
 
 /**
- * `GET /api/runs` — every run, whole; or, with `?view=slim` or `?latest=1`
- * (`&slug=`), the slim projection (`server/runs-projection.ts`). Each whole
- * run carries `undriven` and its live `verifying` lanes.
+ * `GET /api/runs` — every run in the slim projection (`server/runs-projection.ts`),
+ * bare or as `?view=slim`; `?latest=1` (`&slug=`) each plan's latest run, slim.
+ * Whole records are ONE plan's at a time (steady-console phase 7, N-15):
+ * `?view=full&slug=<plan>`, each run carrying `undriven` and its live
+ * `verifying` lanes; `?view=full` without a slug is refused 400.
  * @typedef {RunState[] | SlimRun[]} RunList
  */
 
@@ -2747,14 +2791,32 @@
  * `POST /api/run/:slug/resume` — the run, and which of the two it did
  * (control-tower phase 77, #102): took back a pause not yet reached, or started
  * a settled pause again — or, since control-tower phase 110 (#176), a parked,
- * halted or interrupted run (`server/service-runs.ts` `ResumeAnswer`).
+ * halted or interrupted run (`server/service-runs.ts` `ResumeAnswer`) — and, since
+ * steady-console phase 3 (#504), a run HALTING on `plan-unreadable` whose plan
+ * reads again: the halt is lifted and the drain drives (`act: 'halt-lifted'`).
  * @typedef {RunEnvelope & {
  *   resumed?: {
  *     runId: string;
- *     from: 'pausing' | 'paused' | 'parked' | 'halted' | 'interrupted';
- *     act: 'pause-cancelled' | 'relaunched';
+ *     from: 'pausing' | 'halting' | 'paused' | 'parked' | 'halted' | 'interrupted';
+ *     act: 'pause-cancelled' | 'relaunched' | 'halt-lifted';
  *   };
  * }} RunResumeAnswer
+ */
+
+/**
+ * `POST /api/run/:slug/pause` — the run, and how the press was recorded
+ * (steady-console phase 45, #646): on the loop that drives it (`live`, the run
+ * reads `pausing`), on the stored run no loop drives (`stored`, it reads
+ * `paused` with `pause.requestedAt`), or already standing (`already`). A run
+ * that cannot take a pause answers 409 with `error` instead — never a 200 for a
+ * press the record does not carry (`server/service-runs.ts` `PauseAnswer`).
+ * @typedef {RunEnvelope & {
+ *   paused?: {
+ *     runId: string;
+ *     from: RunState['status'];
+ *     recorded: 'live' | 'stored' | 'already';
+ *   };
+ * }} RunPauseAnswer
  */
 
 /**
@@ -2898,7 +2960,19 @@
 
 /**
  * What waiving one §Verification line takes.
- * @typedef {{ phase: number; line: string; reason: string; expectRunId?: string }} VerifyWaiveBody
+ * @typedef {{ phase: number; line: string; reason?: string; revoke?: boolean; expectRunId?: string }} VerifyWaiveBody
+ */
+
+/**
+ * `POST /api/run/:slug/tree-config` (steady-console phase 22, #460): a phase parked on git configuration its
+ * session planted — `remove` unsets each entry from its file, `confirm` keeps it; either boards the phase again.
+ * @typedef {{ phase: number; act: 'remove' | 'confirm'; expectRunId?: string }} TreeConfigBody
+ */
+
+/**
+ * `POST /api/run/:slug/tree-lock` (steady-console phase 45, #682): a phase halted `run-tree-locked` over an
+ * index.lock nothing holds that is older than the console's boot — moved aside, and the phase boards again.
+ * @typedef {{ phase: number; expectRunId?: string }} TreeLockBody
  */
 
 /**
@@ -2961,6 +3035,27 @@
  */
 
 /**
+ * A kept lane, as the phase's record carries it (`server/runner/state.ts`
+ * `keepsLane`, steady-console phase 14): when and why, the session, the
+ * uncommitted path count, the watch and tree it names, the live jobs and the
+ * probed files it stands on, and `wrapup` when a context or budget wrap-up kept it.
+ * @typedef {{
+ *   at: string; reason: string; sessionId: string | null; paths: number; watch?: string; tree?: string;
+ *   jobs?: { pid: number; command: string; startedAt: string | null }[];
+ *   probed?: string[];
+ *   wrapup?: true;
+ * }} LaneKeep
+ */
+
+/**
+ * `POST /api/lane/unkeep` — the queue after a kept lane is let go, and the keep
+ * as it stood (`server/service-runs.ts` `unkeepLane`, steady-console phase 14).
+ * @typedef {import('./state.js').QueueSnapshot & {
+ *   unkeep: { slug: string; phase: number; kept: LaneKeep };
+ * }} LaneUnkeepAnswer
+ */
+
+/**
  * What a lane verb takes: the lane, the words it is written down with, and (yield) where it goes.
  * @typedef {{ slug: string; phase: number; reason?: string; to?: string | { slug: string; phase: number } }} LaneBody
  */
@@ -2982,7 +3077,9 @@
 
 /**
  * `GET /api/locks` — every lock claim this console can see, worst first (#24).
- * @typedef {{ rows: import('./sessions.js').LockRow[] }} LockRows
+ * @typedef {object} LockRows
+ * @property {import('./sessions.js').LockRow[]} rows
+ * @property {import('./sessions.js').FleetClaimRow[]} [elsewhere] - Every other console's live claim on this machine (Pro) — absent from a free tree and an older server.
  */
 
 
@@ -3008,6 +3105,7 @@ export const WIRE_ROUTES = Object.freeze({
   'POST /api/lane/reserve': { response: 'LaneMarkAnswer', body: 'LaneBody' },
   'POST /api/lane/unreserve': { response: 'LaneMarkAnswer', body: 'LaneBody' },
   'POST /api/lane/yield': { response: 'LaneYieldAnswer', body: 'LaneBody' },
+  'POST /api/lane/unkeep': { response: 'LaneUnkeepAnswer', body: 'LaneBody' },
   'POST /api/lane/isolate': { response: 'RunEnvelope', body: 'LaneBody' },
   'POST /api/lane/isolate-phase': { response: 'RunEnvelope', body: 'LaneBody' },
   'GET /api/automation/hold': { response: 'BootHoldView' },
@@ -3041,7 +3139,7 @@ export const WIRE_ROUTES = Object.freeze({
   'POST /api/run/:slug/ask': { response: 'AskResult', body: 'AskBody' },
   'POST /api/run/:slug/steer': { response: 'AskResult', body: 'AskBody' },
   'POST /api/run/:slug/answer': { response: 'AnswerResult', body: 'AnswerBody' },
-  'POST /api/run/:slug/pause': { response: 'RunEnvelope', body: 'RunControlBody' },
+  'POST /api/run/:slug/pause': { response: 'RunPauseAnswer', body: 'RunControlBody' },
   'POST /api/run/:slug/resume': { response: 'RunResumeAnswer', body: 'RunControlBody' },
   'POST /api/run/:slug/identity': { response: 'RunIdentityAnswer', body: 'RunIdentityBody' },
   'POST /api/run/:slug/run-request': { response: 'RunRequestAnswer', body: 'RunRequestBody' },
@@ -3074,6 +3172,8 @@ export const WIRE_ROUTES = Object.freeze({
   'POST /api/run/:slug/isolate': { response: 'RunEnvelope' },
   'POST /api/run/:slug/isolate-phase': { response: 'RunEnvelope', body: 'PhasePressBody' },
   'POST /api/run/:slug/errand-tree': { response: 'ErrandTreeAnswer', body: 'PhasePressBody' },
+  'POST /api/run/:slug/tree-config': { response: 'RunEnvelope', body: 'TreeConfigBody' },
+  'POST /api/run/:slug/tree-lock': { response: 'RunEnvelope', body: 'TreeLockBody' },
   'POST /api/run/:slug/verify-waive': { response: 'VerifyWaiveAnswer', body: 'VerifyWaiveBody' },
   'POST /api/run/:slug/delegate': { response: 'RunEnvelope', body: 'PhasePressBody' },
   'POST /api/run/:slug/plan-approval': { response: 'PlanDecisionAnswer', body: 'PlanDecisionBody' },

@@ -125,15 +125,24 @@
  * @typedef {{ kind: 'delete' | 'rotate' | 'truncate' | 'oversized' | 'prune'; sink: string; path: string; bytes: number; keepBytes?: number; keepAfter?: number; why: string }} RetentionAction
  */
 /**
- * @typedef {{ at: string; policy: Record<string, number>; sinks: RetentionSinkReport[]; bytes: number; actions: RetentionAction[] }} RetentionReport
+ * One kept finished run tree past its age or the byte budget (steady-console phase 7, N-61): `bytes` is null when it is not measured, `tooLarge` when its scan hit the ceiling.
+ * @typedef {{ slug: string; runId: string; path: string; bytes: number | null; tooLarge: boolean; ageDays: number; why: string }} KeptTree
+ */
+/**
+ * @typedef {{ at: string; policy: Record<string, number>; sinks: RetentionSinkReport[]; bytes: number; actions: RetentionAction[]; keptTrees: KeptTree[] }} RetentionReport
+ */
+/**
+ * `POST /api/retention/prune-trees` — the trees removed, and each one held with its run and why (a tree holding work is never forced).
+ * @typedef {{ removed: string[]; held: { dir: string; slug: string; runId: string; why: string }[] }} PrunedTrees
  */
 /**
  * One measure's points over time — Logs ▸ Health's series (measured-console phase 31, F2).
  * @typedef {{ at: string; v: number; note?: string }} HealthSeriesPointView
  */
 /**
- * `GET /api/health/series`: gate seconds, load per core, persist ms and (Pro) the reconciliation's delta %.
- * @typedef {{ from: string; to: string; bounds: { maxPoints: number; days: number; sampleMs: number }; measures: Record<'gate' | 'load' | 'persist' | 'reconcile', HealthSeriesPointView[]> }} HealthSeriesView
+ * `GET /api/health/series`: gate seconds, load per core, persist ms and (Pro) the reconciliation's delta %;
+ * and, optional keys once sampled (steady-console phase 6, N-65), `rss` and `heap` in MB and `gc` pause ms.
+ * @typedef {{ from: string; to: string; bounds: { maxPoints: number; days: number; sampleMs: number }; measures: Record<'gate' | 'load' | 'persist' | 'reconcile', HealthSeriesPointView[]> & Partial<Record<'rss' | 'heap' | 'gc', HealthSeriesPointView[]>> }} HealthSeriesView
  */
 /**
  * `POST /api/debug/level` — the floor, the channels written whatever it is, and for how long; the
@@ -150,6 +159,7 @@
  */
 export const WIRE_ROUTES = Object.freeze({
   'GET /api/debug/retention': { response: 'RetentionReport' },
+  'POST /api/retention/prune-trees': { response: 'PrunedTrees' },
   'GET /api/debug/level': { response: 'DebugLevelState' },
   'DELETE /api/debug/level': { response: 'DebugLevelState' },
   'POST /api/debug/level': { response: 'DebugLevelState', body: 'DebugLevelBody' },

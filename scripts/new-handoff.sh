@@ -48,7 +48,11 @@ fi
 dir="$DOCS_ROOT/docs/handoffs/${slug}"
 mkdir -p "$dir"
 padded="$(printf '%02d' "$((10#$phase))")"
-date_str="$(date +%F)"
+# `completed:` is a UTC time to the second, never a bare day (#661): it is the
+# last clock the engine orders a handoff's forward notes by (after the file's
+# last commit and its mtime), and a day cannot order two phases that finished
+# on the same one.
+date_str="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 this_handoff="phase-${padded}-${title}.md"
 
 # Read memory key from plan frontmatter (default: project_<slug>).
@@ -59,13 +63,6 @@ memory_key="${memory_key:-project_${slug}}"
 
 # Determine next phase number (or "none" if this is the final phase).
 next_phase="$((phase + 1))"
-if [ -f "$plan_file" ]; then
-  total_phases="$(grep -m1 '^phases:' "$plan_file" \
-    | sed 's/^phases:[[:space:]]*//' | sed 's/[[:space:]]*#.*$//' || true)"
-  if [ -n "$total_phases" ] && [ "$total_phases" != "TODO" ] && [ "$phase" = "$total_phases" ]; then
-    next_phase="none"
-  fi
-fi
 
 # ---------------------------------------------------------------------------
 # Graph-derived frontmatter. Degrade gracefully if the plan has no parseable
@@ -86,19 +83,24 @@ if bash "$ENGINE" "$slug" --ready >/dev/null 2>&1; then GRAPH_OK=1; fi
 
 # Is this the LAST phase — the one that earns the closeout brief?
 #
-# The frontmatter `phases:` count was the only answer, and `phases: TODO` is what
-# the shipped template writes, so a plan whose author never filled it in never
-# got a closeout: the final handoff of a finished plan was told "this does not
-# unblock any phase yet — downstream phases still wait on other dependencies",
-# which is precisely backwards. Ask the GRAPH instead, and keep the frontmatter
-# as the fast path it always was. This handoff does not exist yet, so this phase
-# is still in one of the open buckets — exclude it and see whether anything else
-# is left. A handoff that is not `complete` finishes nothing, so it never closes.
-if [ "$next_phase" != none ] && [ "$GRAPH_OK" = 1 ] && [ "$status" = complete ]; then
+# The graph is the truth: this handoff does not exist yet, so this phase is
+# still in one of the open buckets — exclude it and see whether anything else
+# is left. A handoff that is not `complete` finishes nothing, so it never
+# closes. The frontmatter `phases:` count is only the fallback when the graph
+# cannot be read — and it must never PROMOTE the highest-numbered phase while
+# work is left: a `phases: 48` fast path once wrote the final closeout brief
+# for phase 48 while phases 31–42 still waited on phase 30 (#733).
+if [ "$GRAPH_OK" = 1 ] && [ "$status" = complete ]; then
   open_left="$(bash "$ENGINE" "$slug" --memory-block 2>/dev/null \
     | awk -F':' '/^(ready|waiting|in-progress|stuck):/ { sub(/^[^:]*:/, ""); print }' \
     | tr -c '0-9' '\n' | grep -v '^$' | grep -vx "$phase" || true)"
   [ -z "$open_left" ] && next_phase=none
+elif [ -f "$plan_file" ]; then
+  total_phases="$(grep -m1 '^phases:' "$plan_file" \
+    | sed 's/^phases:[[:space:]]*//' | sed 's/[[:space:]]*#.*$//' || true)"
+  if [ -n "$total_phases" ] && [ "$total_phases" != "TODO" ] && [ "$phase" = "$total_phases" ]; then
+    next_phase="none"
+  fi
 fi
 
 deps_csv=""; blocks_csv=""

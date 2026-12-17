@@ -42,6 +42,7 @@ import {
   worktreesRoot,
   indexDirOf, orphanIndexLocks, INDEX_LOCK_ORPHAN_MS,
 } from '../server/runner/worktree.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 /** `git`, throwing on failure — a broken FIXTURE must not read as a finding. */
 function git(cwd: string, ...args: string[]): string {
@@ -72,7 +73,10 @@ function fixture(files: Record<string, string> = { 'README.md': 'base\n' }): {
   const stateDir = join(base, 'state');
   execFileSync('mkdir', ['-p', root, stateDir]);
   git(root, 'init', '-q', '-b', 'main');
-  for (const [name, body] of Object.entries(files)) writeFileSync(join(root, name), body);
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(join(root, name, '..'), { recursive: true });
+    writeFileSync(join(root, name), body);
+  }
   git(root, 'add', '-A');
   git(root, 'commit', '-q', '-m', 'base');
   return { root, stateDir };
@@ -972,7 +976,7 @@ const PLAN = [
  * "refusing to overwrite existing handoff".
  */
 function newHandoff(cwd: string, env: NodeJS.ProcessEnv): void {
-  execFileSync('bash', [join(SCRIPTS, 'new-handoff.sh'), 'demo', '1', 'alpha', 'complete'], {
+  execFileSync(vettedBash(), [join(SCRIPTS, 'new-handoff.sh'), 'demo', '1', 'alpha', 'complete'], {
     cwd, encoding: 'utf8', env,
   });
 }
@@ -1002,7 +1006,7 @@ test('D6 — a lane session\'s handoff lands at the RUN ROOT, not inside its wor
   // …and the board, run at the run root exactly as the console runs it, can
   // therefore see the phase. This is the assertion the defect actually broke:
   // the file existing somewhere was never the problem.
-  const board = String(execFileSync('bash', [join(SCRIPTS, 'phase-graph.sh'), 'demo'], {
+  const board = String(execFileSync(vettedBash(), [join(SCRIPTS, 'phase-graph.sh'), 'demo'], {
     cwd: root, encoding: 'utf8', env: { ...process.env, DOCS_ROOT: root },
   }));
   assert.match(board, /1\s+done/, `the board does not see the phase done:\n${board}`);
@@ -2647,9 +2651,102 @@ test('P7 base: `origin/HEAD` resolves through the remote, and reports which arm 
   const main = git(root, 'rev-parse', 'main');
   const base = await resolveBase(root, 'origin/HEAD');
 
-  assert.equal(base?.ref, 'main');
+  // The remote's COPY, spelled the way a person writes it (N-7) — never the
+  // same-named local branch.
+  assert.equal(base?.ref, 'origin/main');
   assert.equal(base?.sha, main);
   assert.equal(base?.source, 'origin-head', 'the remote answered, and the record must say so');
+  assert.equal(base?.localAhead, undefined, 'the local trunk holds nothing origin lacks');
+});
+
+/* ------------------------------------------------------------------ *
+ * N-7 (steady-console phase 22) — a ROOT repository's run branch is cut
+ * from the fetched remote trunk, never from a local `main` that carries
+ * commits the remote lacks. Measured: the hub's `pe/fleet-zero-2026-12`
+ * was built on a local `main` 310 commits ahead of `origin/main`, two of
+ * them private, so it could never be pushed.
+ * ------------------------------------------------------------------ */
+
+/**
+ * A root whose bare `origin` moved one commit it has not fetched, while its
+ * local `main` is 3 commits AHEAD of `origin/main` — the first adding a
+ * private file.
+ */
+function aheadOfOrigin(): { root: string; stateDir: string; stale: string; upstream: string; local: string } {
+  const { root, stateDir } = fixture({ 'README.md': 'base\n', 'docs/plans/demo.md': '# demo\n' });
+  const origin = join(root, '..', 'origin.git');
+  git(root, 'init', '--bare', '-q', '-b', 'main', origin);
+  git(root, 'remote', 'add', 'origin', origin);
+  git(root, 'push', '-q', 'origin', 'main');
+  git(root, 'remote', 'set-head', 'origin', 'main');
+  const stale = git(root, 'rev-parse', 'refs/remotes/origin/main');
+  // Somebody else pushes: origin moves, and this checkout has not fetched.
+  const other = join(root, '..', 'other');
+  git(join(root, '..'), 'clone', '-q', origin, other);
+  commitIn(other, 'upstream.txt', 'landed elsewhere\n', 'upstream moves');
+  git(other, 'push', '-q', 'origin', 'main');
+  const upstream = git(other, 'rev-parse', 'HEAD');
+  // Three local-only commits, the first of them private.
+  commitIn(root, 'private.txt', 'never to be pushed\n', 'private');
+  commitIn(root, 'a.txt', 'a\n', 'console docs commit a');
+  commitIn(root, 'b.txt', 'b\n', 'console docs commit b');
+  return { root, stateDir, stale, upstream, local: git(root, 'rev-parse', 'main') };
+}
+
+test('N-7: `resolveBase(repo, origin/HEAD)` answers refs/remotes/origin/main — never the local main ahead of it — and says how far ahead', async () => {
+  const { root, stale, local } = aheadOfOrigin();
+  const base = await resolveBase(root, 'origin/HEAD');
+  assert.equal(base?.sha, git(root, 'rev-parse', 'refs/remotes/origin/main'), 'the remote-tracking ref');
+  assert.equal(base?.sha, stale, 'as the last fetch left it: resolveBase reads no network');
+  assert.notEqual(base?.sha, local, 'never the same-named local branch');
+  assert.equal(base?.ref, 'origin/main');
+  assert.equal(base?.source, 'origin-head');
+  assert.equal(base?.localAhead, 3);
+});
+
+test('N-7: `resolveRootBase` fetches first and forks at the FETCHED origin/main; `head` forks at the checkout HEAD exactly', async () => {
+  const { resolveRootBase } = await import('../server/runner/worktree.ts') as { resolveRootBase?: (repo: string, word?: string) => Promise<{ ref: string; sha: string; source: string; localAhead?: number; fetched?: string } | undefined> };
+  assert.equal(typeof resolveRootBase, 'function', 'worktree.ts exports resolveRootBase (N-7)');
+  const { root, stateDir, upstream, local } = aheadOfOrigin();
+
+  const fetched = await resolveRootBase!(root);
+  assert.equal(fetched?.sha, upstream, 'origin\'s trunk as fetched now, not as last seen');
+  assert.equal(fetched?.ref, 'origin/main');
+  assert.equal(fetched?.fetched, 'fetched');
+  assert.equal(fetched?.localAhead, 3, 'what the fork left out is said');
+  assert.equal(git(root, 'rev-parse', 'main'), local, 'the local trunk itself is never moved');
+
+  // `Base branch: head` — a person asked for the checkout, local commits and all.
+  const head = await resolveRootBase!(root, 'head');
+  assert.equal(head?.sha, local);
+  assert.equal(head?.source, 'head');
+  const names = laneNames({ stateDir, runId: 'r-head', slug: 'demo', phase: 0 });
+  const made = await ensureIntegration(root, names, { base: head as never });
+  assert.ok(made.ok, JSON.stringify(made));
+  assert.equal(git(root, 'rev-parse', 'refs/heads/pe/demo'), local);
+  assert.equal(existsSync(join(names.integration, 'private.txt')), true, 'head means the checkout, private commit and all');
+});
+
+test('N-7: a run in a root whose local main is 3 ahead of origin cuts pe/<slug> at the fetched origin/main — the private file absent — and journals run.base-branch {ref: origin/main, localAhead: 3}', async () => {
+  const { harness, drive, journal } = await import('./lane-harness.ts');
+  const { root, upstream } = aheadOfOrigin();
+  const h = harness(root, { 1: 'docs', 2: 'docs' }, { planScope: () => ['docs'] });
+  await drive(h, { onlyPhases: [1] });
+
+  const forkPoint = git(root, 'merge-base', 'pe/demo', upstream);
+  assert.equal(forkPoint, upstream, 'the run branch stands on the fetched origin/main');
+  const tree = git(root, 'ls-tree', '-r', '--name-only', 'pe/demo');
+  assert.ok(!tree.split('\n').includes('private.txt'), `the private file never rides the run branch: ${tree}`);
+  assert.ok(tree.split('\n').includes('upstream.txt'), 'and what origin holds does');
+
+  const lines = journal(root, 'run.base-branch');
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  const data = lines[0]!.data as Record<string, unknown>;
+  assert.equal(data.ref, 'origin/main');
+  assert.equal(data.sha, upstream);
+  assert.equal(data.localAhead, 3);
+  assert.equal(data.fetched, 'fetched');
+  assert.equal(data.source, 'origin-head');
 });
 
 test('P7 base: with no remote, `origin/HEAD` falls back to the LOCAL trunk and says `trunk`', async () => {

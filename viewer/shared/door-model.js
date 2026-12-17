@@ -232,6 +232,33 @@ const MANIFEST_DOORS = new Set(['owner', 'device', 'local', 'session', 'supervis
  */
 const NEVER_BY_MANIFEST = new Set(['override', 'owner-key', 'grant']);
 
+/**
+ * What a delegation may cover (steady-console phase 26, #564, N-23) — the twin
+ * of `scripts/gates.env` `GATE_DELEGATION_COVERS`, held equal by
+ * `test/gates-vocab.test.ts`: `gates` (the plan's manual gates) and the three
+ * kinds of approval card a delegate may answer *Allow once* or *Deny*.
+ */
+export const DELEGATION_COVERS = Object.freeze(
+  /** @type {const} */ (['gates', 'card-tool', 'card-verify', 'card-question']),
+);
+
+/**
+ * A grant's state as the engine computes it (`phase-graph.sh --gate-delegations`):
+ * `live` until its expiry or revocation, `ignored` when its row is not a
+ * person's grant (its Door, its cells, a bound past the limit).
+ */
+export const DELEGATION_STATES = Object.freeze(
+  /** @type {const} */ (['live', 'expired', 'revoked', 'ignored']),
+);
+
+/** The cover a card of each kind needs from a grant. */
+export const DELEGATION_COVER_OF_CARD = Object.freeze({
+  gate: 'gates',
+  tool: 'card-tool',
+  verify: 'card-verify',
+  question: 'card-question',
+});
+
 /** The doors a request PROVES is not a person's: a session's tokens, the supervisor's bearer. */
 export const AGENT_DOORS = Object.freeze(/** @type {const} */ (['session', 'supervisor']));
 
@@ -294,11 +321,18 @@ export function isPersonDoor(door, mode = OWNER_DOOR_MODES[0]) {
  * which MAKE the owner door (enrol, sign in), end it (lock) or act as it
  * (remove a key, answer a request): the router refuses an agent's door on them
  * and records no request, and the route holds its own rule (phase 148).
+ * `risk` prices a row whose press is always the same tier whatever its verb's
+ * own (`PRESS_RISK`) — a delegation's grant is high (steady-console phase 26).
+ * `agentsRefused` marks a row an agent's door never even REQUESTS: a session
+ * or the supervisor is refused there in every mode, so no request it wrote can
+ * be confirmed into what the row protects.
  * @typedef {{
  *   verb: string, authority: AuthorityVerb, method: string, path: string, cli: readonly string[],
  *   declare: { status: 'blocked' | 'needs-human', needs: string },
  *   summary: string,
  *   self: boolean,
+ *   risk?: string,
+ *   agentsRefused?: boolean,
  * }} AuthorityRoute
  */
 
@@ -316,12 +350,23 @@ const AMBIGUITY = Object.freeze({ status: /** @type {const} */ ('blocked'), need
 /**
  * @param {string} verb
  * @param {string} route `METHOD /path`
- * @param {{ authority: AuthorityVerb, cli?: string[], declare: AuthorityRoute['declare'], summary: string, self?: boolean }} rest
+ * @param {{ authority: AuthorityVerb, cli?: string[], declare: AuthorityRoute['declare'], summary: string, self?: boolean, risk?: string, agentsRefused?: boolean }} rest
  * @returns {Readonly<AuthorityRoute>}
  */
-function press(verb, route, { authority, cli = [], declare, summary, self = false }) {
+function press(verb, route, { authority, cli = [], declare, summary, self = false, risk, agentsRefused }) {
   const [method = '', path = ''] = route.split(' ');
-  return Object.freeze({ verb, authority, method, path, cli: Object.freeze(cli), declare, summary, self });
+  return Object.freeze({
+    verb,
+    authority,
+    method,
+    path,
+    cli: Object.freeze(cli),
+    declare,
+    summary,
+    self,
+    ...(risk ? { risk } : {}),
+    ...(agentsRefused ? { agentsRefused: true } : {}),
+  });
 }
 
 /**
@@ -391,6 +436,26 @@ export const AUTHORITY_ROUTES = Object.freeze([
     authority: 'gate-approve',
     declare: GATES,
     summary: "approve or revoke a phase's gate",
+  }),
+  // A delegation of a plan's manual gates (steady-console phase 26, #564):
+  // the revoke row first — a request path is a row's when it STARTS with the
+  // row's segments, and `…/delegations/:id/revoke` starts with the grant's.
+  // Ending a grant takes authority away (`decline`, any person's door); making
+  // one hands a person's authority over that plan's gates to a named delegate
+  // (`grant`, priced high: the owner's fresh touch on a console with a key), and
+  // no manifest and no agent's door ever carries it — not even as a request.
+  press('revoke-delegation', 'POST /api/plans/:slug/delegations/:id/revoke', {
+    authority: 'decline',
+    declare: GATES,
+    summary: "end a delegation of a plan's manual gates and approval cards",
+  }),
+  press('grant-delegation', 'POST /api/plans/:slug/delegations', {
+    authority: 'grant',
+    declare: GATES,
+    summary:
+      "delegate a plan's manual gates (and, if it says so, its approval cards) to a named delegate until an expiry",
+    risk: TOP_TIER,
+    agentsRefused: true,
   }),
   press('console-write', 'POST /api/write', {
     authority: 'gate-approve',

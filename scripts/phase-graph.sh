@@ -85,14 +85,16 @@ _modes_table() {
 --ready		the ready phases, space-separated
 --ready-after	N	the ready set assuming phase N just completed
 --dependents	N	the phases that list N as a dependency
---deps	N	phase N's own dependencies
+--deps	[N]	phase N's own dependencies (no N: every phase, as N<TAB>deps lines)
 --gated	N	yes|no — the phase carries a gate
 --gate-kind	N	the gate's category: human|ai|auto|none
 --gate-status	N	evaluate the gate: exit 0 clear, 1 blocked|manual|ai|unevaluated
+--gate-delegations	[N]	every delegation grant (gate-delegations.md): id delegate phases class covers expires by granted door revoked state why; with N, whether it reaches phase N's gate
 --size	N	phase N's weight: S|M|L (default M)
 --repos	N	phase N's scope as a normalized csv (the Repos column; empty reads all)
 --setup	N	phase N's bring-up commands, one per line, in the order they run
 --verify-in	N	phase N's `**Verify in:**` directory (empty: the root)
+--verify-ci	N	check<TAB>line — each §Verification line ending `# ci: <check>`, CI's verdict to take
 --checkout	N	phase N's `- **Checkout:**` branch, verbatim
 --floor	[N]	phase N's wall-clock floor in minutes; no N: every phase that declares one
 --out-of-scope	N	phase N's `- **Out of scope:**` bullet and its continuation lines, one per line (nothing when absent)
@@ -179,6 +181,24 @@ case "$mode" in
   --help)    modes_help; exit 0 ;;
   --explain) explain_lint "$arg"; exit $? ;;
 esac
+
+# The engine-death fault seam (steady-console phase 2, #474, #520) — tests only,
+# and unreachable from the console as `PE_LINT_FAULT=engine` is: `PE_*` is on
+# `engine.ts`'s NEVER_INHERIT list. #509's death — exit 139, not a byte said —
+# is heap state in Homebrew's bash and cannot be provoked on demand, so a
+# caller's handling of it is proved here: `PE_LINT_FAULT=crash:<mode>` makes
+# that one mode exit 139 having printed nothing, and `PE_LINT_FAULT=index` makes
+# the phase-index awk below die. With `PE_LINT_FAULT_ONCE=<file>` either fires
+# only while <file> does not exist, and leaves it behind as it fires — so the
+# read after it answers, and a caller's retry is provable too.
+_lint_fault_fires() {  # _lint_fault_fires <fault>
+  [ "${PE_LINT_FAULT:-}" = "$1" ] || return 1
+  [ -n "${PE_LINT_FAULT_ONCE:-}" ] || return 0
+  [ -e "$PE_LINT_FAULT_ONCE" ] && return 1
+  : > "$PE_LINT_FAULT_ONCE"
+  return 0
+}
+if _lint_fault_fires "crash:$mode"; then exit 139; fi
 # One bash reading of the Repos column, shared with phase-lock.sh.
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/scope.sh"
@@ -669,14 +689,42 @@ amendment_notes() {
   ' "$plan_file"
 }
 
-# The per-phase skills bullet (measured-console phase 11): backticked names on a
-# "- **Skills:** `a`, `b`" bullet inside the ### Phase N block, UNIONED with the
-# plan's `**Skills (every session):**` line by skills_for_phase — the MCP
-# shapes exactly. Empty if none.
+# #518: keep only tokens shaped like a skill name — SKILL_NAME_ERE (lowercase
+# kebab-case, optionally `plugin:name`), each `:`-separated part at most
+# SKILL_NAME_MAX characters. stdin: one candidate token per line; stdout: the
+# kept ones. A token off the shape is prose — a code identifier, a table name —
+# never a skill, wherever a plan or a handoff names skills.
+_skill_name_tokens() {
+  { grep -xE "${SKILL_NAME_ERE:-^[a-z0-9]+(-[a-z0-9]+)*$}" || true; } \
+    | awk -v m="${SKILL_NAME_MAX:-64}" '{
+        n = split($0, a, ":")
+        for (i = 1; i <= n; i++) if (length(a[i]) > m) next
+        print
+      }'
+}
+
+# The per-phase skills bullet (measured-console phase 11; #518 steady-console
+# phase 31): backticked names on a "- **Skills:** `a`, `b`" bullet inside the
+# ### Phase N block, read with its continuation lines — the rule
+# `out_of_scope_directive` reads by: everything up to the next top-level bullet
+# that opens with a bold label — and only tokens shaped like a skill name
+# kept. UNIONED with the plan's `**Skills (every session):**` line by
+# skills_for_phase — the MCP shapes exactly. Empty if none.
 skills_directive() {  # skills_directive <phase>
-  phase_block "$1" \
-    | grep -iE '^[[:space:]]*[-*][[:space:]]*\*{0,2}Skills\*{0,2}[[:space:]]*:' \
-    | head -1 | grep -oE '`[^`]+`' | tr -d '`' | paste -sd ',' - | sed 's/,/, /g' || true
+  phase_block "$1" | awk '
+    function trim(x) { sub(/^[ \t]+/, "", x); sub(/[ \t]+$/, "", x); return x }
+    inb && /^[ \t]*(```|~~~)/ { fence = !fence }
+    inb && !fence && /^[-*][ \t]+\*\*/ { exit }
+    inb { t = trim($0); if (t != "") print t; next }
+    tolower($0) ~ /^[ \t]*[-*][ \t]+\*{0,2}skills\*{0,2}[ \t]*:/ {
+      t = $0
+      sub(/^[ \t]*[-*][ \t]+\*\*[^*]+(:\*\*|\*\*:)[ \t]*/, "", t)
+      sub(/^[ \t]*[-*][ \t]+[Ss][Kk][Ii][Ll][Ll][Ss][ \t]*:[ \t]*/, "", t)
+      t = trim(t)
+      if (t != "") print t
+      inb = 1
+    }
+  ' | grep -oE '`[^`]+`' | tr -d '`' | _skill_name_tokens | paste -sd ',' - | sed 's/,/, /g' || true
 }
 
 # The per-phase plugins bullet (measured-console phase 27): the words on a
@@ -886,26 +934,180 @@ gate_approved() {  # gate_approved <phase> → "yes<TAB>by<TAB>date<TAB>door" | 
 # gate-approve.sh names the door from its environment — never from `--by`.
 _person_door() { case "$1" in console|terminal) return 0 ;; *) return 1 ;; esac; }
 
+# ---- Gate delegations (steady-console phase 26, #564, N-23) -----------------
+# docs/handoffs/<slug>/gate-delegations.md — a person's standing grants, written
+# by gate-approve.sh alone (`--delegate` appends one, `--revoke-delegation`
+# marks one revoked), read here: the named delegate may approve this plan's
+# MANUAL gates — and, as `--covers` says, answer its approval cards — until the
+# expiry, within the phases and the class the grant names. One table:
+#   | Id | Delegate | Phases | Class | Covers | Expires | By | Granted | Door | Revoked |
+# A grant whose Door is not a person's (`console`, `terminal`), whose cells do
+# not read, or whose expiry lies more than GATE_DELEGATION_MAX_DAYS past its
+# grant is `ignored`: it clears nothing. An unreadable file is never read as a
+# grant — the caller sees the engine fail, never "delegated".
+GATE_DELEGATION_MAX_DAYS="${GATE_DELEGATION_MAX_DAYS:-30}"
+GATE_DELEGATION_COVERS="${GATE_DELEGATION_COVERS:-gates card-tool card-verify card-question}"
+
+# _gd_rows → one TSV line per grant row: id delegate phases class covers expires by granted door revoked
+_gd_rows() {
+  local f="$DOCS_ROOT/docs/handoffs/${slug}/gate-delegations.md"
+  [ -f "$f" ] || return 0
+  [ -r "$f" ] || { echo "gate-delegations.md of $slug cannot be read" >&2; return 1; }
+  awk -F'|' '
+    function trim(s){ sub(/^[ \t]+/,"",s); sub(/[ \t]+$/,"",s); return s }
+    tolower($0) ~ /^##[[:space:]]+delegations/ { ing=1; seen=0; next }
+    ing && seen && $0 !~ /^[[:space:]]*\|/ { ing=0 }
+    ing && /^[[:space:]]*\|/ {
+      seen=1; id=trim($2); gsub(/[*`]/,"",id)
+      if (tolower(id) == "id" || id ~ /^:?-+:?$/) next
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, trim($3), trim($4), trim($5), trim($6), trim($7), trim($8), trim($9), trim($10), trim($11)
+    }' "$f"
+}
+
+# _gd_static <id> <delegate> <phases> <class> <covers> <expires> <granted> <door>
+#   → nothing when the row reads as a grant, else why it is ignored
+_gd_static() {
+  local ee ge w
+  case "$1" in ''|*[!0-9a-f]*) printf 'its id is not a grant id'; return ;; esac
+  [ "${#1}" -eq 12 ] || { printf 'its id is not a grant id'; return; }
+  case "$8" in console|terminal) ;; *) printf 'it was granted through the %s door, not a person'\''s' "${8:-unnamed}"; return ;; esac
+  case "$2" in ''|-) printf 'it names no delegate'; return ;; esac
+  case "$3" in -) ;; *) printf '%s' "$3" | grep -Eq '^[0-9]+(,[0-9]+)*$' || { printf 'its phases do not read'; return; } ;; esac
+  case "$4" in -) ;; *) printf '%s' "$4" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$' || { printf 'its class does not read'; return; } ;; esac
+  for w in $(printf '%s' "$5" | tr ',' ' '); do
+    case " $GATE_DELEGATION_COVERS " in *" $w "*) ;; *) printf 'it covers %s, which no grant covers' "$w"; return ;; esac
+  done
+  [ -n "$5" ] || { printf 'it covers nothing'; return; }
+  ee="$(pe_iso_epoch "$6")" || { printf 'its expiry %s is not an instant' "$6"; return; }
+  ge="$(pe_iso_epoch "$7")" || { printf 'its grant time %s is not an instant' "$7"; return; }
+  if [ "$ee" -le "$ge" ] || [ $(( ee - ge )) -gt $(( GATE_DELEGATION_MAX_DAYS * 86400 )) ]; then
+    printf 'its expiry is not within %s days of its grant' "$GATE_DELEGATION_MAX_DAYS"; return
+  fi
+}
+
+# _gd_scope <phase> <phases> <class> <covers> → "yes", or why the grant does not
+# reach that phase's gate: a phase its list leaves out, a gate whose
+# `Gate-check: manual <text>` lacks its class word (the text IS the class).
+_gd_scope() {
+  local gc gt text w want found=""
+  case ",$4," in *,gates,*) ;; *) printf 'it covers no gates (%s)' "$4"; return ;; esac
+  case "$2" in -|'') ;; *) case ",$2," in *",$1,"*) ;; *) printf 'phase %s is not one of its phases (%s)' "$1" "$2"; return ;; esac ;; esac
+  case "$3" in
+    -|'') ;;
+    *)
+      gc="$(gate_check_directive "$1")"; gt="${gc%% *}"; text="${gc#"$gt"}"
+      want="$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')"
+      for w in $(printf '%s' "$text" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' ' '); do
+        [ "$w" = "$want" ] && found=yes
+      done
+      [ -n "$found" ] || { printf 'the gate'\''s text holds no "%s" (its class)' "$3"; return; }
+      ;;
+  esac
+  printf 'yes'
+}
+
+# _gd_state <expires> <revoked> <at-epoch> → "<state>\t<why>": revoked | expired | live
+_gd_state() {
+  local ee re
+  ee="$(pe_iso_epoch "$1")"
+  case "$2" in
+    ''|-) ;;
+    *) re="$(pe_iso_epoch "${2%% *}")" || re=0
+       if [ "$3" -ge "$re" ]; then printf 'revoked\trevoked %s\n' "$2"; return; fi ;;
+  esac
+  if [ "$3" -ge "$ee" ]; then printf 'expired\texpired at %s\n' "$1"; return; fi
+  printf 'live\tuntil %s\n' "$1"
+}
+
+# gate_delegations [<phase>] → one TSV line per grant, the console's and
+# gate-approve.sh's one reader:
+#   id delegate phases class covers expires by granted door revoked state why [scope]
+# state: live | expired | revoked | ignored (why says which and when); with a
+# phase, scope is `yes` or why the grant does not reach that phase's gate.
+gate_delegations() {
+  local now now_s rows id delegate phases class covers expires gby granted door revoked bad st why scope
+  now="${PE_NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+  now_s="$(pe_iso_epoch "$now")" || { echo "PE_NOW must read YYYY-MM-DDTHH:MM:SSZ" >&2; return 2; }
+  rows="$(_gd_rows)" || return 1
+  [ -n "$rows" ] || return 0
+  while IFS="$(printf '\t')" read -r id delegate phases class covers expires gby granted door revoked; do
+    [ -n "$id" ] || continue
+    bad="$(_gd_static "$id" "$delegate" "$phases" "$class" "$covers" "$expires" "$granted" "$door")"
+    if [ -n "$bad" ]; then st="ignored"; why="$bad"
+    else
+      st="$(_gd_state "$expires" "$revoked" "$now_s")"; why="${st#*	}"; st="${st%%	*}"
+    fi
+    if [ -n "${1:-}" ]; then
+      if [ "$st" = live ]; then scope="$(_gd_scope "$1" "$phases" "$class" "$covers")"; else scope="it is $st"; fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$delegate" "$phases" "$class" "$covers" "$expires" "$gby" "$granted" "$door" "${revoked:--}" "$st" "$why" "$scope"
+    else
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$delegate" "$phases" "$class" "$covers" "$expires" "$gby" "$granted" "$door" "${revoked:--}" "$st" "$why"
+    fi
+  done <<EOF
+$rows
+EOF
+}
+
+# _gd_use <phase> <id> <by> <day> → "ok", or why a delegate's approval row does
+# not clear the gate. The row was written by gate-approve.sh while the grant was
+# live; it is read again here, on the row's own UTC day: the grant must read,
+# name this --by, reach this phase, and have been live at some moment of that
+# day. So an approval recorded while the grant stood STANDS after it ends (the
+# gate's own --revoke closes it), and a row dated outside the grant's life does not.
+_gd_use() {
+  local row delegate phases class covers expires granted door revoked bad scope ds ee ge re
+  row="$(_gd_rows 2>/dev/null | awk -F'\t' -v id="$2" '$1 == id' | head -1)" || row=""
+  [ -n "$row" ] || { printf 'this plan holds no delegation %s' "$2"; return; }
+  IFS="$(printf '\t')" read -r _ delegate phases class covers expires _ granted door revoked <<EOF
+$row
+EOF
+  bad="$(_gd_static "$2" "$delegate" "$phases" "$class" "$covers" "$expires" "$granted" "$door")"
+  [ -z "$bad" ] || { printf 'delegation %s is ignored: %s' "$2" "$bad"; return; }
+  [ "$3" = "$delegate" ] || { printf '%s is not the delegate delegation %s names (%s)' "${3:-nobody}" "$2" "$delegate"; return; }
+  scope="$(_gd_scope "$1" "$phases" "$class" "$covers")"
+  [ "$scope" = yes ] || { printf 'delegation %s does not reach it: %s' "$2" "$scope"; return; }
+  ds="$(pe_iso_epoch "${4}T00:00:00Z")" || { printf 'its date %s is not a day' "${4:-(none)}"; return; }
+  ee="$(pe_iso_epoch "$expires")"; ge="$(pe_iso_epoch "$granted")"
+  case "$revoked" in ''|-) re="$ee" ;; *) re="$(pe_iso_epoch "${revoked%% *}")" || re=0 ;; esac
+  if [ "$ds" -ge "$ee" ] || [ "$ds" -ge "$re" ] || [ $(( ds + 86400 )) -le "$ge" ]; then
+    printf 'it is dated %s, outside the life of delegation %s (granted %s, ended %s)' "$4" "$2" "$granted" "$( [ "$re" -lt "$ee" ] && printf '%s' "${revoked%% *}" || printf '%s' "$expires")"
+    return
+  fi
+  printf 'ok'
+}
+
 # Does an approval clear phase <N>'s gate? Every kind but `human` is cleared by
 # any approved row, as it always was; a manual gate (kind `human`) only by a row
-# a person's door wrote. An unattended session once cleared one as
-# `ai-session-delegated` and went on to change production data: the row's `By`
-# is text the writer chose, so the door is the witness. The one reader behind
-# --gate-status, the boot prompt and the board, so the three never disagree.
-gate_clearance() {  # gate_clearance <phase> → "clear<TAB>by<TAB>date" | "ignored<TAB>why" | "none"
-  local ga by on door where
+# a person's door wrote — or a delegate's row (`delegated:<id>`) whose grant a
+# person made and that reaches this gate (#564). An unattended session once
+# cleared one as `ai-session-delegated` and went on to change production data:
+# the row's `By` is text the writer chose, so the door is the witness. The one
+# reader behind --gate-status, the boot prompt and the board, so the three
+# never disagree.
+gate_clearance() {  # gate_clearance <phase> → "clear<TAB>by<TAB>date[<TAB>grant]" | "ignored<TAB>why" | "none"
+  local ga by on door where grant use
   ga="$(gate_approved "$1")"
   case "$ga" in yes*) ;; *) echo none; return ;; esac
   by="$(printf '%s\n' "$ga" | cut -f2)"
   on="$(printf '%s\n' "$ga" | cut -f3)"
   door="$(printf '%s\n' "$ga" | cut -f4)"
-  if [ "$(gate_kind "$1")" = human ] && ! _person_door "$door"; then
-    if [ -n "$door" ]; then where="the $door door"; else where="no named door"; fi
-    printf 'ignored\tan approval recorded through %s (by %s) does not clear a manual gate — a person approves it on the Gate card or in a terminal\n' \
-      "$where" "${by:-nobody}"
-    return
+  grant=""
+  case "$door" in delegated:*) grant="${door#delegated:}" ;; esac
+  if [ "$(gate_kind "$1")" = human ]; then
+    if [ -n "$grant" ]; then
+      use="$(_gd_use "$1" "$grant" "$by" "$on")"
+      if [ "$use" != ok ]; then
+        printf 'ignored\tan approval recorded through delegation %s (by %s) does not clear this manual gate — %s\n' "$grant" "${by:-nobody}" "$use"
+        return
+      fi
+    elif ! _person_door "$door"; then
+      if [ -n "$door" ]; then where="the $door door"; else where="no named door"; fi
+      printf 'ignored\tan approval recorded through %s (by %s) does not clear a manual gate — a person approves it on the Gate card or in a terminal\n' \
+        "$where" "${by:-nobody}"
+      return
+    fi
   fi
-  printf 'clear\t%s\t%s\n' "$by" "$on"
+  if [ -n "$grant" ]; then printf 'clear\t%s\t%s\t%s\n' "$by" "$on" "$grant"; else printf 'clear\t%s\t%s\n' "$by" "$on"; fi
 }
 
 # A real YYYY-MM-DD, not merely something shaped like one. Shape alone let
@@ -1234,8 +1436,10 @@ TABLE_SCAN="$(_table_scan)"
 # QA word — \037 between them. A plan carrying those two control characters is
 # not a plan anyone wrote.
 _load_phase_index() {
-  local out h blk qa sep=$'\036' nl=$'\n'
-  out="$(awk '
+  local out h blk qa sep=$'\036' nl=$'\n' fault=0 status=0
+  if _lint_fault_fires index; then fault=1; fi
+  out="$(awk -v fault="$fault" '
+    BEGIN { if (fault) exit 2 }
     /^###[[:space:]]+[Pp]hase[[:space:]]+[0-9]+/ {
       h = $0; sub(/^###[[:space:]]+[Pp]hase[[:space:]]+/, "", h); sub(/[^0-9].*/, "", h)
       cur = h
@@ -1254,10 +1458,32 @@ _load_phase_index() {
       }
     }
     END { for (i = 1; i <= n; i++) { k = order[i]; printf "%s\037%s\037%s\n", k, blk[k], qa[k] } }
-  ' "$plan_file" 2>/dev/null || true)"
+  ' "$plan_file" 2>/dev/null)" || status=$?
+  # An awk that ended non-zero read NO index — which is not a plan without
+  # phase sections (#474, steady-console phase 2). Every mode below would
+  # answer from it as if the plan had none: `--deps` with no dependencies, a
+  # lint over nothing, a boot prompt with no section. Said, and exit 70
+  # (EX_SOFTWARE, the scripts' one "could not run" code) — never an empty index.
+  if [ "$status" -ne 0 ]; then
+    printf 'phase-graph.sh: could not read the phase index of %s (awk exit %s) — nothing here answers from an empty one\n' \
+      "$plan_file" "$status" >&2
+    exit 70
+  fi
+  # The \036s go back to newlines by one field split and one join, never by
+  # `${blk//$sep/$nl}`: bash 3.2's pattern substitution is quadratic in the
+  # string's length — 210 ms for each of this plan's ~16 KB phase blocks, half
+  # of a 20 s board read under /bin/bash and once more for every phase
+  # `validate.sh` re-enters (#647, steady-console phase 48). Both are linear in
+  # both bashes and give the same bytes: awk ends every line, the last one
+  # included, with a \036, so the split keeps each empty line as an empty field
+  # and the trailing newline is the one the join is followed by.
+  local IFS="$IFS"
+  local -a lines
   while IFS=$'\037' read -r h blk qa; do
     _phase_index_ok "$h" || continue
-    PHASE_BLOCK[$h]="${blk//$sep/$nl}"
+    IFS=$sep read -r -a lines <<<"$blk" || :
+    IFS=$nl
+    PHASE_BLOCK[$h]="${lines[*]}$nl"
     if [ -n "$qa" ]; then QA_DIRECTIVE[$h]="$qa"; fi
   done <<EOF
 $out
@@ -2075,6 +2301,45 @@ PATHS
   return 0
 }
 
+# F53 `repos-root-path`: a Repos token that is a PATH inside the superproject's
+# root repository — `docs`, `docs/plans`, `scripts` — ADVISORY (steady-console
+# phase 8, #432). The token reaches the root repository, so the phase queues
+# behind every live session editing under that path: on hub 4123 (2026-10-25)
+# two plans' phases whose cells added `docs` waited behind a hub session's
+# edits under `docs/audits/` and the supervisor's own edit of a plan file, while
+# each wrote only its own handoff tree — declared scope, which needs no token
+# (#88). Judged only in a superproject (a root `.gitmodules`, F34's test) and
+# only on open phases; silent for `all`, the root's own name, a submodule, a
+# path inside one (a nested submodule included) and a token naming nothing on
+# disk (F51's). Submodule paths are compared folded, as tokens are.
+repos_root_path_advisories() {
+  local top own subs p tok t s sub
+  top="$(cd "$DOCS_ROOT" 2>/dev/null && pwd -P)" || return 0
+  [ -f "$top/.gitmodules" ] || return 0
+  own="$(scope_normalize "$(basename "$top")")"
+  subs="$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$top/.gitmodules" | sed 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  for p in "${PHASES[@]}"; do
+    _is_done "$p" && continue
+    for tok in $(printf '%s' "${REPOS[$p]:-}" | tr ',' ' '); do
+      t="$(scope_normalize "$tok")"; t="${t%/}"
+      case "$t" in ''|all|pe--shared-checkout|/*|../*|..) continue ;; esac
+      [ -n "$own" ] && [ "$t" = "$own" ] && continue
+      [ -e "$top/$t" ] || continue
+      sub=''
+      while IFS= read -r s; do
+        s="${s#./}"; s="${s%/}"
+        [ -n "$s" ] || continue
+        case "$t" in "$s"|"$s"/*) sub="$s"; break ;; esac
+      done <<SUBS
+$subs
+SUBS
+      [ -n "$sub" ] && continue
+      printf 'F53 phase %s: repos-root-path — the Repos cell names `%s`, a path inside the root repository: it reaches the root repository, so the phase queues behind every live session editing under `%s`, and its handoff, INDEX, lock and memory writes need no token (they are declared scope); drop the token, or name the root itself (`%s`) when the phase edits root files\n' "$p" "$tok" "$t" "${own:-the root}"
+    done
+  done
+  return 0
+}
+
 # F35 `checkout-inert`: a `- **Checkout:**` value the console never acts on —
 # ADVISORY (control-tower phase 90, #154). The console reads ONE meaning from
 # the bullet — the default branch (`main`, `master` or `default`, lower-cased,
@@ -2243,6 +2508,9 @@ _repos_path_no_dir() {  # <physical root> <root's own token> <token> → yes|no
 # main, not the run's branch, and passes or fails on code the phase never
 # touched — the hub's tradingview plan did exactly that three times while the
 # lint read OK. The fix is the same path written from the phase's `Verify in:`.
+# A line marked `# shared-root` reads the shared checkout on purpose — a
+# gitignored file no run's checkout holds (steady-console phase 19, #515) — and
+# is left alone.
 verification_shared_checkout_advisories() {
   local top logical p bullet path rel v up
   top="$(cd "$DOCS_ROOT" 2>/dev/null && pwd -P)" || return 0
@@ -2268,7 +2536,7 @@ verification_shared_checkout_advisories() {
         printf 'F52 phase %s: verification-shared-checkout — the %s line names `%s`, an absolute path into the shared checkout, which stands on main: in an isolated run it tests main, not this run'"'"'s branch; write it from the phase'"'"'s Verify in (%s) as `%s`\n' \
           "$p" "$bullet" "$path" "${v:-.}" "${up}${rel}"
       done <<EOF
-$(_verification_reach "$p" "$bullet" | awk '{
+$(_verification_reach "$p" "$bullet" | awk '/#[[:space:]]*shared-root([^A-Za-z0-9_-]|$)/ { next } {
     s = $0
     while (match(s, /(^|[^A-Za-z0-9_-])(cd|-C|--prefix|--dir|-d)[ =]+["'"'"']?\/[^ ;&|`"'"'"')]+/)) {
       m = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
@@ -2610,19 +2878,19 @@ verification_setup_advisories() {
 # environment; its hits come back through a here-document, never a process
 # substitution (the bash 3.2 allocator, #17). A phase whose reach names no
 # package manager and no venv is skipped before anything else is read.
-verification_setup_deps_advisories() {
-  local p cands vin setup wide out cmd what x deps fix base where
-  wide="$(plan_setup)"
-  for p in "${PHASES[@]}"; do
-    _is_done "$p" && continue
-    cands="$(_verification_reach "$p" Verification spans)"
-    case "$cands" in *npm*|*npx*|*yarn*|*.venv/bin/*) ;; *) continue ;; esac
-    vin="$(verify_in_directive "$p")"
-    # A Verify in that is prose rather than a path is no directory, and the
-    # console falls back to the root for it: not this lint's question.
-    case "$vin" in *[[:space:]]*) continue ;; esac
-    setup="$(setup_for_phase "$p" "$wide")"
-    out="$(printf '%s\n' "$cands" | F39_VIN="$vin" F39_SETUP="$setup" awk '
+# The ONE walker both F39 and F55 read (steady-console phase 31, #529): F39's
+# awk, emit-only — one line per classified command:
+#   cmd\037fam\037tool\037kind\037x\037dir\037cwd\037r\037base\037mode
+# (cmd the line as written, cut at 120 bytes; fam node|python; tool the
+# package manager or venv; kind install|script; x the directory the tool
+# names, resolved from the command's cwd; dir the RAW directory-flag value;
+# cwd where the command runs — the Verify-in moved by each `cd`; r the path
+# from the Verify-in base; base the Verify-in itself; mode setup|verify).
+# Directories nobody can place (absolute, `~`, above the root) are skipped in
+# both modes; a backslash-continued line is judged whole once. The decisions —
+# F39's HAVE/SAID, F55's yarn rule — stay in bash, on these facts.
+_verify_walk() {  # stdin: candidates; $1: Verify-in; $2: Setup lines
+  F39_VIN="$1" F39_SETUP="$2" awk '
       function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
       function unquote(s) {
         if (length(s) >= 2 && (s ~ /^".*"$/ || s ~ /^\047.*\047$/)) s = substr(s, 2, length(s) - 2)
@@ -2678,9 +2946,10 @@ verification_setup_deps_advisories() {
         return ""
       }
       # ONE simple command: KIND (cd · install · script · ""), its FAMily,
-      # its TOOL, and the directory it names relative to where it runs (DIR).
-      function classify(seg,    i, j, t, lead, sb, sb2, venv, x, asked) {
-        KIND = ""; FAM = ""; TOOL = ""; DIR = ""
+      # its TOOL, the directory it names relative to where it runs (DIR), and
+      # its subcommand (sb — a GLOBAL here, so walk can emit it: F58 reads it).
+      function classify(seg,    i, j, t, lead, sb2, venv, x, asked) {
+        KIND = ""; FAM = ""; TOOL = ""; DIR = ""; sb = ""
         seg = trim(seg)
         gsub(/^[({ \t]+|[)} \t]+$/, "", seg)
         sub(/^\$ /, "", seg)
@@ -2733,6 +3002,20 @@ verification_setup_deps_advisories() {
           if (sb == "") { if (!asked) KIND = "install"; return }   # a bare yarn installs
           if (index(YARN_INSTALL, " " sb " ")) KIND = "install"
           else if (!index(YARN_OTHER, " " sb " ")) KIND = "script"
+          return
+        }
+        # A task/just/make lead, a bare full-suite script path, or a bare
+        # verify:local: a script F58 wants to see — classified `other`, so
+        # the F39 node/python arms never read it.
+        if (lead == "task" || lead == "just" || lead == "make" || lead == "bash" || lead == "sh" \
+            || lead ~ /(^|\/)(gates\.sh|run-tests\.sh)$/ || lead ~ /^verify:(local|all)$/) {
+          FAM = "other"; TOOL = lead; KIND = "script"
+          for (j = i + 1; j <= NW; j++) {
+            t = W[j]
+            if (t == "--") break
+            if (t ~ /^-/) continue
+            if (sb == "") sb = t
+          }
           return
         }
         # A path ending bin/<x>: a venv binary, pip and python included.
@@ -2800,22 +3083,11 @@ verification_setup_deps_advisories() {
           }
           if (KIND == "") continue
           x = under(cwd, DIR)
-          key = FAM SUBSEP x
-          if (mode == "setup") { if (KIND == "install") HAVE[key] = 1; continue }
-          if (KIND != "script" || unplaced(x) || (key in HAVE) || (key in SAID)) continue
-          SAID[key] = 1
-          r = relto(BASE, x)
-          if (TOOL == "pnpm") { what = "a pnpm script"; fix = (r == ".") ? "pnpm install" : "pnpm -C " r " install" }
-          else if (TOOL == "yarn") { what = "a yarn script"; fix = (r == ".") ? "yarn install" : "yarn --cwd " r " install" }
-          else if (TOOL == "venv") {
-            what = "a .venv binary"
-            fix = ((r == ".") ? "" : "cd " r " && ") "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
-          }
-          else { what = (TOOL == "npx") ? "an npx command" : "an npm script"; fix = (r == ".") ? "npm ci" : "npm --prefix " r " ci" }
+          if (unplaced(x)) continue
           gsub(/[\t\037]/, " ", c)
           # Bytes under C: a cut never leaves half a character behind it.
           if (length(c) > 120) { c = substr(c, 1, 117); sub(/[\300-\377][\200-\277]*$/, "", c); c = c "..." }
-          printf "%s\037%s\037%s\037%s\037%s\037%s\n", c, what, x, (FAM == "node") ? "node_modules" : ".venv", fix, BASE
+          printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n", c, FAM, TOOL, KIND, x, DIR, cwd, relto(BASE, x), BASE, mode, sb
         }
       }
       # A line ending in a backslash goes on: judge it whole, once.
@@ -2847,16 +3119,247 @@ verification_setup_deps_advisories() {
       }
       { feed($0, "verify") }
       END { if (PEND["verify"] != "") walk(PEND["verify"], "verify") }
-    ')"
+    '
+}
+
+verification_setup_deps_advisories() {
+  local p cands vin setup wide out cmd fam tool kind x dir cwd r base mode sub have said key deps what fix where
+  wide="$(plan_setup)"
+  for p in "${PHASES[@]}"; do
+    _is_done "$p" && continue
+    cands="$(_verification_reach "$p" Verification spans)"
+    case "$cands" in *npm*|*npx*|*yarn*|*.venv/bin/*) ;; *) continue ;; esac
+    vin="$(verify_in_directive "$p")"
+    # A Verify in that is prose rather than a path is no directory, and the
+    # console falls back to the root for it: not this lint's question.
+    case "$vin" in *[[:space:]]*) continue ;; esac
+    setup="$(setup_for_phase "$p" "$wide")"
+    out="$(printf '%s\n' "$cands" | _verify_walk "$vin" "$setup")"
     [ -n "$out" ] || continue
-    while IFS=$'\037' read -r cmd what x deps fix base; do
+    have=""; said=""
+    while IFS=$'\037' read -r cmd fam tool kind x dir cwd r base mode sub; do
       [ -n "$cmd" ] || continue
+      key="$fam"$'\037'"$x"
+      if [ "$mode" = setup ]; then
+        [ "$kind" = install ] || continue
+        case "$have" in *"$key "*) ;; *) have="${have}${key} " ;; esac
+        continue
+      fi
+      [ "$kind" = script ] || continue
+      case "$have" in *"$key "*) continue ;; esac
+      case "$said" in *"$key "*) continue ;; esac
+      said="${said}${key} "
+      deps="node_modules"
+      case "$fam" in
+        node)
+          case "$tool" in
+            pnpm) what="a pnpm script"; fix="pnpm install"; [ "$r" = . ] || fix="pnpm -C $r install" ;;
+            yarn) what="a yarn script"; fix="yarn install" ;;
+            npx)  what="an npx command"; fix="npm ci"; [ "$r" = . ] || fix="npm --prefix $r ci" ;;
+            *)    what="an npm script"; fix="npm ci"; [ "$r" = . ] || fix="npm --prefix $r ci" ;;
+          esac
+          ;;
+        python)
+          deps=".venv"; what="a .venv binary"
+          fix="$( [ "$r" = . ] || printf 'cd %s && ' "$r" )python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
+          ;;
+        *) continue ;;
+      esac
       where=""
       [ "$base" = . ] || where=" (Setup runs where §Verification does, in \`$base\`)"
+      # #529: a yarn line's fix is plain `yarn install` under the phase's
+      # Verify in: set to the script's directory — `yarn --cwd` runs the
+      # global Yarn 1 (F55 names the line itself).
+      [ "$tool" = yarn ] && [ "$r" != . ] \
+        && where="${where} (set the phase's \`- **Verify in:**\` to \`$r\` first — the plain \`yarn install\` then runs there)"
       printf 'F39 phase %s: setup-deps-missing — `%s` runs %s in `%s` and the phase'"'"'s Setup installs nothing for `%s`%s: a run'"'"'s isolated checkout mounts it with no %s, so the line fails before it tests anything; add the install (e.g. "- **Setup:** %s") to §Phase %s\n' \
         "$p" "$cmd" "$what" "$x" "$x" "$where" "$deps" "$fix" "$p"
     done <<EOF
 $out
+EOF
+  done
+  return 0
+}
+
+# The `packageManager` pin a package.json states, or nothing.
+package_manager_of() {  # package_manager_of <dir> → the pin, or nothing
+  local f="$1/package.json"
+  [ -f "$f" ] || return 0
+  # `package.json` is JSON, so the key may share its line with `{` — match it
+  # anywhere on the line, and take the first.
+  sed -n 's/^.*"packageManager"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -1
+}
+
+# F55 `yarn-cwd-global` (#529): a §Setup or §Verification line whose lead is
+# `yarn` and which passes `--cwd <dir>`, where <dir>'s package.json pins a
+# `packageManager` of yarn@2 or later and the line's own directory (the
+# phase's `Verify in:`, moved by each `cd`) pins no such version — the yarn
+# shim then runs the GLOBAL Yarn 1 against a project that asked for Yarn 2+,
+# and the line fails or tests nothing. ADVISORY. Fix: set the phase's
+# `- **Verify in:**` to <dir> and write plain `yarn …` lines. `pnpm -C` is
+# not judged (its own thread measured it right).
+yarn_cwd_advisories() {
+  local p cands vin setup out cmd fam tool kind x dir cwd r base mode sub pin own major
+  for p in "${PHASES[@]}"; do
+    _is_done "$p" && continue
+    cands="$(_verification_reach "$p" Verification spans)"
+    case "$cands" in *yarn*) ;; *) continue ;; esac
+    vin="$(verify_in_directive "$p")"
+    case "$vin" in *[[:space:]]*) continue ;; esac
+    setup="$(setup_for_phase "$p" "$(plan_setup)")"
+    out="$(printf '%s\n' "$cands" | _verify_walk "$vin" "$setup")"
+    [ -n "$out" ] || continue
+    while IFS=$'\037' read -r cmd fam tool kind x dir cwd r base mode sub; do
+      [ -n "$cmd" ] || continue
+      [ "$tool" = yarn ] || continue
+      [ -n "$dir" ] || continue
+      pin="$(package_manager_of "$DOCS_ROOT/$x")"
+      case "$pin" in
+        yarn@*) major="${pin#yarn@}"; major="${major%%.*}"; case "$major" in ''|*[!0-9]*) continue ;; esac; [ "$major" -ge 2 ] || continue ;;
+        *) continue ;;
+      esac
+      own="$(package_manager_of "$DOCS_ROOT/$cwd")"
+      [ "$own" != "$pin" ] || continue
+      printf 'F55 phase %s: yarn-cwd-global — `%s` runs Yarn in `%s`, whose package.json pins %s, from `%s`, which pins no such version, so the shim runs the global Yarn 1; set the phase'"'"'s `- **Verify in:**` to `%s` and write plain `yarn …` lines\n' \
+        "$p" "$cmd" "$x" "$pin" "$cwd" "$x"
+    done <<EOF
+$out
+EOF
+  done
+  return 0
+}
+
+# F56 `shared-phase-too-wide` (#527): an open, not-done phase whose RESOLVED
+# isolation is `shared` and whose Repos cell names more than
+# WIDE_PHASE_REPOS_MAX repositories, or whose §Verification yields more than
+# WIDE_PHASE_VERIFY_MAX commands, holds every other plan's lanes for its whole
+# life. ADVISORY: split it into one phase per repository. `all` is not
+# counted (a declared whole-estate phase runs alone on purpose), and an
+# isolated (worktree) run carves claims by branch, so its lanes queue nobody.
+# The thresholds live in scripts/verify.env, parsed by the console's runner
+# (verify-env.ts), so phase 32's Solve check reads the same numbers.
+shared_phase_wide_advisories() {
+  local p iso n vc repos extra tok
+  for p in "${PHASES[@]}"; do
+    _is_done "$p" && continue
+    iso="$(isolation_for_phase "$p" | cut -f1)"
+    [ "$iso" = shared ] || continue
+    n=0; repos=""
+    for tok in $(printf '%s' "${REPOS[$p]:-all}" | tr ',' ' '); do
+      [ -n "$tok" ] || continue
+      [ "$tok" = all ] && continue
+      n=$((n + 1))
+      repos="${repos:+$repos, }$tok"
+    done
+    vc="$(printf '%s\n' "$(_verification_reach "$p" Verification spans)" | grep -c . || true)"
+    extra=""
+    if [ "$n" -gt "${WIDE_PHASE_REPOS_MAX:-3}" ]; then
+      extra="names $n repositories (the ceiling is ${WIDE_PHASE_REPOS_MAX:-3}): $repos"
+    fi
+    if [ "$vc" -gt "${WIDE_PHASE_VERIFY_MAX:-25}" ]; then
+      extra="${extra:+$extra, and }carries $vc §Verification commands (the ceiling is ${WIDE_PHASE_VERIFY_MAX:-25})"
+    fi
+    [ -n "$extra" ] || continue
+    printf 'F56 phase %s: shared-phase-too-wide — the phase %s; a shared-checkout phase holds every other plan'"'"'s lanes for its whole life — split it into one phase per repository\n' "$p" "$extra"
+  done
+  return 0
+}
+
+# F57 `amended-orphan` (#673): an amended phase — one carrying an
+# `- **Amendment:** K` bullet — that is not GATED and that no other phase
+# depends on. amend-plan.sh appends a new phase LAST, so unless `--blocks`
+# moved it into the graph nothing waits on it: it has no path into the plan's
+# release tail, and the board can finish without it. ADVISORY: make an
+# existing phase wait on it (`amend-plan.sh <slug> --blocks <N>`), or gate it.
+amended_orphan_advisories() {
+  local p q blocked
+  for p in "${PHASES[@]}"; do
+    _is_done "$p" && continue
+    [ -n "$(amendment_of_phase "$p")" ] || continue
+    [ "${GATED[$p]:-no}" = no ] || continue
+    blocked=0
+    for q in "${PHASES[@]}"; do
+      case " ${DEPS[$q]} " in *" $p "*) blocked=1; break ;; esac
+    done
+    [ "$blocked" = 0 ] || continue
+    printf 'F57 phase %s: amended-orphan — the phase was amended in as the plan'"'"'s last phase and nothing depends on it, so it has no path into the release tail and the plan can finish without it; make an existing phase wait on it with `amend-plan.sh %s --blocks <N>`, or gate it\n' "$p" "$slug"
+  done
+  return 0
+}
+
+# F58's full-suite vocabulary: a whole-repo mirror verb — `verify:local` /
+# `verify:all` under any runner, a whole `npm test`, `gates.sh` without
+# `--quick`, `tests/run-tests.sh` — the same words §Verification's heavy-lines
+# paragraph defines. Prints the verb's word, or nothing.
+_mirror_verb() {  # _mirror_verb <tool> <sub> <cmd> → the verb, or nothing
+  local tool="$1" sub="$2" cmd="$3"
+  case "$sub" in
+    verify:local|verify:all)
+      case "$tool" in task|just|make|npm|pnpm|yarn|npx) printf '%s' "$sub"; return 0 ;; esac ;;
+    test|t|tst)
+      case "$tool" in npm|pnpm|yarn) printf '%s test' "$tool"; return 0 ;; esac ;;
+    *gates.sh)
+      case "$cmd" in *--quick*) ;; *) printf 'gates.sh'; return 0 ;; esac ;;
+    *run-tests.sh) printf 'run-tests.sh'; return 0 ;;
+  esac
+  case "$tool" in
+    *gates.sh) case "$cmd" in *--quick*) ;; *) printf 'gates.sh'; return 0 ;; esac ;;
+    *run-tests.sh) printf 'run-tests.sh'; return 0 ;;
+  esac
+  return 1
+}
+
+# F58 `mirror-in-build-phase` (#698): a whole-repo mirror — a full-suite verb
+# from the vocabulary above — belongs in the readiness or final phase, ONE
+# per release; a build phase names the gates and tests of what IT built.
+# ADVISORY: an open phase that is not `Verification tier: full` and carries
+# one, for a repository ANOTHER phase also carries one for, is named — the
+# mirror runs whole at every phase, and it is the same repository each time.
+mirror_in_build_phase_advisories() {
+  local p q tier cands vin setup out cmd fam tool kind x dir cwd r base mode sub verb
+  local -a MROWS=() MREPO=()
+  local seen repo owner
+  for p in "${PHASES[@]}"; do
+    _is_done "$p" && continue
+    tier="$(verification_tier_for_phase "$p" | cut -f1)"
+    [ "$tier" = full ] && continue
+    cands="$(_verification_reach "$p" Verification spans)"
+    [ -n "$cands" ] || continue
+    vin="$(verify_in_directive "$p")"
+    case "$vin" in *[[:space:]]*) continue ;; esac
+    setup="$(setup_for_phase "$p" "$(plan_setup)")"
+    out="$(printf '%s\n' "$cands" | _verify_walk "$vin" "$setup")"
+    [ -n "$out" ] || continue
+    seen=" "
+    while IFS=$'\037' read -r cmd fam tool kind x dir cwd r base mode sub; do
+      [ -n "$cmd" ] || continue
+      verb="$(_mirror_verb "$tool" "$sub" "$cmd")" || continue
+      [ -n "$verb" ] || continue
+      case "$seen" in *" $x "*) continue ;; esac
+      seen="${seen}${x} "
+      MROWS[$p]="${MROWS[$p]:-}${MROWS[$p]:+$'\n'}$x"$'\037'"$verb"$'\037'"$cmd"
+      MREPO[$p]="${MREPO[$p]:-} $x "
+    done <<EOF
+$out
+EOF
+  done
+  for p in "${PHASES[@]}"; do
+    [ -n "${MROWS[$p]:-}" ] || continue
+    while IFS= read -r row; do
+      [ -n "$row" ] || continue
+      IFS=$'\037' read -r repo verb cmd <<EOF
+$row
+EOF
+      owner=""
+      for q in "${PHASES[@]}"; do
+        [ "$q" != "$p" ] || continue
+        case " ${MREPO[$q]:-} " in *" $repo "*) owner=$q; break ;; esac
+      done
+      [ -n "$owner" ] || continue
+      printf 'F58 phase %s: mirror-in-build-phase — `%s` runs %s, the whole repository of `%s`, which phase %s also carries for `%s`; a whole-repo mirror belongs in the readiness or final phase, one per release — drop it from the build phases and name the gates and tests of what this phase built\n' \
+        "$p" "$cmd" "$verb" "$repo" "$owner" "$repo"
+    done <<EOF
+${MROWS[$p]}
 EOF
   done
   return 0
@@ -3026,8 +3529,9 @@ _model_window() {
 plan_skills() {
   # `|| true`: a no-match grep mid-pipe exits 1, which under `set -euo pipefail`
   # would otherwise abort every caller (e.g. --boot-prompt) on a plan with no Skills line.
+  # Only tokens shaped like a skill name are kept (#518); the line stays one line.
   _section 2 "session budget" \
-    | grep -i 'skills (every session)' | grep -oE '`[^`]+`' | tr -d '`' | paste -sd ',' - | sed 's/,/, /g' || true
+    | grep -i 'skills (every session)' | grep -oE '`[^`]+`' | tr -d '`' | _skill_name_tokens | paste -sd ',' - | sed 's/,/, /g' || true
 }
 
 # MCP directive: backtick-quoted server ids on the canonical
@@ -3701,17 +4205,21 @@ EOF
 }
 
 # The `## Operator errands` table and the bullets bound to it (turn-by-turn
-# phase 2) — ONE awk over the plan: `row<TAB>E-N` for each table row whose Id
-# cell is an E-ref, `bound<TAB>E-N` for each E-ref a Human step bullet's text
-# carries as "(E-N…)". The console reads the table's other columns itself
-# (`server/parse/errands.ts`); bash needs only the ids.
+# phase 2) — ONE awk over the plan: `row<TAB>E-N<TAB><second cell>` for each
+# table row whose Id cell is an E-ref, `bound<TAB>E-N<TAB><starts>` for each
+# E-ref a Human step bullet's text carries as "(E-N…)", where <starts> says
+# whether that bullet names a `due:` and an `unblocks:` (`due`, `unblocks`,
+# `due,unblocks` or `-`; steady-console phase 23, #511). The console reads the
+# table's other columns itself (`server/parse/errands.ts`); bash needs only
+# the ids, the free second column and those two words.
 errand_refs() {
   awk '
     /^##[ \t]/ { sec = (tolower($0) ~ /^##[ \t]+operator errands/) }
     sec && /^[ \t]*\|/ {
       split($0, cell, "|"); id = cell[2]
       gsub(/[ \t*`]/, "", id)
-      if (id ~ /^E-[0-9]+$/) print "row\t" id
+      when = cell[3]; gsub(/^[ \t]+|[ \t]+$/, "", when); gsub(/\t/, " ", when)
+      if (id ~ /^E-[0-9]+$/) print "row\t" id "\t" when
     }
     # A bullet inside an HTML comment binds nothing (#346): the text the
     # bullet branch reads is the line with its comments cut, tracked across
@@ -3727,9 +4235,13 @@ errand_refs() {
     }
     tolower(t) ~ /^[ \t]*[-*][ \t]*\*{0,2}human[ \t]+step/ {
       s = t
+      starts = ""
+      if (t ~ /·[ \t]*due:[ \t]*[^ \t]/) starts = "due"
+      if (t ~ /·[ \t]*unblocks:[ \t]*[^ \t]/) starts = starts (starts == "" ? "" : ",") "unblocks"
+      if (starts == "") starts = "-"
       while (match(s, /\(E-[0-9]+([^0-9A-Za-z_)][^)]*)?\)/)) {
         ref = substr(s, RSTART + 1, RLENGTH - 2); sub(/[^0-9E-].*$/, "", ref)
-        print "bound\t" ref
+        print "bound\t" ref "\t" starts
         s = substr(s, RSTART + RLENGTH)
       }
     }
@@ -3774,6 +4286,42 @@ errand_row_advisories() {
     $1 == "bound" { bound[$2] = 1 }
     END { for (i = 1; i <= n; i++) if (!(order[i] in bound)) print order[i] }'); do
     printf 'F43 errand-row-unbound — the ## Operator errands row %s has no Human step bullet ending its text with (%s), so nothing checks it or waits on it; it is shown as a heads-up\n' "$id" "$id"
+  done
+  return 0
+}
+
+# F54 `errand-due-missing` (steady-console phase 23, #511) — ADVISORY. A row
+# of the `## Operator errands` table whose second column names WHEN in the
+# plan it falls — `after N`, `before N`, `in N`, `during N` or a bare `N` —
+# bound by a Human step bullet that names neither `due:` nor `unblocks:`: the
+# console asks it at launch, hours or days before anyone can do it, and its
+# window and reminders run from then. The fix is the start the row already
+# says: `due: phase:<slug>/N` for `after N`, `unblocks: N` for the rest. A row
+# with no phase in its second column, or no bullet, is not asked about here
+# (F43 names the unbound one).
+errand_due_advisories() {
+  errand_refs | awk -F'\t' -v slug="$slug" '
+    $1 == "row" { if (!($2 in when)) { order[++n] = $2; when[$2] = $3 } }
+    $1 == "bound" { if ($3 != "-") started[$2] = 1; else if (!($2 in started)) bare[$2] = 1 }
+    END {
+      for (i = 1; i <= n; i++) {
+        id = order[i]
+        if (!(id in bare) || (id in started)) continue
+        w = when[id]; sub(/[ \t]*·.*$/, "", w)
+        lw = tolower(w)
+        if (match(lw, /^(after|before|in|during)[ \t]+(phase[ \t]+)?[0-9]+$/)) {
+          word = lw; sub(/[ \t].*$/, "", word)
+          num = lw; sub(/^[^0-9]*/, "", num)
+        } else if (lw ~ /^(phase[ \t]+)?[0-9]+$/) {
+          word = ""; num = lw; sub(/^[^0-9]*/, "", num)
+        } else continue
+        fix = (word == "after") ? "due: phase:" slug "/" (num + 0) : "unblocks: " (num + 0)
+        print id "\t" when[id] "\t" fix
+      }
+    }' | while IFS="$(printf '\t')" read -r id when fix; do
+    [ -z "$id" ] && continue
+    printf 'F54 errand-due-missing — the ## Operator errands row %s says "%s", and its Human step bullet names neither due: nor unblocks:, so it is asked at launch, before it can be done; add %s\n' \
+      "$id" "$when" "$fix"
   done
   return 0
 }
@@ -4758,9 +5306,24 @@ _completed_of() {  # _completed_of <handoff-file>
 # whole reason the format is used, so this needs no `date` call and cannot be
 # defeated by a locale. A tie is NOT after: two phases that finished on the
 # same day are unordered, and an advisory must not fire on an ordering it
-# cannot establish.
+# cannot establish. Compared by DAY: `new-handoff.sh` writes `completed:` as a
+# full UTC time since #661, an older handoff carries a bare date, and a time
+# is lexically after its own day's date — so a same-day pair of one of each
+# would read as ordered when nothing established it.
 _date_after() {  # _date_after <a> <b>
-  [[ "$1" > "$2" ]]
+  [[ "${1:0:10}" > "${2:0:10}" ]]
+}
+
+# When each handoff of the plan was last WRITTEN, as `<file>.md<TAB><time>`
+# lines (`YYYY-MM-DDTHH:MM:SSZ`, UTC): its last commit's time, newest first.
+# ONE `git log` walk over the plan's handoff folder answers every file — a
+# `git log -1` per handoff costs a history walk each. Nothing at all when the
+# folder is not in a repository; a file never committed is not listed.
+_handoff_written_times() {
+  [ -d "$handoff_dir" ] || return 0
+  { TZ=UTC git -C "$handoff_dir" log --relative --name-only --no-renames \
+      --format='@%cd' --date='format-local:%Y-%m-%dT%H:%M:%SZ' -- . 2>/dev/null || true; } \
+    | awk '/^@/ { t = substr($0, 2); next } /^phase-[^\/]*\.md$/ && !($0 in seen) { seen[$0] = 1; print $0 "\t" t }'
 }
 
 _note_rows_of() {  # _note_rows_of <handoff-file>
@@ -4856,14 +5419,25 @@ _notes_ledger() {  # _notes_ledger <rulings|messages>
 }
 
 # Every note addressed to <phase>, as
-#   urgency<TAB>at<TAB>seq<TAB>source<TAB>kind<TAB>id<TAB>text
+#   urgency<TAB>written<TAB>seq<TAB>source<TAB>kind<TAB>id<TAB>at<TAB>text
 # unsorted and unbounded. `notes_for` does the ordering; this does the reading.
+# `at` is what the note says of itself and what is printed; `written` is when
+# it was written, the key `notes_for` orders by — the same as `at` for a
+# ledger line, which is stamped to the second when it is appended.
 _notes_candidates() {  # _notes_candidates <phase>
-  local want="$1" p f at src target text seq=0 ledger now id urgency
+  local want="$1" p f at src target text seq=0 ledger now id urgency written times name t
   # ---- source 1: the handoffs ----------------------------------------------
   # DONE phases only. A phase still working may yet change its mind and a
   # blocked one has not finished the thought; neither has handed anything over,
   # and a note read off an unfinished handoff is advice its author withdrew.
+  #
+  # A handoff's `completed:` is a DAY on every handoff written before #661, so
+  # it cannot order two phases that finished on the same one: every same-day
+  # deferral sorted above every same-day handoff, and same-day handoffs fell to
+  # their phase NUMBERS — the bound below dropped the earliest-numbered phases'
+  # notes, whenever they were written. A handoff note is written when its
+  # handoff was: the file's last commit, else its mtime, else `completed:`.
+  times="$(_handoff_written_times)"
   for p in "${PHASES[@]}"; do
     [ "$p" = "$want" ] && continue
     [ "$(phase_status "$p")" = "done" ] || continue
@@ -4871,12 +5445,20 @@ _notes_candidates() {  # _notes_candidates <phase>
     [ -n "$f" ] || continue
     at="$(grep -m1 '^completed:' "$f" | sed 's/^completed:[[:space:]]*//; s/[[:space:]]*#.*$//' || true)"
     [ -n "$at" ] || at='-'
+    written=""
+    while IFS=$'\t' read -r name t; do
+      if [ "$name" = "${f##*/}" ]; then written="$t"; break; fi
+    done <<EOF
+$times
+EOF
+    [ -n "$written" ] || written="$(date -u -r "$f" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)"
+    [ -n "$written" ] || written="$at"
     src="$(basename "$f" .md)"
     while IFS="$(printf '\t')" read -r target text; do
       [ -n "$target" ] || continue
       _note_reaches "$target" "$p" "$want" || continue
       seq=$((seq + 1))
-      printf '1\t%s\t%s\t%s\thandoff\t-\t%s\n' "$at" "$seq" "$src" "$(printf '%s' "$text" | cut -c1-$NOTE_TEXT_MAX)"
+      printf '1\t%s\t%s\t%s\thandoff\t-\t%s\t%s\n' "$written" "$seq" "$src" "$at" "$(printf '%s' "$text" | cut -c1-$NOTE_TEXT_MAX)"
     done <<EOF
 $(_note_rows_of "$f")
 EOF
@@ -4892,7 +5474,7 @@ EOF
       [ -n "$target" ] || continue
       _note_reaches "$target" "$p" "$want" || continue
       seq=$((seq + 1))
-      printf '1\t%s\t%s\tphase-%s\tdeferral\t%s\t%s\n' "$at" "$seq" "$p" "${id:--}" "$(printf '%s' "$text" | cut -c1-$NOTE_TEXT_MAX)"
+      printf '1\t%s\t%s\tphase-%s\tdeferral\t%s\t%s\t%s\n' "$at" "$seq" "$p" "${id:--}" "$at" "$(printf '%s' "$text" | cut -c1-$NOTE_TEXT_MAX)"
     done <<EOF
 $(awk '
   function field(line, name,    v) {
@@ -4930,7 +5512,7 @@ EOF
         [ -n "$target" ] || continue
         _note_reaches "$target" "$p" "$want" || continue
         seq=$((seq + 1))
-        printf '%s\t%s\t%s\tphase-%s\tmessage\t%s\t%s\n' "${urgency:-1}" "$at" "$seq" "$p" "${id:--}" "$(printf '%s' "$text" | cut -c1-$NOTE_TEXT_MAX)"
+        printf '%s\t%s\t%s\tphase-%s\tmessage\t%s\t%s\t%s\n' "${urgency:-1}" "$at" "$seq" "$p" "${id:--}" "$at" "$(printf '%s' "$text" | cut -c1-$NOTE_TEXT_MAX)"
       done <<EOF
 $(awk -v slug="$slug" -v now="$now" '
   function field(line, name,    v) {
@@ -4991,6 +5573,8 @@ EOF
 # note is a story and the ending is what you needed. The bound keeps the NEWEST
 # `NOTES_MAX`: an old note that still mattered has been read by now, and the
 # trailer names how many were left out rather than pretending there were none.
+# Old and new are when each note was WRITTEN (`_notes_candidates`' `written`),
+# never a phase's number (#661).
 notes_for() {  # notes_for <phase>
   local rows total kept dropped tab
   tab="$(printf '\t')"
@@ -5005,7 +5589,7 @@ notes_for() {  # notes_for <phase>
     kept="$rows"
   fi
   printf '%s\n' "$kept" | LC_ALL=C sort -t"$tab" -k1,1 -k2,2 -k3,3n \
-    | awk -F'\t' '{ printf "%s\t%s\t%s\t%s\t%s\n", $4, $5, $6, $2, $7 }'
+    | awk -F'\t' '{ printf "%s\t%s\t%s\t%s\t%s\n", $4, $5, $6, $7, $8 }'
   [ "$dropped" -gt 0 ] && printf -- '-\ttrailer\t-\t-\t… and %s older notes, not shown\n' "$dropped"
   return 0
 }
@@ -5524,7 +6108,19 @@ boot_prompt_render() {  # boot_prompt_render <phase> <shown>
     case "$gcl" in
       clear*)
         ga_by="$(printf '%s\n' "$gcl" | cut -f2)"; ga_on="$(printf '%s\n' "$gcl" | cut -f3)"
-        printf '✅ GATED phase — gate already approved by %s on %s. Proceed straight to the work.\n' "${ga_by:-someone}" "${ga_on:-an unrecorded date}"
+        ga_grant="$(printf '%s\n' "$gcl" | cut -f4)"
+        printf '✅ GATED phase — gate already approved by %s on %s%s. Proceed straight to the work.\n' \
+          "${ga_by:-someone}" "${ga_on:-an unrecorded date}" "${ga_grant:+ through delegation $ga_grant}"
+        # The approval's note, WHOLE (#568): the person's brief to this phase,
+        # kept by gate-approve.sh in its own file, never cut.
+        ga_nf="$DOCS_ROOT/docs/handoffs/$slug/gate-notes/phase-$(printf '%02d' "$((10#$p))").md"
+        if [ -s "$ga_nf" ]; then
+          printf 'The approval'\''s note, whole (docs/handoffs/%s/gate-notes/%s) — read it as the gate'\''s brief:\n' "$slug" "${ga_nf##*/}"
+          printf -- '----- note -----\n'
+          cat "$ga_nf"
+          [ -z "$(tail -c1 "$ga_nf")" ] || printf '\n'
+          printf -- '----- end of note -----\n'
+        fi
         ;;
       *)
         [ -n "$gc_text" ] || gc_text="(the heading is marked GATED but the plan lists no gate text — see §Phase $p)"
@@ -5806,7 +6402,7 @@ suggested_skills_for() {  # suggested_skills_for <phase>
         v = $0; sub(/^suggested_skills:[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v)
         gsub(/[][`"\047]/, "", v); n = split(v, a, ","); for (i = 1; i <= n; i++) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", a[i]); if (a[i] != "") print a[i] }
       }' "$hf"
-  done | LC_ALL=C awk '!seen[$0]++ { printf "%s`%s`", (n++ ? ", " : ""), $0 } END { if (n) printf "\n" }'
+  done | _skill_name_tokens | LC_ALL=C awk '!seen[$0]++ { printf "%s`%s`", (n++ ? ", " : ""), $0 } END { if (n) printf "\n" }'
 }
 
 # PE_SKILLS (measured-console phase 11): the skills this console's unattended
@@ -5887,13 +6483,16 @@ skills_line() {  # skills_line <phase>
   return 0
 }
 
-# F47 (measured-console phase 11): a skill the plan or a phase names that this
-# console's sessions do not load (`skill-unresolved`), or one marked
-# `disable-model-invocation`, which the Skill tool refuses
-# (`skill-user-invoked`). ADVISORY, read from PE_SKILLS the way F15 reads
-# PE_MCP_SERVERS: unset (by hand), silent; set-but-empty, a real answer.
+# F47 (measured-console phase 11; N-17 steady-console phase 31): a skill the
+# plan or a phase names that this console's sessions do not load
+# (`skill-unresolved`), or one marked `disable-model-invocation`, which the
+# Skill tool refuses (`skill-user-invoked`). A QUALIFIED `plugin:skill` whose
+# plugin PE_SKILL_PLUGINS names reads `ok` instead: the console's config dir
+# installed it, so the phase's session loads it with nobody pressing anything.
+# ADVISORY, read from PE_SKILLS the way F15 reads PE_MCP_SERVERS: unset (by
+# hand), silent; set-but-empty, a real answer.
 _skill_verdict() {  # _skill_verdict <name> → ok | user | unresolved
-  local name="$1" t base
+  local name="$1" t base plugin
   local IFS=$' \t\n'
   for t in ${PE_SKILLS:-}; do
     base="${t%!}"
@@ -5904,6 +6503,14 @@ _skill_verdict() {  # _skill_verdict <name> → ok | user | unresolved
     case "$t" in *!) printf 'user' ;; *) printf 'ok' ;; esac
     return 0
   done
+  case "$name" in
+    *:*)
+      plugin="${name%%:*}"
+      for t in ${PE_SKILL_PLUGINS:-}; do
+        [ "$t" = "$plugin" ] && { printf 'ok'; return 0; }
+      done
+      ;;
+  esac
   printf 'unresolved'
 }
 
@@ -5921,7 +6528,18 @@ skill_advisories() {
       case "$v" in
         unresolved)
           reported="${reported}${one} "
-          printf 'F47 %s: skill-unresolved — `%s` is not among the skills this console'\''s sessions load, so the Skill tool will not find it; seed its plugin or switch it on for autopilot (autopilotPlugins), or drop it\n' "$1" "$one" ;;
+          case "$one" in
+            # N-17: the console TOLD the installed plugins, so a qualified name
+            # whose plugin is not among them is one install away — say which.
+            *:*)
+              if [ -n "${PE_SKILL_PLUGINS+set}" ]; then
+                printf 'F47 %s: skill-unresolved — the plugin of `%s` is not installed in this console'\''s config dir; install it, or drop the name\n' "$1" "$one"
+              else
+                printf 'F47 %s: skill-unresolved — `%s` is not among the skills this console'\''s sessions load, so the Skill tool will not find it; seed its plugin or switch it on for autopilot (autopilotPlugins), or drop it\n' "$1" "$one"
+              fi ;;
+            *)
+              printf 'F47 %s: skill-unresolved — `%s` is not among the skills this console'\''s sessions load, so the Skill tool will not find it; seed its plugin or switch it on for autopilot (autopilotPlugins), or drop it\n' "$1" "$one" ;;
+          esac ;;
         user)
           reported="${reported}${one} "
           printf 'F47 %s: skill-user-invoked — `%s` is marked disable-model-invocation, so the Skill tool refuses it and an unattended session cannot run it; drop it, or name a skill the model may invoke\n' "$1" "$one" ;;
@@ -6174,6 +6792,7 @@ case "$mode" in
       _advise F32 verification_fleetwide_advisories
       _advise F33 repos_outside_root_advisories
       _advise F34 repos_root_token_advisories
+      _advise F53 repos_root_path_advisories
       _advise F35 checkout_inert_advisories
       _advise F49 amendment_advisories
       _advise F50 directive_mid_line_advisories
@@ -6195,6 +6814,11 @@ case "$mode" in
       _advise F38 human_step_advisories
       _advise F41 human_step_guide_advisories
       _advise F43 errand_row_advisories
+      _advise F54 errand_due_advisories
+      _advise F55 yarn_cwd_advisories
+      _advise F56 shared_phase_wide_advisories
+      _advise F57 amended_orphan_advisories
+      _advise F58 mirror_in_build_phase_advisories
       _advise F45 proof_unparsable_advisories
       _advise F46 proof_script_advisories
     fi
@@ -6260,6 +6884,26 @@ case "$mode" in
     # default branch"; every other value is documentation.
     [ -n "$arg" ] && checkout_directive "$arg"
     printf '\n'
+    exit 0
+    ;;
+  --verify-ci)
+    # The §Verification lines whose verdict may be CI's (steady-console phase
+    # 47, #699): each command span whose LAST comment is `# ci: <check>` — a
+    # `#` that begins a word, `ci:`, then the check run's name to the end of
+    # the line, holding no `#` — as `<check><TAB><line>`, in plan order. The
+    # console's reader (`ciMarkOf`, `viewer/server/parse/plan.ts`) is held to
+    # this by `viewer/test/engine-parity.test.ts`.
+    [ -z "$arg" ] && { printf 'usage: --verify-ci <phase>\n' >&2; exit 2; }
+    _ci_re='(^|[[:space:]])#[[:space:]]*ci:[[:space:]]*([^#[:space:]][^#]*)$'
+    _verification_reach "$arg" Verification spans | while IFS= read -r _ci_line; do
+      if [[ $_ci_line =~ $_ci_re ]]; then
+        _ci_check="${BASH_REMATCH[2]}"
+        # Trailing blanks are neither the check's name nor the line's.
+        while [ -n "$_ci_check" ] && case "$_ci_check" in *[[:space:]]) true ;; *) false ;; esac; do _ci_check="${_ci_check%?}"; done
+        while [ -n "$_ci_line" ] && case "$_ci_line" in *[[:space:]]) true ;; *) false ;; esac; do _ci_line="${_ci_line%?}"; done
+        printf '%s\t%s\n' "$_ci_check" "$_ci_line"
+      fi
+    done
     exit 0
     ;;
   --verify-in)
@@ -6587,7 +7231,14 @@ case "$mode" in
     exit 0
     ;;
   --deps)
-    [ -z "$arg" ] && { echo "usage: --deps <phase>" >&2; exit 2; }
+    # No N: every phase's dependencies, one `N<TAB>deps` line each in the
+    # graph's order — the one call `validate.sh` reads them all from. It used
+    # to re-enter the engine once per handoff, re-reading the whole plan each
+    # time: 48 reads of a 780 KB plan to check 48 lines (#647).
+    if [ -z "$arg" ]; then
+      for p in ${PHASES[@]+"${PHASES[@]}"}; do printf '%s\t%s\n' "$p" "${DEPS[$p]:-}"; done
+      exit 0
+    fi
     echo "${DEPS[$arg]:-}"
     exit 0
     ;;
@@ -6708,6 +7359,18 @@ case "$mode" in
     printf '   (dependents unblock only once pass|waived; a fail must be pushed to gate them).\n'
     exit 0
     ;;
+  --gate-delegations)
+    # Every delegation grant of this plan (steady-console phase 26, #564) with
+    # its state computed now (PE_NOW pins it) — the console's and
+    # gate-approve.sh's one reader. One TSV line per grant:
+    #   id delegate phases class covers expires by granted door revoked state why [scope]
+    # state: live | expired | revoked | ignored; with a phase N, a 13th column:
+    # `yes`, or why the grant does not reach phase N's gate. Exit 1 when the
+    # file cannot be read — never an empty answer.
+    case "$arg" in ''|*[!0-9]*) [ -z "$arg" ] || { echo "usage: --gate-delegations [<phase>]" >&2; exit 2; } ;; esac
+    gate_delegations "$arg"
+    exit $?
+    ;;
   --gate-status)
     # F12: evaluate a phase's gate. Exit 0 = clear, 1 = every other verdict —
     # `blocked:` (an auto check not met yet), `manual:` (a person must act),
@@ -6729,7 +7392,12 @@ case "$mode" in
         clear*)
           ga_by="$(printf '%s\n' "$gcl" | cut -f2)"
           ga_on="$(printf '%s\n' "$gcl" | cut -f3)"
-          printf 'clear (approved by %s on %s)\n' "${ga_by:-someone}" "${ga_on:-an unrecorded date}"
+          ga_grant="$(printf '%s\n' "$gcl" | cut -f4)"
+          if [ -n "$ga_grant" ]; then
+            printf 'clear (approved by %s on %s through delegation %s)\n' "${ga_by:-someone}" "${ga_on:-an unrecorded date}" "$ga_grant"
+          else
+            printf 'clear (approved by %s on %s)\n' "${ga_by:-someone}" "${ga_on:-an unrecorded date}"
+          fi
           exit 0 ;;
         ignored*) gate_note="$(printf '%s\n' "$gcl" | cut -f2)" ;;
       esac

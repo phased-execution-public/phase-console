@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# gates.sh — the release gate, run on this machine. There is no CI: this is
-# what "main is always releasable" means now, and the pre-push hook
-# (scripts/git-hooks/pre-push) runs it before a push leaves the machine.
+# gates.sh — the release gate, run on this machine: this is what "main is
+# always releasable" means, and the pre-push hook (scripts/git-hooks/pre-push)
+# runs it before a push leaves the machine.
 #
 #   scripts/gates.sh                 the full matrix, every suite once
 #   scripts/gates.sh --quick         typechecks, lint, format, scrub (under a minute)
@@ -13,7 +13,13 @@
 #                                    serves client/dist per request
 #   scripts/gates.sh --drain         hold every console's automatic starts and wait
 #                                    (at most 60 minutes) for live lanes to settle
-#                                    before stage one; released on every exit
+#                                    before stage one; released on every exit.
+#                                    The hold names its owner (--drain-owner
+#                                    <slug>:<phase>, else PE_SLUG/PE_PHASE: that
+#                                    phase is never held), its ceiling
+#                                    (GATES_HOLD_MAX_S, default 18000) and the gated
+#                                    repository; --drain=scope holds only plans that
+#                                    reach that repository, from the start
 #   scripts/gates.sh --keep-going    run every stage even after one fails
 #   scripts/gates.sh --verbose       a red stage also prints the last 40 lines of
 #                                    its log
@@ -54,8 +60,10 @@ VIEWER="$ROOT/viewer"
 # one stranded await hung the whole suite silently for 88 minutes — and a timeout
 # alone fails the test but leaves a file with a live handle running for ever.
 # The same two flags as `npm test` (viewer/package.json); test/suite-timeout.test.ts
-# holds them together.
-NODE_TEST_BOUND=(--test-timeout=600000 --test-force-exit)
+# holds them together. And the same preload: a forced exit drops whatever a
+# file's stdout still queues on a macOS pipe, so its later tests never reach the
+# ledger (#666) — `test/flush-stdout.mjs` makes those writes blocking.
+NODE_TEST_BOUND=(--test-timeout=600000 --test-force-exit --import=./test/flush-stdout.mjs)
 # A git hook that runs this inherits git's view of ITS repository (an absolute
 # GIT_DIR in a submodule checkout); the suites below run git in temp repos.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
@@ -67,7 +75,7 @@ unset CLAUDE_CONFIG_DIR CLAUDE_CODE_PLUGIN_SEED_DIR PE_OTEL_ENDPOINT PE_OTEL_TOK
 
 usage() {
   cat <<'USAGE'
-usage: scripts/gates.sh [--quick] [--list] [--ci] [--build] [--drain] [--keep-going] [--verbose] [--install-hook] [--help]
+usage: scripts/gates.sh [--quick] [--list] [--ci] [--build] [--drain[=scope]] [--drain-owner SLUG:PHASE] [--keep-going] [--verbose] [--install-hook] [--help]
   (no flag)       the full matrix, each suite once: the client build, bash engine,
                   engine parity, server suite, the three timing-sensitive files with
                   one retry, client suite, both typechecks, lint, format, the
@@ -79,7 +87,13 @@ usage: scripts/gates.sh [--quick] [--list] [--ci] [--build] [--drain] [--keep-go
   --build         `npm run build` + check:dist into client/dist, instead of the one
                   scratch build per commit (client/.dist-<sha>)
   --drain         `phase-console fleet hold --by gates`, wait up to 60 minutes for
-                  every live lane on the machine to settle, run, release on exit
+                  every live lane on the machine to settle, run, release on exit; the
+                  hold names its owner (--drain-owner, else PE_SLUG/PE_PHASE: that
+                  phase, short read-only sessions and a judgement answer are never
+                  held) and ends its quiet part GATES_HOLD_MAX_S (18000) seconds on
+  --drain=scope   the same, but the hold binds only plans that reach this repository
+  --drain-owner <slug>:<phase>
+                  the plan and phase this gate verifies, when the environment names none
   --keep-going    do not stop at the first failing stage
   --verbose       a red stage also prints the last 40 lines of its log (the default
                   is at most three lines a stage: its name and seconds, the failing
@@ -89,7 +103,7 @@ usage: scripts/gates.sh [--quick] [--list] [--ci] [--build] [--drain] [--keep-go
 USAGE
 }
 
-QUICK=0; LIST=0; CI=0; BUILD=0; KEEP=0; INSTALL_HOOK=0; VERBOSE=0; DRAIN=0
+QUICK=0; LIST=0; CI=0; BUILD=0; KEEP=0; INSTALL_HOOK=0; VERBOSE=0; DRAIN=0; DRAIN_SCOPE=0; DRAIN_OWNER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --quick) QUICK=1 ;;
@@ -97,6 +111,13 @@ while [ $# -gt 0 ]; do
     --ci) CI=1 ;;
     --build) BUILD=1 ;;
     --drain) DRAIN=1 ;;
+    --drain=scope) DRAIN=1; DRAIN_SCOPE=1 ;;
+    --drain-owner)
+      [ $# -ge 2 ] && [[ "$2" =~ ^.+:[0-9]+$ ]] || { echo "gates.sh: --drain-owner takes <slug>:<phase>" >&2; exit 2; }
+      DRAIN_OWNER="$2"; shift ;;
+    --drain-owner=*)
+      [[ "${1#--drain-owner=}" =~ ^.+:[0-9]+$ ]] || { echo "gates.sh: --drain-owner takes <slug>:<phase>" >&2; exit 2; }
+      DRAIN_OWNER="${1#--drain-owner=}" ;;
     --keep-going) KEEP=1 ;;
     --verbose) VERBOSE=1 ;;
     --install-hook) INSTALL_HOOK=1 ;;
@@ -120,7 +141,9 @@ QUICK_STAGES="quarantine typecheck-server typecheck-client lint-client lint-test
 stages() {
   local s out=""
   if [ "$QUICK" -eq 1 ]; then
-    out="$QUICK_STAGES"
+    # --ci names the reinstall in the quick plan too (#655): the preflight's
+    # advice ("or pass --ci") must mean the same thing whatever the plan.
+    if [ "$CI" -eq 1 ]; then out="npm-ci $QUICK_STAGES"; else out="$QUICK_STAGES"; fi
   else
     for s in $FULL_STAGES; do
       if [ "$s" = npm-ci ] && [ "$CI" -eq 0 ]; then continue; fi
@@ -168,15 +191,18 @@ stage_server_suite() {
 }
 # suite_gaps <ledger> <file>… — every planned file must have reported, every
 # test it enqueued must have finished, and it must have reported a test of its
-# own. Prints one line per gap; exit 1 on any.
+# own. The fourth column is the file's DECLARED count (steady-console phase 33,
+# N-40): fewer reported than declared means a test registered after a top-level
+# await never ran under --test-force-exit. Prints one line per gap; exit 1 on any.
 suite_gaps() {
   local ledger=$1; shift
   printf '%s\n' "$@" | awk -F '\t' -v ledger="$ledger" '
-    BEGIN { while ((getline line < ledger) > 0) { split(line, f, "\t"); enq[f[1]] = f[2]; fin[f[1]] = f[3]; seen[f[1]] = 1 } }
+    BEGIN { while ((getline line < ledger) > 0) { split(line, f, "\t"); enq[f[1]] = f[2]; fin[f[1]] = f[3]; dec[f[1]] = f[4]; seen[f[1]] = 1 } }
     {
       if (!($0 in seen)) { print "suite gap: " $0 " never reported"; gaps++; next }
       if (enq[$0] == 0) { print "suite gap: " $0 " reported none of its own tests — it stopped before it began"; gaps++; next }
       if (fin[$0] < enq[$0]) { print "suite gap: " $0 " stopped part way — " fin[$0] " of " enq[$0] " tests reported"; gaps++ }
+      if (dec[$0] != "" && dec[$0] != "-" && enq[$0] + 0 < dec[$0] + 0) { print "suite gap: " $0 " declares " dec[$0] " top-level tests and reported " enq[$0] " — a test registered after a top-level await never ran under --test-force-exit"; gaps++ }
     }
     END { if (gaps) { print gaps " file(s) did not report in full: the suite is NOT green"; exit 1 } }'
 }
@@ -479,6 +505,9 @@ kill_tree() {
 # fleet go. One `gate.drain` line says what it found; the marker's JSON keeps it.
 DRAIN_CAP_S="${GATES_DRAIN_CAP_S:-3600}"
 DRAIN_POLL_S="${GATES_DRAIN_POLL_S:-30}"
+# The ceiling of the hold's quiet part (steady-console phase 21, #434): past it the hold binds only
+# the plans that reach this repository. Nothing moves a clock — every console compares `now` with it.
+HOLD_MAX_S="${GATES_HOLD_MAX_S:-18000}"
 HELD=0; DRAINED=false; DRAIN_JSON=null
 console_cli() {
   if [ -n "${GATES_CONSOLE_CLI:-}" ]; then "$GATES_CONSOLE_CLI" "$@"
@@ -496,8 +525,19 @@ live_lanes() {
     });' 2>/dev/null
 }
 drain_hold() {
-  local lanes first waited=0 capped=false
-  if ! console_cli fleet hold --by gates > "$LOGDIR/drain.log" 2>&1; then
+  local lanes first waited=0 capped=false owner until repo scope args ojson ujson
+  owner="$DRAIN_OWNER"
+  [ -n "$owner" ] || { [ -z "${PE_SLUG:-}" ] || [ -z "${PE_PHASE:-}" ] || owner="$PE_SLUG:$PE_PHASE"; }
+  case "$HOLD_MAX_S" in ''|*[!0-9]*) HOLD_MAX_S=18000 ;; esac
+  until="$(node -e 'process.stdout.write(new Date(Date.now() + Number(process.argv[1]) * 1000).toISOString().replace(/\.\d+Z$/, "Z"))' "$HOLD_MAX_S" 2>/dev/null)"
+  repo="$(cd "$ROOT" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)"
+  scope=machine; [ "$DRAIN_SCOPE" -eq 0 ] || scope=repo
+  args=(--by gates)
+  [ -z "$owner" ] || args+=(--owner "$owner")
+  [ -z "$until" ] || args+=(--until "$until")
+  [ -z "$repo" ] || args+=(--repo "$repo")
+  [ "$DRAIN_SCOPE" -eq 0 ] || args+=(--scope-only)
+  if ! console_cli fleet hold "${args[@]}" > "$LOGDIR/drain.log" 2>&1; then
     echo "gate.drain refused — $(tail -n 1 "$LOGDIR/drain.log") — the run goes on undrained"
     DRAIN_JSON="{\"held\":false,\"reason\":\"hold refused\"}"
     return 0
@@ -510,11 +550,13 @@ drain_hold() {
     lanes="$(live_lanes)"
   done
   if [ "$capped" = true ]; then
-    echo "gate.drain held by=gates lanes=$first waited=${waited}s capped=true — ${lanes:-unknown} lane(s) still live after the cap; running anyway"
+    echo "gate.drain held by=gates owner=${owner:-none} until=${until:-none} scope=$scope lanes=$first waited=${waited}s capped=true — ${lanes:-unknown} lane(s) still live after the cap; running anyway"
   else
-    echo "gate.drain held by=gates lanes=$first waited=${waited}s capped=false"
+    echo "gate.drain held by=gates owner=${owner:-none} until=${until:-none} scope=$scope lanes=$first waited=${waited}s capped=false"
   fi
-  DRAIN_JSON="{\"held\":true,\"lanes_at_start\":\"$first\",\"lanes_at_run\":\"${lanes:-unknown}\",\"waited_s\":$waited,\"capped\":$capped,\"cap_s\":$DRAIN_CAP_S}"
+  ojson=null; [ -z "$owner" ] || ojson="\"$owner\""
+  ujson=null; [ -z "$until" ] || ujson="\"$until\""
+  DRAIN_JSON="{\"held\":true,\"lanes_at_start\":\"$first\",\"lanes_at_run\":\"${lanes:-unknown}\",\"waited_s\":$waited,\"capped\":$capped,\"cap_s\":$DRAIN_CAP_S,\"owner\":$ojson,\"until\":$ujson,\"scope\":\"$scope\"}"
 }
 drain_release() {
   [ "$HELD" -eq 1 ] || return 0

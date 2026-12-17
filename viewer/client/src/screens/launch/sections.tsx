@@ -20,6 +20,9 @@
 
 import { RefreshCw } from 'lucide-react';
 import { useAccountRefresh } from '@/data/accounts';
+import { usePlan } from '@/data/plans';
+import { loginEndWarning, sameLogin, standingOf } from '@shared/account-standing.js';
+import { machineRefusal } from './model/seed';
 import { apiKeyWords } from '@/lib/account-line';
 import type { AccountView } from '@/data/api';
 import { usePolicy } from '@/data/policy';
@@ -737,6 +740,12 @@ function AccountPicker() {
     ? mostHeadroom(f.accounts)
     : (f.accounts.find((a) => a.id === chosen) ??
       (chosen === 'default' ? f.accounts.find((a) => a.builtIn) : undefined));
+  // The machine login's refusal opened the form on auto (#545), and the login's end before the
+  // plan's estimate is warned (steady-console phase 27).
+  const refusal = auto ? machineRefusal(f.accounts) : null;
+  const { data: detail } = usePlan(f.context.slug);
+  const spanMs = detail?.eta?.plan?.highMs;
+  const ending = !auto && account && spanMs ? loginEndWarning(account, { now: Date.now(), spanMs }) : null;
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <SetupField
@@ -784,6 +793,16 @@ function AccountPicker() {
           </div>
         )}
       </SetupField>
+      {refusal && (
+        <p className="max-w-(--measure) text-meta text-ink-muted" data-testid="account-auto-why">
+          The machine login reads “{refusal}” — no run starts on it, so this form starts on auto.
+        </p>
+      )}
+      {ending && (
+        <p className="max-w-(--measure) text-meta text-ink" role="status" data-testid="account-login-ends">
+          {ending}
+        </p>
+      )}
       {account && <Headroom account={account} auto={auto} />}
     </div>
   );
@@ -856,18 +875,7 @@ export function accountWho(account: AccountView): string {
   return account.name ?? account.email ?? account.id;
 }
 
-/**
- * Two registrations that answer as ONE login right now (control-tower phase
- * 91's binding): the same credential fingerprint, else the same email in the
- * same organisation. The machine login and a profile signed in as the same
- * person are one account with two ids.
- */
-export function sameLogin(a: AccountView, b: AccountView): boolean {
-  if (a.credential && b.credential) return a.credential === b.credential;
-  return Boolean(a.email && b.email && a.email === b.email && (a.orgId ?? '') === (b.orgId ?? ''));
-}
-
-/** The named profile the machine login is, when it is one. */
+/** The named profile the machine login is, when it is one — `sameLogin` is the shared one rule (#547). */
 function twinOf(account: AccountView, accounts: readonly AccountView[]): AccountView | undefined {
   return account.builtIn ? accounts.find((other) => !other.builtIn && sameLogin(account, other)) : undefined;
 }
@@ -888,8 +896,24 @@ export function offeredAccounts(accounts: readonly AccountView[], chosen: string
   return accounts.filter((account) => !drop.has(account.id));
 }
 
-/** An option's words: who, and the login it answers as now when that says more. */
-export function accountOption(account: AccountView, accounts: readonly AccountView[]): string {
+/**
+ * An option's words: who, the login it answers as now when that says more, and — when it cannot
+ * simply take work — its standing's words (`Signed out`, `Not used`), the shared standing's own
+ * (steady-console phase 27, #545).
+ */
+export function accountOption(
+  account: AccountView,
+  accounts: readonly AccountView[],
+  now = Date.now(),
+): string {
+  const who = optionWho(account, accounts);
+  const standing = standingOf(account, { accounts, now });
+  // An API key already says its standing in its own words (`apiKeyWords`); only the mark is added.
+  if (apiKeyWords(account) && standing.standing !== 'not-used') return who;
+  return standing.group === 'can-take-work' ? who : `${who} — ${standing.words}`;
+}
+
+function optionWho(account: AccountView, accounts: readonly AccountView[]): string {
   const twin = twinOf(account, accounts);
   if (twin) return `${accountWho(twin)} — the machine login`;
   const who = accountWho(account);

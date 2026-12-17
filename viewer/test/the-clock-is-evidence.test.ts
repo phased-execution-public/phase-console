@@ -48,6 +48,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SKILL_DIR } from '../server/config.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 /* ------------------------------------------------------------------ *
  * Harness
@@ -1208,12 +1209,12 @@ test('WAI-11: phase-outcome.sh warns at write time about exactly the refs the co
     for (const ref of refs) {
       let stderr = '';
       try {
-        execFileSync('/bin/bash', [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'demo', '3', 'waiting-external', '--wait-minutes', '30', '--watch', ref], {
+        execFileSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'demo', '3', 'waiting-external', '--wait-minutes', '30', '--watch', ref], {
           env: { ...process.env, PE_OUTCOME_FILE: join(dir, 'outcome.json') }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
         });
       } catch (error) { stderr = String((error as { stderr?: string }).stderr ?? ''); }
       // execFileSync hides stderr on success — ask again with it folded in.
-      stderr ||= execFileSync('/bin/bash', ['-c', `"$0" demo 3 waiting-external --wait-minutes 30 --watch "$1" 2>&1 >/dev/null || true`, join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), ref], {
+      stderr ||= execFileSync(vettedBash(), ['-c', `"$0" demo 3 waiting-external --wait-minutes 30 --watch "$1" 2>&1 >/dev/null || true`, join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), ref], {
         env: { ...process.env, PE_OUTCOME_FILE: join(dir, 'outcome.json') }, encoding: 'utf8',
       });
       const warned = stderr.includes('will never be checked');

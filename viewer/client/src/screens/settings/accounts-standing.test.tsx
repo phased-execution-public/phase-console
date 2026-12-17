@@ -44,14 +44,15 @@ vi.mock('@/data/http', async (importOriginal) =>
   (await import('./test-kit')).fixtureHttp(await importOriginal(), server),
 );
 
+import { AccountsSection } from './accounts';
 import {
-  AccountsSection,
   wallClockWords,
   forecastWords,
   probeSentence,
   staleWords,
   standingWords,
-} from './accounts';
+  suspectClearsWords,
+} from './accounts-words';
 import { CreditsControl, creditWords, spendWords } from './credits';
 import { TombstonesGroup } from './tombstones';
 
@@ -152,6 +153,36 @@ const COOLING: AccountView = {
   breaker: { candidate: false, why: 'its five_hour window is walled', until: SOON },
 };
 
+/**
+ * A login that works, held for a retirement a later read contradicts — as the
+ * server really sends it: the breaker's `unusable` over the login's own `ok`,
+ * a broken meter, the retirement it demoted and when it clears by itself.
+ */
+const SUSPECT: AccountView = {
+  id: 'side',
+  kind: 'profile',
+  builtIn: false,
+  name: 'Side Max',
+  email: 'side@example.com',
+  signedIn: true,
+  authState: 'unusable',
+  loginState: 'ok',
+  meter: 'broken',
+  entitlement: {
+    state: 'suspect',
+    via: 'credential',
+    class: 'org-policy',
+    reason: 'organization policy blocks this credential',
+    at: at(-10 * MINUTE),
+    by: 'poller',
+    evidence: EVIDENCE,
+    retired: { at: at(-37 * DAY), by: 'classifier', reason: 'organization policy blocks this credential' },
+    contradicted: { at: at(-10 * MINUTE), by: 'poller', reason: 'a usage read succeeded after it' },
+    clearsAt: at(20 * MINUTE),
+  },
+  breaker: { candidate: false, why: 'suspect — a retirement a later read contradicts' },
+};
+
 /** A registration this console removed, still named by the learned store. */
 const SUPPORT: TombstoneView = {
   id: 'support',
@@ -230,17 +261,39 @@ function rowOf(id: string): HTMLElement {
   return row;
 }
 
-/** One account's row, opened in place — a list of more than one draws each folded. */
+/** Open every fold of an opened strip that is still shut — the fold heads alone. */
+const openFolds = (row: HTMLElement) => {
+  for (const head of row.querySelectorAll<HTMLElement>('[data-boxed] > h3 > button[aria-expanded="false"]'))
+    fireEvent.click(head);
+};
+
+/** One account's strip, opened in place with every fold — a list of more than one draws each folded. */
 async function open(id: string): Promise<HTMLElement> {
   const row = await waitFor(() => rowOf(id));
   const toggle = within(row).queryByRole('button', { expanded: false, name: /^Show / });
   if (toggle) fireEvent.click(toggle);
+  openFolds(row);
   return row;
 }
 
-/** The value an opened row gives beside one label: Entitlement, Rank, Credits, … */
+/** The fold each of the page's former facts is in. */
+const FOLD_OF: Readonly<Record<string, string>> = {
+  Windows: 'windows',
+  Login: 'login',
+  Entitlement: 'entitlement',
+  Rank: 'pool',
+  Credits: 'credits',
+  Identity: 'identity',
+};
+
+/** The value an opened strip gives beside one label, or the fold that holds it. */
 function fact(row: HTMLElement, label: string): HTMLElement {
-  return within(row).getByText(label, { selector: 'dt' }).nextElementSibling as HTMLElement;
+  openFolds(row);
+  const term = within(row).queryByText(label, { selector: 'dt' });
+  if (term) return term.nextElementSibling as HTMLElement;
+  const fold = row.querySelector<HTMLElement>(`[data-section="${FOLD_OF[label]}"]`);
+  if (!fold) throw new Error(`No ${label} on this account`);
+  return fold.lastElementChild as HTMLElement;
 }
 
 /** A status word drawn in `scope`, by its vocabulary — the dot and word carry the word as given. */
@@ -269,6 +322,8 @@ const writes = () => server.calls.filter((call) => call.method !== 'GET');
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
+  // The bay is an address: a test that left one open must not hand it to the next.
+  window.location.hash = '';
   server.calls = [];
   server.reads = {
     '/api/state': { prefs: {}, allowAccounts: true },
@@ -330,7 +385,7 @@ describe('each account’s standing, as its row says it', () => {
     expect(entitlement).toHaveTextContent('since 1 hour ago');
     expect(entitlement).toHaveTextContent('by classifier');
     expect(word(fact(row, 'Login'), 'auth')).toHaveAttribute('data-status', 'unusable');
-    expect(fact(row, 'Identity')).toHaveTextContent('organisation e462cb3c');
+    expect(fact(row, 'Organisation')).toHaveTextContent('e462cb3c');
     expect(fact(row, 'Rank')).toHaveTextContent(
       'Out of the rank: retired with its organisation — organization policy blocks this credential',
     );
@@ -357,25 +412,8 @@ describe('each account’s standing, as its row says it', () => {
     expect(wall).toHaveAttribute('title', absolute(SOON));
   });
 
-  it('says a suspect retirement was demoted, what it stood on, and the read that argues with it', async () => {
-    mount({
-      allowAccounts: true,
-      accounts: [
-        {
-          id: 'side',
-          kind: 'profile',
-          builtIn: false,
-          name: 'Side Max',
-          authState: 'ok',
-          entitlement: {
-            state: 'suspect',
-            via: 'credential',
-            evidence: EVIDENCE,
-            contradicted: { at: EARLIER, by: 'poller', reason: 'a usage read succeeded after it' },
-          },
-        },
-      ],
-    });
+  it('says a suspect retirement was demoted, what it stood on, the read that argues with it, when it was first set aside and when it clears', async () => {
+    mount({ allowAccounts: true, accounts: [SUSPECT] });
     // One account opens by itself.
     const entitlement = fact(await open('side'), 'Entitlement');
     expect(word(entitlement, 'entitlement')).toHaveAttribute('data-status', 'suspect');
@@ -383,8 +421,27 @@ describe('each account’s standing, as its row says it', () => {
       'Was retired on from the API · “credential refused (org policy)” · session a1b2c3d4 · phase 12 of demo',
     );
     expect(within(entitlement).getByTestId('retirement-contradicted')).toHaveTextContent(
-      'contradicted 1 hour ago by poller — a usage read succeeded after it',
+      'contradicted 10 minutes ago by poller — a usage read succeeded after it',
     );
+    // The retirement itself is weeks old: the row says so, instead of dating it by the read that demoted it.
+    expect(within(entitlement).getByTestId('retirement-origin')).toHaveTextContent(
+      'first set aside 1 month ago by classifier',
+    );
+    expect(within(entitlement).getByTestId('suspect-clears')).toHaveTextContent(
+      `Clears by itself at the first good reading after ${wallClockWords(at(20 * MINUTE), NOW)}, in 20m — or at once on a check the API takes.`,
+    );
+    // The class says what it can mean — a policy, or a subscription that could not be billed.
+    expect(within(entitlement).getByTestId('class-meaning')).toHaveTextContent(
+      'and also for a subscription it cannot bill',
+    );
+    expect(suspectClearsWords(at(-MINUTE), NOW)).toBe(
+      'Clears by itself at the next good reading — or at once on a check the API takes.',
+    );
+    expect(suspectClearsWords(undefined, NOW)).toBe(
+      'Clears by itself after half an hour of good readings — or at once on a check the API takes.',
+    );
+    // No sentence came with this kind, so none is drawn: the row never invents one.
+    expect(within(entitlement).queryByTestId('retirement-said')).toBeNull();
     // The line alone: a session that spent nothing says so, and no evidence or no retirement says nothing.
     expect(
       evidenceLine({ state: 'retired', via: 'credential', evidence: { source: 'text', matched: 'x' } }),
@@ -412,6 +469,122 @@ describe('each account’s standing, as its row says it', () => {
     expect(standingWords({ candidate: false, why: 'its five_hour window is walled', until: SOON })).toBe(
       'Out of the rank: its five_hour window is walled',
     );
+  });
+});
+
+describe('what the API said, beside the kind it returned (#455)', () => {
+  it('draws the API’s own sentence under the evidence, and the class that sentence names', async () => {
+    const unbilled: AccountView = {
+      ...RETIRED,
+      signedIn: true,
+      loginState: 'ok',
+      entitlement: {
+        state: 'retired',
+        via: 'credential',
+        class: 'billing',
+        reason: 'a one-turn check was refused: billing or credit balance needs attention',
+        at: EARLIER,
+        by: 'probe',
+        evidence: {
+          source: 'api',
+          matched: 'oauth_org_not_allowed',
+          said: 'The plan this login bills to could not be charged.',
+          session: 'a1b2c3d4-0000',
+        },
+      },
+    };
+    mount({ allowAccounts: true, accounts: [unbilled] });
+    const entitlement = fact(await open('work'), 'Entitlement');
+    expect(within(entitlement).getByTestId('retirement-evidence')).toHaveTextContent(
+      'Retired on from the API · “oauth_org_not_allowed” · session a1b2c3d4',
+    );
+    expect(within(entitlement).getByTestId('retirement-said')).toHaveTextContent(
+      'The API said: “The plan this login bills to could not be charged.”',
+    );
+    expect(within(entitlement).getByTestId('class-meaning')).toHaveTextContent(
+      'The API will not bill this credential',
+    );
+  });
+});
+
+describe('a set-aside account is offered the remedies that fit', () => {
+  /** The verbs a fact offers, in order. */
+  const verbs = (part: HTMLElement) =>
+    within(part)
+      .queryAllByRole('button')
+      .map((button) => button.textContent);
+
+  it('offers a check and a clearance for a suspect — and no sign-in, which mends nothing its login needs', async () => {
+    const cleared: AccountView = {
+      ...SUSPECT,
+      authState: 'ok',
+      meter: 'none',
+      entitlement: {
+        state: 'unknown',
+        via: 'credential',
+        at: at(0),
+        by: 'operator',
+        reason: 'cleared by operator',
+      },
+      breaker: { candidate: true, rank: 1 },
+    };
+    server.reads['POST /api/accounts/side/clear-retired'] = { account: cleared };
+    mount({ allowAccounts: true, accounts: [SUSPECT] });
+    const row = await open('side');
+    // The login is fine: the breaker's word is the whole story, so the Login fact offers no sign-in —
+    // only the sign-out a profile login signed in here always has.
+    expect(word(fact(row, 'Login'), 'auth')).toHaveAttribute('data-status', 'unusable');
+    expect(verbs(fact(row, 'Login'))).toEqual(['Sign out']);
+    expect(verbs(fact(row, 'Entitlement'))).toEqual(['Probe entitlement', 'Clear retired']);
+
+    fireEvent.click(within(row).getByRole('button', { name: 'Clear retired' }));
+    const question = await screen.findByRole('alertdialog');
+    expect(question).toHaveTextContent('Clear the retirement of Side Max?');
+    server.reads['/api/accounts'] = { allowAccounts: true, accounts: [cleared] };
+    fireEvent.click(within(question).getByRole('button', { name: 'Clear retired' }));
+    await waitFor(() => expect(sent(server, 'POST', '/api/accounts/side/clear-retired')).toEqual([{}]));
+    await waitFor(() => expect(said()).toEqual(['Side Max is unknown again.']));
+  });
+
+  it('still offers the sign-in or the new token where that IS the remedy: a refused login, a login about to end', async () => {
+    const policy: AccountView = { ...RETIRED, signedIn: true, loginState: 'ok', meter: 'broken' };
+    const deadToken: AccountView = {
+      id: 'tok',
+      kind: 'token',
+      builtIn: false,
+      name: 'Old Token',
+      authState: 'unusable',
+      meter: 'broken',
+      entitlement: {
+        state: 'retired',
+        via: 'credential',
+        class: 'auth',
+        reason: 'credential refused (invalid or expired)',
+        at: EARLIER,
+        by: 'classifier',
+      },
+    };
+    const ending: AccountView = { ...SUSPECT, id: 'late', name: 'Late Max', loginState: 'expiring' };
+    mount({ allowAccounts: true, accounts: [policy, deadToken, ending] });
+    // A policy or billing refusal: a new sign-in is not the remedy, the check and the clearance are.
+    expect(verbs(fact(await open('work'), 'Login'))).toEqual(['Sign out']);
+    expect(verbs(fact(rowOf('work'), 'Entitlement'))).toEqual(['Probe entitlement', 'Clear retired']);
+    // A dead token IS mended by a new one.
+    expect(verbs(fact(await open('tok'), 'Login'))).toEqual(['Replace token']);
+    // And a login in its last days is offered its sign-in whatever the breaker says.
+    expect(verbs(fact(await open('late'), 'Login'))).toEqual(['Sign in again', 'Sign out']);
+  });
+
+  it('says a check is running and holds the button, so the seconds it takes are not a second session', async () => {
+    mount({ allowAccounts: true, accounts: [{ ...SUSPECT, checking: true }] });
+    const entitlement = fact(await open('side'), 'Entitlement');
+    expect(within(entitlement).getByTestId('check-running')).toHaveTextContent(
+      'A check is asking the API now. Its answer lands here in a few seconds.',
+    );
+    const held = within(entitlement).getByRole('button', { name: 'Probing…' });
+    expect(held).toBeDisabled();
+    fireEvent.click(held);
+    expect(writes()).toEqual([]);
   });
 });
 
@@ -453,17 +626,25 @@ describe('Probe entitlement', () => {
     mount();
     for (const id of IDS) await open(id);
     const machine = rowOf('default');
-    fireEvent.click(within(machine).getByRole('button', { name: 'Probe entitlement' }));
+    const checks = () => within(fact(machine, 'Entitlement'));
+    fireEvent.click(checks().getByRole('button', { name: 'Probe entitlement' }));
     await waitFor(() =>
       expect(sent(server, 'POST', '/api/accounts/default/probe-entitlement')).toEqual([{}]),
     );
-    const held = within(machine).getByRole('button', { name: 'Probing…' });
-    expect(held).toBeDisabled();
-    fireEvent.click(held);
+    // Every button that would check this account is held, the strip's door included: one check.
+    await waitFor(() =>
+      expect(within(machine).queryByRole('button', { name: 'Probe entitlement' })).toBeNull(),
+    );
+    for (const held of within(machine).getAllByRole('button', { name: 'Probing…' })) {
+      expect(held).toBeDisabled();
+      fireEvent.click(held);
+    }
     expect(sent(server, 'POST', '/api/accounts/default/probe-entitlement')).toHaveLength(1);
     // Another account’s check is not held by this one.
     for (const id of ['work', 'spare']) {
-      expect(within(rowOf(id)).getByRole('button', { name: 'Probe entitlement' })).toBeEnabled();
+      expect(
+        within(fact(rowOf(id), 'Entitlement')).getByRole('button', { name: 'Probe entitlement' }),
+      ).toBeEnabled();
     }
 
     const answered: AccountView = {
@@ -487,12 +668,21 @@ describe('Probe entitlement', () => {
         moved: { from: 'entitled', to: 'retired' },
       });
     });
-    await waitFor(() => expect(within(machine).queryByRole('button', { name: 'Probing…' })).toBeNull());
-    const check = within(machine).getByTestId('last-check');
+    // Retired now, so its strip moved to Set aside — drawn anew there, and still open where it was.
+    await waitFor(() => expect(rowOf('default').dataset.standing).toBe('retired'));
+    expect(rowOf('default').closest('[data-account-group]')).toHaveAttribute(
+      'data-account-group',
+      'set-aside',
+    );
+    expect(within(rowOf('default')).queryByRole('button', { name: 'Probing…' })).toBeNull();
+    const check = within(rowOf('default')).getByTestId('last-check');
     expect(word(check, 'probe')).toHaveAttribute('data-status', 'fail');
     expect(check).toHaveTextContent('4 checks in all');
     expect(check).toHaveTextContent('the check was refused');
-    expect(word(fact(machine, 'Entitlement'), 'entitlement')).toHaveAttribute('data-status', 'retired');
+    expect(word(fact(rowOf('default'), 'Entitlement'), 'entitlement')).toHaveAttribute(
+      'data-status',
+      'retired',
+    );
     // And the toast says what the check found, and that it moved the breaker.
     await waitFor(() => expect(said()).toHaveLength(1));
     expect(said()[0]).toMatch(/^Checked me@example\.com: it was refused\. /);
@@ -509,9 +699,10 @@ describe('Probe entitlement', () => {
     );
     mount();
     const row = await open('spare');
-    fireEvent.click(within(row).getByRole('button', { name: 'Probe entitlement' }));
+    const checks = () => within(fact(row, 'Entitlement'));
+    fireEvent.click(checks().getByRole('button', { name: 'Probe entitlement' }));
     await waitFor(() => expect(said()).toEqual([refusal]));
-    expect(within(row).getByRole('button', { name: 'Probe entitlement' })).toBeEnabled();
+    expect(checks().getByRole('button', { name: 'Probe entitlement' })).toBeEnabled();
     expect(sent(server, 'POST', '/api/accounts/spare/probe-entitlement')).toEqual([{}]);
   });
 });
@@ -565,7 +756,13 @@ describe('without --allow-accounts', () => {
     mount({ ...STATE, allowAccounts: false, accounts: [{ ...MACHINE, credits: OFF }, RETIRED, COOLING] });
     for (const id of IDS) await open(id);
     const probes = screen.getAllByRole('button', { name: 'Probe entitlement' });
-    expect(probes).toHaveLength(3);
+    // Each account’s Entitlement fold, and the door of the two strips whose remedy is the check.
+    for (const id of IDS) {
+      expect(
+        within(fact(rowOf(id), 'Entitlement')).getByRole('button', { name: 'Probe entitlement' }),
+      ).toBeDisabled();
+    }
+    expect(probes).toHaveLength(5);
     for (const probe of probes) {
       expect(probe).toBeDisabled();
       expect(probe).toHaveAttribute('title', 'Start the console with --allow-accounts to change an account.');
@@ -622,7 +819,10 @@ describe('credits', () => {
         'The fullest 5-hour window is admin@example.com’s, at 100 %, and credits carry it.',
       ),
     );
-    expect(rowOf('default')).toHaveTextContent('5-hour on credit');
+    expect(
+      within(rowOf('default')).getByRole('meter', { name: 'admin@example.com: 5-hour window' }),
+    ).toHaveAttribute('aria-valuetext', 'on credit');
+    expect(rowOf('default')).not.toHaveTextContent('100 %');
     const row = await open('default');
     const meter = within(row).getByRole('meter', { name: 'admin@example.com: 5-hour window' });
     expect(meter).toHaveAttribute('aria-valuetext', 'on credit');
@@ -809,7 +1009,8 @@ describe('the windows and the login, as the row reads them (control-tower phase 
     expect(five).toHaveTextContent('reset due');
     expect(five).toHaveTextContent('reset since this read');
     const week = row.querySelector('[data-window="seven_day"]');
-    expect(week).toHaveTextContent('resets in 96h');
+    // Past a day out, a reset is said as its day and time rather than a countdown.
+    expect(week).toHaveTextContent(/resets \w{3} \d{2}:\d{2}/);
     expect(week).not.toHaveTextContent('stale');
     expect(week).not.toHaveTextContent('reset since this read');
     const windows = fact(row, 'Windows');
@@ -868,13 +1069,19 @@ describe('Removed, still remembered', () => {
 
   it('sits under the accounts in the section, and is not drawn when nothing was removed', async () => {
     const view = mount();
+    fireEvent.click(await screen.findByRole('tab', { name: /^Removed/ }));
     const group = await screen.findByRole('region', { name: 'Removed, still remembered' });
     expect(group.querySelector('[data-tombstone="support"]')).toHaveTextContent('Support Max');
     view.unmount();
 
-    // An empty list, or a server older than tombstones, draws no group at all.
+    // An empty list, or a server older than tombstones, draws no group at all — the bay says so.
+    window.location.hash = '';
     mount({ allowAccounts: true, accounts: [MACHINE] });
     await open('default');
+    fireEvent.click(screen.getByRole('tab', { name: /^Removed/ }));
+    await waitFor(() =>
+      expect(screen.getByText('Nothing has been removed from this console.')).toBeVisible(),
+    );
     expect(screen.queryByRole('region', { name: 'Removed, still remembered' })).toBeNull();
     const empty = renderWithClient(<TombstonesGroup rows={[]} />);
     expect(empty.container).toBeEmptyDOMElement();

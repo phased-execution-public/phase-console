@@ -72,6 +72,10 @@ function fingerprint(dirs: string[]): string {
  * name is an event of its own. A name that ends in `.md` is a document's own
  * name, never a scratch one — a plan may be called `release.draft.md`.
  */
+function isDirectory(path: string): boolean {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
 export function isWatchNoise(name: string): boolean {
   if (/(^|\/)\.(?!locks)|~$|\.swp$|\.tmp$/.test(name)) return true;
   return /\.(?:tmp|draft)\.[^/]+$/.test(name) && !name.endsWith('.md');
@@ -88,6 +92,14 @@ export class DocsWatcher {
   private timer: NodeJS.Timeout | null = null;
 
   private dirs: string[] = [];
+  /**
+   * The directories named at start that did not exist yet (steady-console
+   * phase 7, #556): a console opened on a fresh docs root, before the first
+   * handoff was written, never read `docs/handoffs/` until a restart. Such a
+   * directory is PENDING — not degraded, not counted in `expected` — and the
+   * heartbeat arms it the moment it appears.
+   */
+  private absent: string[] = [];
   private heartbeat: NodeJS.Timeout | null = null;
   private rearm: NodeJS.Timeout | null = null;
   private rearmDelay = REARM_MIN_MS;
@@ -106,18 +118,21 @@ export class DocsWatcher {
     return this.dirs.length > 0 && this.watchers.length === this.dirs.length;
   }
 
-  status(): { healthy: boolean; watching: number; expected: number; failures: number } {
+  status(): { healthy: boolean; watching: number; expected: number; failures: number; pending: number } {
     return {
       healthy: this.healthy(),
       watching: this.watchers.length,
       expected: this.dirs.length,
       failures: this.failures,
+      pending: this.absent.length,
     };
   }
 
   start(dirs: (string | undefined)[]): void {
     this.stop();
-    this.dirs = dirs.filter((d): d is string => Boolean(d));
+    const named = dirs.filter((d): d is string => Boolean(d));
+    this.dirs = named.filter(isDirectory);
+    this.absent = named.filter((dir) => !isDirectory(dir));
     this.arm();
     this.mark = fingerprint(this.dirs);
     this.heartbeat = setInterval(() => this.check(), HEARTBEAT_MS);
@@ -193,6 +208,7 @@ export class DocsWatcher {
    * the watch is delivering nothing and has to be rebuilt.
    */
   private check(): void {
+    if (this.armAppeared()) return;
     if (!this.dirs.length) return;
     const now = fingerprint(this.dirs);
     const moved = now !== this.mark;
@@ -206,6 +222,25 @@ export class DocsWatcher {
       this.flushFromDisk();
     }
     this.sawEvent = false;
+  }
+
+  /**
+   * Arm every pending directory that exists now (#556), say so, and read the
+   * tree again — whatever was written into it before the watch began is news
+   * nobody delivered. The mark is taken afresh, so the next beat does not read
+   * the new directory's arrival as a deaf watch.
+   */
+  private armAppeared(): boolean {
+    const appeared = this.absent.filter(isDirectory);
+    if (!appeared.length) return false;
+    this.absent = this.absent.filter((dir) => !appeared.includes(dir));
+    this.dirs.push(...appeared);
+    this.arm();
+    for (const dir of appeared) log.info('watcher.armed', { dir });
+    this.mark = fingerprint(this.dirs);
+    this.sawEvent = false;
+    this.flushFromDisk();
+    return true;
   }
 
   /** Force a full re-read: we know something changed but not what. */
@@ -232,6 +267,7 @@ export class DocsWatcher {
   stop(): void {
     this.closeWatchers();
     this.dirs = [];
+    this.absent = [];
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
     if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
     if (this.rearm) { clearTimeout(this.rearm); this.rearm = null; }

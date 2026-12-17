@@ -19,6 +19,7 @@ import type {
   DebugRuns,
   DebugSource,
   DoctorReport,
+  PrunedTrees,
   RetentionReport,
 } from '@shared/wire/debug.js';
 
@@ -37,6 +38,8 @@ export type {
   DoctorRow,
   MetricFamily,
   MetricSample,
+  KeptTree,
+  PrunedTrees,
   RetentionAction,
   RetentionReport,
   RetentionSinkReport,
@@ -107,6 +110,12 @@ export const debugApi = {
   debugRuns: (slug: string) => request<DebugRuns>(`/api/debug/runs${query({ slug })}`),
   debugBundle: (params: { slug?: string } = {}) => request<DebugBundle>(`/api/debug/bundle${query(params)}`),
   debugRetention: () => request<RetentionReport>('/api/debug/retention'),
+  /**
+   * The Prune press of the Your-turn item that lists the kept finished run trees (steady-console
+   * phase 7, N-61). The inbox hands the endpoint to `inboxAct`; this is the same call, spelled once
+   * where a caller under `data/` can be found, and it answers what was removed and what was held.
+   */
+  pruneKeptTrees: () => post<PrunedTrees>('/api/retention/prune-trees', {}),
   doctor: () => request<DoctorReport>('/api/doctor'),
   debugLevel: () => request<DebugLevelState>('/api/debug/level'),
   /**

@@ -585,6 +585,12 @@ export const RUNGS_BY_SITUATION = Object.freeze({
       true,
     ),
   ]),
+  /*
+   * The login the run is bound to changed identity (steady-console phase 5,
+   * N-1): no rung. Every vehicle would resume the run on somebody else's login,
+   * which is how the hub's P14 halted 151 times; the halt's own errand asks.
+   */
+  'identity-changed': Object.freeze([]),
   'never-started': Object.freeze([
     R(
       'reboard-fresh',
@@ -696,6 +702,8 @@ export function rungKey(situation, rung) {
  * @property {RungCause} [cause]
  * @property {{ at: string, by: string }} [forgiven]
  * @property {string} [by]  `operator` — a person's press, in the PERSON slot (`PERSON_SLOT_BY`).
+ * @property {string} [haltKind]  On a `withdrawn` record: the run-level halt kind that withdrew it
+ *   (steady-console phase 5, N-34) — what makes a streak of withdrawals count.
  */
 
 /**
@@ -759,14 +767,18 @@ export const MAX_RUNG_INTERRUPTIONS = 2;
  *     session's first turn. It says nothing about the remedy, so it does not
  *     consume the same-rung-once rule or the rung caps (`countedRungs`) —
  *     bounded by `MAX_ENV_RETRIES_PER_RUNG`;
- *   - `never-ran` — the lane never spawned (`withdrawn`).
+ *   - `never-ran` — the lane never spawned (`withdrawn`);
+ *   - `guard` — a guard refused the vehicle before anything ran: the phase's
+ *     own session is live, its lock is leased, the runner or a recovery is
+ *     busy (steady-console phase 5, #514). Settled `withdrawn`, it counts for
+ *     nothing and joins no streak — a refusal is not a remedy that was tried.
  *
  * A rung the outage defeated used to be recorded TRIED for the life of the
  * phase, so the one `resource-wall:auth` rung was gone before anyone had
  * signed back in, and the errand it left survived the fix.
  */
 export const RUNG_FAILURE_CAUSES = Object.freeze(
-  /** @type {const} */ (['merit', 'environment', 'never-ran']),
+  /** @type {const} */ (['merit', 'environment', 'never-ran', 'guard']),
 );
 
 /** @typedef {(typeof RUNG_FAILURE_CAUSES)[number]} RungCause */
@@ -802,8 +814,15 @@ export function endedOnEnvironment(ending) {
  * record of this rung that ran does): from that point every record of the
  * streak counts, so the numeric caps see the spend that the loop really made.
  *
+ * A `withdrawn` record that a run-level halt withdrew (stamped `haltKind`,
+ * steady-console phase 5, N-34) joins a streak per rung key AND halt kind,
+ * exactly as `interrupted` does: `MAX_RUNG_INTERRUPTIONS` in a row and every
+ * record of the streak counts. The hub's loop climbed one `reboard-fresh` 151
+ * times under one halt, each withdrawn and free, its counter reading 124 of 3.
+ *
  * A record counts for nothing, and touches no interruption streak, when it
- * is `withdrawn` (nothing happened), when it is `forgiven`
+ * is `withdrawn` with no halt behind it (nothing happened), or withdrawn by a
+ * guard (`cause: 'guard'`, #514), when it is `forgiven`
  * (an operator's Retry, or an accounts change, re-armed it), when it sits in
  * the person slot (`by: PERSON_SLOT_BY` — a press, not a remedy the machine
  * chose), and an
@@ -816,6 +835,37 @@ export function endedOnEnvironment(ending) {
  * @returns {RungRecordLike[]}
  */
 /**
+ * The vehicles whose turn is NOT a session the runner boards — a park, a
+ * clock, a card, a script, a budget. A rung of one of these has its turn with
+ * no attempt at all, so "no attempt began after it opened" is no evidence that
+ * it never got one; only a record still `pending` is (#16's rule, kept for them).
+ */
+export const SESSIONLESS_RUNG_VEHICLES = Object.freeze(
+  /** @type {const} */ ([
+    'plan-repair-script',
+    'raise-budget',
+    'wait-window',
+    'poll-park',
+    'timed-park',
+    'watch-clock',
+    'wait-heal',
+    'mcp-continue',
+    'widen-rule',
+  ]),
+);
+
+/** The words a withdrawn rung settles with, on both doors (steady-console phase 3, #553). */
+export const RUNG_WITHDRAWN_NOTE = 'the lane never spawned — no attempt began after the rung opened';
+
+/**
+ * The note on a rung whose boarding an orphaned `index.lock` stopped before any
+ * session began (steady-console phase 45, #682): settled `interrupted`, never
+ * `failed` over "the record reads running" — the remedy was not tried.
+ */
+export const TREE_LOCKED_RUNG_NOTE =
+  'an index.lock stopped the boarding before a session started — the rung was not tried';
+
+/**
  * Was this rung's lane never spawned at all?
  *
  * The one rule both settlement doors read (`runner-base.ts`'s
@@ -823,21 +873,29 @@ export function endedOnEnvironment(ending) {
  * be the one that finds the record — and a second copy of the rule would be a
  * second policy, which is how the doors would come to disagree.
  *
- * The evidence is exactly what #16 pointed at: the record still reads
- * `pending` — it never moved — AND it carries no attempt that began after the
- * rung was opened. An `attemptStartedAt` from before the rung belongs to an
- * earlier lane and says nothing about this one. That is the difference between
- * "this remedy was tried and did not work" and "this remedy never got a turn",
- * and the ladder has to be able to tell them apart or it spends a phase's whole
- * table on boardings that never happened.
+ * The evidence is the ATTEMPT, not the record's word (steady-console phase 3,
+ * #553): no attempt began after the rung was opened — an `attemptStartedAt`
+ * from before it belongs to an earlier lane and says nothing about this one —
+ * whatever the record reads afterwards. #16 asked it for `pending`; #553 met
+ * the same never-run rung over a record reading `gated` (a console restart
+ * withdrew the queue it waited in, and the boot's gate read died), scored
+ * `failed` on merit with `costUsd: 0`. That is the difference between "this
+ * remedy was tried and did not work" and "this remedy never got a turn", and
+ * the ladder has to tell them apart or it spends a phase's whole table on
+ * boardings that never happened. A rung whose vehicle boards no session
+ * (`SESSIONLESS_RUNG_VEHICLES`) keeps #16's rule: void only over `pending`.
  *
  * @param {{status?: string, attemptStartedAt?: string}|undefined|null} record
- * @param {{at: string}} rung
+ * @param {{at: string, rung?: string}} rung
  * @returns {boolean}
  */
 export function rungWasWithdrawn(record, rung) {
-  if (!record || record.status !== 'pending') return false;
-  return !record.attemptStartedAt || record.attemptStartedAt <= rung.at;
+  if (!record) return false;
+  const noAttempt = !record.attemptStartedAt || record.attemptStartedAt <= rung.at;
+  if (rung.rung && /** @type {readonly string[]} */ (SESSIONLESS_RUNG_VEHICLES).includes(rung.rung)) {
+    return record.status === 'pending' && noAttempt;
+  }
+  return noAttempt;
 }
 
 /**
@@ -862,6 +920,8 @@ export function countedRungs(history) {
   const streaks = new Map();
   /** @type {Map<string, RungRecordLike[]>} */
   const weather = new Map();
+  /** @type {Map<string, RungRecordLike[]>} */
+  const withdrawals = new Map();
   /** @type {Set<RungRecordLike>} */
   const counted = new Set();
   for (const record of history) {
@@ -872,7 +932,20 @@ export function countedRungs(history) {
     // A forgiven one is the same, by a person's (or the accounts') word — and
     // so is a person's own press (the person slot): the machine's budget is
     // not spent by what somebody else chose to do.
-    if (record.outcome === 'withdrawn' || record.forgiven || record.by === PERSON_SLOT_BY) continue;
+    if (record.forgiven || record.by === PERSON_SLOT_BY) continue;
+    // …unless a run-level halt withdrew it, again and again (N-34): then the
+    // withdrawals are a streak of their own, per rung key and halt kind, and
+    // the streak counts like an interruption streak. A guard's refusal never
+    // does (#514): nothing ran, and nothing was going to.
+    if (record.outcome === 'withdrawn') {
+      if (!record.haltKind || record.cause === 'guard') continue;
+      const held = `${key}\u0000${record.haltKind}`;
+      const streak = withdrawals.get(held) ?? [];
+      streak.push(record);
+      withdrawals.set(held, streak);
+      if (streak.length >= MAX_RUNG_INTERRUPTIONS) for (const cut of streak) counted.add(cut);
+      continue;
+    }
     // The machine's doing, not the remedy's: held aside, and counted only once
     // the rung has met the environment `MAX_ENV_RETRIES_PER_RUNG` times here.
     if (record.cause === 'environment') {
@@ -885,6 +958,9 @@ export function countedRungs(history) {
     if (record.outcome !== 'interrupted') {
       counted.add(record);
       streaks.delete(key);
+      // A record of this rung that RAN ends its withdrawal streaks too.
+      for (const held of [...withdrawals.keys()])
+        if (held.startsWith(`${key}\u0000`)) withdrawals.delete(held);
       continue;
     }
     const streak = streaks.get(key) ?? [];

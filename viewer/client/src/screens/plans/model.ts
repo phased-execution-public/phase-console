@@ -132,6 +132,31 @@ const stamp = (iso: string | null | undefined): number => {
   return Number.isFinite(ms) ? ms : 0;
 };
 
+/** One plan this console hides, as the toolbar's *N hidden* list names it. */
+export interface HiddenPlan {
+  slug: string;
+  title: string;
+}
+
+/**
+ * `GET /api/plans?hidden=1` split in two (steady-console phase 7, N-33, #611):
+ * the plans the list draws, and the ones this console hides — each marked
+ * `hidden: true` by the server — by slug and name, in the server's order.
+ * The page never filters on its own idea of "hidden": the mark is the server's.
+ */
+export function splitHidden(summaries: readonly PlanSummaryFull[]): {
+  shown: PlanSummaryFull[];
+  hidden: HiddenPlan[];
+} {
+  const shown: PlanSummaryFull[] = [];
+  const hidden: HiddenPlan[] = [];
+  for (const summary of summaries) {
+    if (summary.hidden) hidden.push({ slug: summary.slug, title: summary.title || summary.slug });
+    else shown.push(summary);
+  }
+  return { shown, hidden };
+}
+
 /**
  * Build the list.
  *

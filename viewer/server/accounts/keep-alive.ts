@@ -55,6 +55,13 @@ export const SETUP_TOKEN_LIFETIME_MS = 365 * 24 * 3_600_000;
 /** How long before a setup-token's year is up its account reads `expiring` and a person is told. */
 export const SETUP_TOKEN_WARN_MS = 14 * 24 * 3_600_000;
 
+/**
+ * How long before a LOGIN's own end its account reads `expiring` and a person
+ * is told — owned by `shared/ops-vocab.js` since steady-console phase 27, where
+ * the account's `login-ending` standing reads the same number.
+ */
+export { LOGIN_END_WARN_MS } from '../../shared/ops-vocab.js';
+
 /** What one renewal did. */
 export type RenewalOutcome = 'renewed' | 'not-due' | 'failed' | 'no-login';
 
@@ -180,5 +187,6 @@ export function loginFix(kind: AccountKind, configDir: string | null, name: stri
  * for a renewal nobody was there to make.
  */
 export const UNATTENDED_OFFER = 'For runs left alone for days, add a long-lived token for this login: run '
-  + '`claude setup-token`, sign in as the same person, and paste the token under Add account ▸ Token. '
+  + '`claude setup-token`, sign in as the same person, and paste the token under '
+  + 'Settings ▸ Accounts ▸ Add an account ▸ Paste a setup token. '
   + 'It lasts a year and never needs renewing between sessions.';

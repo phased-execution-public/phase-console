@@ -31,7 +31,13 @@
  */
 
 import { useEffect, useId, useState } from 'react';
-import { SCHEDULING_POLICIES, SCHEDULING_POLICY_LABELS } from '@shared/orchestration-model.js';
+import {
+  CAPACITY_PAUSES,
+  CAPACITY_PAUSE_LABELS,
+  DEFAULT_CAPACITY_PAUSE,
+  SCHEDULING_POLICIES,
+  SCHEDULING_POLICY_LABELS,
+} from '@shared/orchestration-model.js';
 import type { QueueLoad, QueueView } from '@/data/api';
 import { useConsoleState } from '@/data/console';
 import { usePlans } from '@/data/plans';
@@ -71,7 +77,7 @@ export function loadGuardWords(load: QueueLoad): string {
   if (load.holding) {
     const why =
       load.cause === 'cpu' && typeof load.busy === 'number' && typeof load.busyLimit === 'number'
-        ? `the CPU is ${pct(load.busy)} busy over the last 30 s, at or over ${pct(load.busyLimit)}; the 5-minute load is ${load.avg5}`
+        ? `${typeof load.own === 'number' ? `this console’s own work is ${pct(load.own)} of the machine, ` : ''}the CPU is ${pct(load.busy)} busy over the last 30 s, at or over ${pct(load.busyLimit)}; the 5-minute load is ${load.avg5}`
         : `the 5-minute load is ${load.avg5}, over ${load.threshold} (${load.factor} times ${plural(load.cores, 'core')}${limit ? ', times 2' : ''})`;
     return `Holding new work now: ${why}. Live lanes carry on.`;
   }
@@ -79,7 +85,13 @@ export function loadGuardWords(load: QueueLoad): string {
     typeof load.busy === 'number'
       ? `CPU ${pct(load.busy)} over the last 30 s, 5-minute load ${load.avg5}`
       : `The 5-minute load is ${load.avg5}`;
-  return `${now}; new work waits at ${limit}${ceiling}.`;
+  const own =
+    typeof load.own === 'number'
+      ? load.foreign
+        ? ` The machine is over its line, but this console’s own work is ${pct(load.own)} of it: the load is not its own, so nothing is held.`
+        : ` This console’s own work is ${pct(load.own)} of the machine.`
+      : '';
+  return `${now}; new work waits at ${limit}${ceiling}.${own}`;
 }
 
 const LINK =
@@ -164,7 +176,10 @@ export function QueueGroup() {
             <p className="text-meta text-ink-muted">This console does not say how its queue is ordered.</p>
           )}
           {view.load ? (
-            <LoadRow load={view.load} pending={pending} off={off} why={why} send={send} />
+            <>
+              <LoadRow load={view.load} pending={pending} off={off} why={why} send={send} />
+              <CapacityPauseRow load={view.load} pending={pending} off={off} why={why} send={send} />
+            </>
           ) : (
             <p className="text-meta text-ink-muted">This console does not report a load guard.</p>
           )}
@@ -353,6 +368,53 @@ function GiveOwn({
         Give the plan its own policy
       </Button>
     </div>
+  );
+}
+
+/** What a capacity-pause word is called, and what it does as a sentence. */
+function capacityWords(word: string): { name: string; explanation: string | null } {
+  const label = (CAPACITY_PAUSE_LABELS as Readonly<Record<string, string>>)[word];
+  if (!label) return { name: word, explanation: null };
+  const [name = word, ...rest] = label.split(' — ');
+  const said = rest.join(' — ').trim();
+  return { name: name.trim(), explanation: said ? `${said.charAt(0).toUpperCase()}${said.slice(1)}.` : null };
+}
+
+/**
+ * What the supervisor does about load this console did not make (steady-console
+ * phase 21, N-11): the guard counts only this console's own trees, so a person's
+ * e2e run holds no lane; this word says whether the supervisor may still suggest
+ * a hold for it (one suggestion per stretch of such load), or never.
+ */
+function CapacityPauseRow({ load, pending, off, why, send }: RowProps & { load: QueueLoad }) {
+  const word =
+    typeof pending?.capacityPause === 'string'
+      ? pending.capacityPause
+      : (load.capacityPause ?? DEFAULT_CAPACITY_PAUSE);
+  return (
+    <SettingRow
+      pref="capacityPause"
+      label="Load this console did not make"
+      hint={`${capacityWords(word).explanation ?? ''} The load guard above still holds this console’s own work.`.trim()}
+    >
+      {({ id, describedBy }) => (
+        <NativeSelect
+          id={id}
+          aria-describedby={describedBy}
+          className="w-full sm:w-auto sm:max-w-72"
+          value={word}
+          disabled={off}
+          {...(why ? { title: why } : {})}
+          onChange={(event) => void send({ capacityPause: event.target.value as 'suggest' | 'never' })}
+        >
+          {CAPACITY_PAUSES.map((one) => (
+            <option key={one} value={one}>
+              {capacityWords(one).name}
+            </option>
+          ))}
+        </NativeSelect>
+      )}
+    </SettingRow>
   );
 }
 

@@ -2,7 +2,10 @@
  * Settings II's control ledger (quiet-console phase 22, exit criterion 1): every
  * control 6.2's five sections carried — Notifications, Accounts, Owner keys,
  * Reach, Grants — exists in 7.0, by the name a person meets it under, and at
- * most ONE press deep (a fold opened, a row opened, a dialog raised). The left
+ * most ONE press deep (a fold opened, a row opened, a dialog raised). Accounts
+ * has its own shape since 9.1 (steady-console phase 28, the owner's signed
+ * design): a strip, then one of its folds — or a bay, then a row in it — so
+ * its rows are reached in at most TWO presses, design.md §1's own law. The left
  * column is 6.2's control as its card spelled it; the right is 7.0's role and
  * accessible name. A control that goes, is renamed past recognition or moves a
  * press deeper fails its row by name, with every control its stage did draw.
@@ -17,7 +20,9 @@
  * column (quiet-console phase 26, exit criterion 3): what this machine holds
  * on Accounts — every credential asked again, or one, and the plans that name
  * it — and This instance's machine profile, each field's line to copy, beside
- * what the console keeps.
+ * what the console keeps. `(9.1)` rows are the strip page's own: the bays, the
+ * groups, the sheet the three ways to add sit behind, *Sign out*, *Not used
+ * here* and (Pro) the pool drawn as a line.
  *
  * Three 6.2 controls became one control or a fact, by ruling: the usage-alerts
  * switch on Accounts is the `notify.limits` kind in Notifications (Accounts
@@ -177,6 +182,18 @@ const WORK: AccountView = {
   entitlement: { state: 'unknown', via: 'none' },
 };
 
+/**
+ * A second NAMED registration of work's login (steady-console phase 27, #547): the duplicate banner
+ * stands for two named registrations of one login — the machine login and a profile are one account.
+ */
+const WORK_AGAIN: AccountView = {
+  ...WORK,
+  id: 'work-2',
+  name: 'work again',
+  signedIn: true,
+  authState: 'ok',
+};
+
 /** A token account its organisation retired, still using credits: Clear retired and Stop using credits. */
 const SPARE: AccountView = {
   id: 'spare',
@@ -214,7 +231,9 @@ function accounts({ lapsed = false } = {}) {
   const expired = { authState: 'expired' } as const;
   server.reads['/api/accounts'] = {
     allowAccounts: true,
-    accounts: lapsed ? [{ ...MACHINE, ...expired }, WORK, { ...SPARE, ...expired }] : [MACHINE, WORK, SPARE],
+    accounts: lapsed
+      ? [{ ...MACHINE, ...expired }, WORK, WORK_AGAIN, { ...SPARE, ...expired }]
+      : [MACHINE, WORK, WORK_AGAIN, SPARE],
     tombstones: [
       {
         id: 'account-1a2b',
@@ -418,7 +437,27 @@ function instance() {
  * The ledger
  * ------------------------------------------------------------------ */
 
-type Role = 'button' | 'checkbox' | 'textbox' | 'combobox' | 'link' | 'group' | 'meter' | 'list' | 'dialog';
+type Role =
+  | 'button'
+  | 'checkbox'
+  | 'textbox'
+  | 'combobox'
+  | 'link'
+  | 'group'
+  | 'meter'
+  | 'list'
+  | 'dialog'
+  | 'tab'
+  | 'heading';
+
+/** A press on the way to a control: what is pressed, by role and name. */
+interface Press {
+  role: Role;
+  name: string | RegExp;
+}
+
+/** An account's fold, by its name — the head reads the name, then its summary. */
+const fold = (name: string): Press => ({ role: 'button', name: new RegExp(`^${name}`) });
 
 /** A control by its role and accessible name — or, for a field ARIA gives no role (a time, a password), by its label. */
 type Control = { was: string } & ({ role: Role; name: string | RegExp } | { label: string });
@@ -430,8 +469,12 @@ interface Stage {
   ui: () => ReactElement;
   /** What the stage waits for before it reads a control: something only its LOADED body draws. */
   ready: { role: Role; name: string | RegExp };
-  /** The ONE press that reaches `controls`, when they are a fold, a row or a dialog deep. */
-  press?: { role: Role; name: string | RegExp };
+  /**
+   * The press — or, on Accounts, the presses in order — that reaches
+   * `controls`: a fold, a row, a bay or a dialog. No control is more than two
+   * presses deep, though one stage may open several folds of one strip.
+   */
+  press?: Press | readonly Press[];
   /** …or the one choice: a picker set to a value. */
   pick?: { name: string; value: string };
   controls: Control[];
@@ -522,7 +565,7 @@ const LEDGER: Stage[] = [
     ready: { role: 'button', name: 'Refresh every account' },
     controls: [
       { was: 'Limits: Refresh all', role: 'button', name: 'Refresh every account' },
-      { was: 'Limits: the duplicate banner’s remove', role: 'button', name: 'Remove work' },
+      { was: 'Limits: the duplicate banner’s remove', role: 'button', name: 'Remove work again' },
       { was: 'Limits: an account’s Refresh', role: 'button', name: 'Refresh' },
       { was: 'Limits: an account opened in place', role: 'button', name: 'Show details of me@example.com' },
       {
@@ -530,6 +573,21 @@ const LEDGER: Stage[] = [
         role: 'link',
         name: 'Turn usage alerts off in Notifications',
       },
+      { was: '(9.1) the sheet the three ways to add sit behind', role: 'button', name: 'Add an account' },
+      { was: '(9.1) the accounts bay', role: 'tab', name: /^Accounts/ },
+      { was: '(9.1) the bay of what was removed', role: 'tab', name: /^Removed/ },
+      { was: '(9.1) the bay of this machine’s credentials', role: 'tab', name: 'Machine credentials' },
+      { was: '(9.1) what needs a person, on top', role: 'heading', name: /^Needs you/ },
+      { was: '(9.1) what can take a session', role: 'heading', name: /^Can take work/ },
+    ],
+  },
+  {
+    stage: 'Accounts, Add an account pressed',
+    serve: accounts,
+    ui: () => <AccountsSection />,
+    ready: { role: 'button', name: 'Add an account' },
+    press: { role: 'button', name: 'Add an account' },
+    controls: [
       {
         was: 'Registry: Sign another account in (its name)',
         role: 'textbox',
@@ -544,7 +602,12 @@ const LEDGER: Stage[] = [
     serve: accounts,
     ui: () => <AccountsSection />,
     ready: { role: 'button', name: 'Refresh every account' },
-    press: { role: 'button', name: 'Show details of me@example.com' },
+    press: [
+      { role: 'button', name: 'Show details of me@example.com' },
+      fold('Entitlement'),
+      fold('Credits'),
+      fold('Identity'),
+    ],
     controls: [
       { was: 'Limits: the meter per window', role: 'meter', name: 'me@example.com: 5-hour window' },
       { was: 'Limits: the weekly meter', role: 'meter', name: 'me@example.com: weekly, all models' },
@@ -555,6 +618,7 @@ const LEDGER: Stage[] = [
         name: 'Use credits past plan limits',
       },
       { was: 'Registry: Rename', role: 'button', name: 'Rename' },
+      { was: '(9.1) not used here', role: 'button', name: 'Not used here' },
     ],
   },
   {
@@ -562,18 +626,26 @@ const LEDGER: Stage[] = [
     serve: accounts,
     ui: () => <AccountsSection />,
     ready: { role: 'button', name: 'Refresh every account' },
-    press: { role: 'button', name: 'Show details of work' },
+    press: [{ role: 'button', name: 'Show details of work' }, fold('Login'), fold('Identity')],
     controls: [
       { was: 'Registry: Sign in (a profile)', role: 'button', name: 'Sign in' },
       { was: 'Registry: Remove (asked first)', role: 'button', name: 'Remove' },
     ],
   },
   {
+    stage: 'Accounts, a signed-in profile opened',
+    serve: accounts,
+    ui: () => <AccountsSection />,
+    ready: { role: 'button', name: 'Refresh every account' },
+    press: [{ role: 'button', name: 'Show details of work again' }, fold('Login')],
+    controls: [{ was: '(9.1) Sign out', role: 'button', name: 'Sign out' }],
+  },
+  {
     stage: 'Accounts, the machine login lapsed, opened',
     serve: () => accounts({ lapsed: true }),
     ui: () => <AccountsSection />,
     ready: { role: 'button', name: 'Refresh every account' },
-    press: { role: 'button', name: 'Show details of me@example.com' },
+    press: [{ role: 'button', name: 'Show details of me@example.com' }, fold('Login')],
     controls: [
       { was: 'Registry: Sign in again', role: 'button', name: 'Sign in again' },
       { was: 'Repair: Copy the command', role: 'button', name: 'Copy the command' },
@@ -584,7 +656,12 @@ const LEDGER: Stage[] = [
     serve: () => accounts({ lapsed: true }),
     ui: () => <AccountsSection />,
     ready: { role: 'button', name: 'Refresh every account' },
-    press: { role: 'button', name: 'Show details of spare' },
+    press: [
+      { role: 'button', name: 'Show details of spare' },
+      fold('Login'),
+      fold('Entitlement'),
+      fold('Credits'),
+    ],
     controls: [
       { was: 'Dashboard (Pro): Clear retired', role: 'button', name: 'Clear retired' },
       { was: 'Dashboard (Pro): Stop using credits', role: 'button', name: 'Stop using credits' },
@@ -595,8 +672,11 @@ const LEDGER: Stage[] = [
     stage: 'Accounts, Paste a token pressed',
     serve: accounts,
     ui: () => <AccountsSection />,
-    ready: { role: 'button', name: 'Paste a token' },
-    press: { role: 'button', name: 'Paste a token' },
+    ready: { role: 'button', name: 'Add an account' },
+    press: [
+      { role: 'button', name: 'Add an account' },
+      { role: 'button', name: 'Paste a token' },
+    ],
     controls: [
       { was: 'Paste a token: Name', role: 'textbox', name: 'Name' },
       { was: 'Paste a token: Token', label: 'Token' },
@@ -610,7 +690,8 @@ const LEDGER: Stage[] = [
       credentials();
     },
     ui: () => <AccountsSection />,
-    ready: { role: 'button', name: 'Check every credential again' },
+    ready: { role: 'button', name: 'Refresh every account' },
+    press: { role: 'tab', name: 'Machine credentials' },
     controls: [
       { was: '(7.0) every credential asked again', role: 'button', name: 'Check every credential again' },
       { was: '(7.0) one credential asked again', role: 'button', name: 'Check again' },
@@ -624,8 +705,11 @@ const LEDGER: Stage[] = [
       credentials();
     },
     ui: () => <AccountsSection />,
-    ready: { role: 'button', name: 'Check every credential again' },
-    press: { role: 'button', name: 'Show details of env:STRIPE_KEY' },
+    ready: { role: 'button', name: 'Refresh every account' },
+    press: [
+      { role: 'tab', name: 'Machine credentials' },
+      { role: 'button', name: 'Show details of env:STRIPE_KEY' },
+    ],
     controls: [
       { was: '(7.0) the plan that names it', role: 'link', name: 'alpha' },
       { was: '(7.0) the phase that names it', role: 'link', name: 'alpha P3' },
@@ -765,6 +849,8 @@ function drawn(): string[] {
     'meter',
     'list',
     'dialog',
+    'tab',
+    'heading',
   ];
   const fields = [
     ...document.querySelectorAll<HTMLInputElement>('input[type="time"], input[type="password"]'),
@@ -779,6 +865,8 @@ beforeEach(() => {
   server.calls = [];
   server.reads = {};
   push.endpoint = null;
+  // A bay is an address: one stage's must not stand for the next.
+  window.location.hash = '';
   // A passkey needs the browser's WebAuthn, which jsdom lacks.
   vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
   Object.defineProperty(navigator, 'credentials', { value: {}, configurable: true });
@@ -788,14 +876,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('Settings II: every control of 6.2’s five sections, at most one press deep', () => {
+describe('Settings II: every control of 6.2’s five sections, at most one press deep (two on a strip)', () => {
   for (const stage of LEDGER) {
     it(stage.stage, async () => {
       stage.serve();
       renderWithClient(stage.ui());
       await screen.findByRole(stage.ready.role, { name: stage.ready.name }, { timeout: 10_000 });
-      if (stage.press) {
-        const [opener] = await screen.findAllByRole(stage.press.role, { name: stage.press.name });
+      for (const press of [stage.press ?? []].flat()) {
+        const [opener] = await screen.findAllByRole(press.role, { name: press.name });
         fireEvent.click(opener!);
       }
       if (stage.pick) {

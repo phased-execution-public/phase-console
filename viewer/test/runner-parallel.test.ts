@@ -1360,6 +1360,14 @@ const LANDED_REF = 'gh:acme/app#run/4242';
  * places the park's clock: ahead, for a wait only a landing can end early;
  * behind, for one the loop resumes on its own.
  */
+/**
+ * A window that ends a moment AFTER the relaunched loop begins — the loop's
+ * own park poke resumes it. One that had already ended when the run was
+ * relaunched is a standing wait the relaunch keeps (steady-console phase 3,
+ * #540), never boarded.
+ */
+const WINDOW_ENDS_IN_LOOP_MS = 2_500;
+
 function waitingOnWatch(r: Repo, clockMs: number, phase = 1): string {
   const stale = newRun({ slug: 'demo', root: r.root });
   stale.status = 'paused';
@@ -1572,9 +1580,12 @@ test('landWatch leaves alone a phase holding no declaration, and one already in 
 
   try {
     assert.deepEqual(offer(1), { answer: false, events: [] }, 'no loop is driving: nothing to hand a landing to');
-    // Phase 1's clock has already run out, so the loop resumes it on its own:
-    // when the landing comes it is IN A LANE and still holds its declaration.
-    await instance.start({ slug: 'demo', root: r.root, resumeRunId: waitingOnWatch(r, -60_000) });
+    // Phase 1's clock runs out while the loop drives, so the loop resumes it on
+    // its own: when the landing comes it is IN A LANE and still holds its
+    // declaration. (A clock that had ALREADY run out when the run was
+    // relaunched is the declaration's to keep, steady-console phase 3, #540:
+    // its wait stands, and the relaunch restates it.)
+    await instance.start({ slug: 'demo', root: r.root, resumeRunId: waitingOnWatch(r, WINDOW_ENDS_IN_LOOP_MS) });
     await until('phases 1 and 2 in their sessions', () => inSession.has(1) && inSession.has(2));
     const phases = instance.current()!.phases;
     assert.ok(phases['1'].declared, 'phase 1 still holds its declaration, so only its lane can refuse it');
@@ -1614,17 +1625,18 @@ test('a landing on a wait already queued for its scope is given the reservation 
   const queued = (slug: string, phase: number) => scheduler.snapshot().entries
     .find((entry) => entry.slug === slug && entry.phase === phase);
   // The other run's entry is the OLDER one (control-tower phase 86, #128): an
-  // expired park's age is its end, so phase 2 — parked until a second ago —
-  // would otherwise be the senior entry, and this test is about the reservation.
+  // expired park's age is its end, so phase 2 — its park ending moments from
+  // now — would otherwise be the senior entry, and this test is about the reservation.
   const earlier = scheduler.admit({
     slug: 'elsewhere', phase: 5, runId: 'eeeeeeeeeeee', scope: ['repo-a'], since: Date.now() - 60_000,
   });
   earlier.catch(() => {});
 
   try {
-    // Phase 2's clock has already run out: the loop resumes it as an elapsed
-    // wait, and it queues behind the stranger AFTER the other run's entry.
-    await instance.start({ slug: 'demo', root: r.root, resumeRunId: waitingOnWatch(r, -1_000, 2) });
+    // Phase 2's clock runs out while the loop drives (#540, above): the loop
+    // resumes it as an elapsed wait, and it queues behind the stranger AFTER
+    // the other run's entry.
+    await instance.start({ slug: 'demo', root: r.root, resumeRunId: waitingOnWatch(r, WINDOW_ENDS_IN_LOOP_MS, 2) });
     await until('the elapsed wait queued behind the stranger, after the other run',
       () => queued('demo', 2) !== undefined && queued('elsewhere', 5) !== undefined);
     assert.notEqual(queued('demo', 2)!.reserve, true, 'an elapsed wait is born without a reservation');

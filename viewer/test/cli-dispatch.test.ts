@@ -26,6 +26,9 @@
  * free bin, so the free half alone runs, on that tree's own files.
  */
 
+// It reaches `../server/` for the vetted bash (#509), so it sandboxes first.
+import './state-sandbox.ts';
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -33,6 +36,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { vettedBash } from '../server/vetted-bash.ts';
+import { verbsOf } from './cli-verbs.ts';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 const read = (rel: string) => readFileSync(join(REPO, rel), 'utf8');
@@ -40,19 +45,6 @@ const read = (rel: string) => readFileSync(join(REPO, rel), 'utf8');
 const FREE_OVERRIDE = 'free/overrides/bin/phase-console.mjs';
 const IS_PRO_TREE = existsSync(join(REPO, FREE_OVERRIDE));
 const FREE_BIN = IS_PRO_TREE ? FREE_OVERRIDE : 'bin/phase-console.mjs';
-
-/** Every first argument a phase-console.mjs dispatches on, read out of its source. */
-export function verbsOf(src: string): string[] {
-  const out = new Set<string>();
-  for (const m of src.matchAll(/args\[0\] === '([^']+)'/g)) out.add(m[1]);
-  for (const m of src.matchAll(/\[([^\]]*)\]\.includes\(args\[0\]\)/g)) {
-    for (const w of m[1].matchAll(/'([^']+)'/g)) out.add(w[1]);
-  }
-  for (const m of src.matchAll(/const (?:FLAG_VERBS|WORD_VERBS) = \{([\s\S]*?)\};/g)) {
-    for (const k of m[1].matchAll(/(?:^|[\s,{])'?([a-z-]+)'?\s*:/g)) out.add(k[1]);
-  }
-  return [...out].sort();
-}
 
 /** The free bin's own refusals: what it answers "that is Pro" to, by name. */
 function freeRefusedVerbs(src: string): string[] {
@@ -91,7 +83,7 @@ function sandbox(wrapper: string) {
   return {
     run(...args: string[]): Reached {
       // From the sandbox, so no argument that happens to name a directory here is one.
-      const r = spawnSync('/bin/bash', [join(dir, 'bin', 'phase-console'), ...args], { cwd: dir, env, encoding: 'utf8' });
+      const r = spawnSync(vettedBash(), [join(dir, 'bin', 'phase-console'), ...args], { cwd: dir, env, encoding: 'utf8' });
       return { status: r.status, stdout: r.stdout, stderr: r.stderr };
     },
     done() { rmSync(dir, { recursive: true, force: true }); },
@@ -191,7 +183,7 @@ function startBox(startSrc: string) {
   return {
     dir,
     run(...args: string[]): Reached {
-      const r = spawnSync('/bin/bash', [join(dir, 'start'), ...args], { cwd: dir, encoding: 'utf8' });
+      const r = spawnSync(vettedBash(), [join(dir, 'start'), ...args], { cwd: dir, encoding: 'utf8' });
       return { status: r.status, stdout: r.stdout, stderr: r.stderr };
     },
     done() { rmSync(dir, { recursive: true, force: true }); },

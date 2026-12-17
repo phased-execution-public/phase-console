@@ -66,7 +66,7 @@ Check `tailscale status` on your machine; the phone should be listed.
 
 | Flag | Meaning |
 |---|---|
-| `--remote <host>` | The console also answers to this hostname, fronted by an authenticating proxy. Repeatable. Turns on strict `Host` checking. |
+| `--remote <host>` | The console also answers to this hostname, fronted by an authenticating proxy. Repeatable. A request to it needs an allowlisted login. |
 | `--remote-user <login>` | A login allowed to arrive that way. Repeatable, or `PHASE_CONSOLE_REMOTE_USERS` as a comma-separated list. **Required** by `--remote`. |
 
 Use your real MagicDNS name — `tailscale status --json` prints it as `Self.DNSName` — and the login
@@ -214,8 +214,8 @@ export PHASE_CONSOLE_NOTIFY=~/.local/bin/phase-notify
 
 ## What is actually enforced
 
-Once you name a hostname, strict `Host` checking turns on and exactly two kinds of request are
-served.
+The console always checks the `Host`: with no hostname named it answers to its loopback names alone.
+Once you name one, exactly two kinds of request are served.
 
 | Request | Verdict |
 |---|---|

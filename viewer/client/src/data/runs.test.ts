@@ -70,10 +70,12 @@ describe('a run is read through the projection its reader needs (#234)', () => {
     expect(asked).toEqual([]);
   });
 
-  it('the whole list is still read whole by the 6.2 pages, until their phases rebuild them', async () => {
-    const { result } = renderHook(() => useRuns(), { wrapper });
+  it('whole records are one plan’s at a time, and no plan asks nothing (steady-console phase 7, N-15)', async () => {
+    renderHook(() => useRuns(undefined), { wrapper });
+    expect(asked).toEqual([]);
+    const { result } = renderHook(() => useRuns('demo'), { wrapper });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(asked).toEqual(['/api/runs']);
+    expect(asked).toEqual(['/api/runs?view=full&slug=demo']);
   });
 
   it('has one reader left — the quota plan of a plan and a run (phase 22, Pro) — and neither the home nor the library is among them', () => {

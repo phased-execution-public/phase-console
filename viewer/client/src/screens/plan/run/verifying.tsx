@@ -24,6 +24,7 @@
  */
 
 import type { VerifyingLane } from '@/data/api';
+import { PLACE_WORDS } from '@shared/queue-model.js';
 import { CHECK_PURPOSE_WORDS } from '@/data/check-words';
 import { checksOf, type NowLane, type RunLike } from '@/data/lanes';
 import { useNow } from '@/ui/clock';
@@ -41,7 +42,8 @@ export function verifyingLanes(run: Pick<RunLike, 'verifying'>): VerifyingLane[]
 }
 
 /** One line of a run's lane list: a lane of the fold, or the console's own check. */
-export type LaneListRow = { kind: 'lane'; lane: NowLane } | { kind: 'check'; check: VerifyingLane };
+export type LaneListRow =
+  { kind: 'lane'; lane: NowLane } | { kind: 'check'; check: VerifyingLane; place?: NowLane['place'] };
 
 /**
  * The lanes in the fold's order, each check placed against its lane: in place
@@ -56,7 +58,8 @@ export function withChecks(lanes: readonly NowLane[], checks: readonly Verifying
     const check = pending.get(lane.phase);
     if (!check || lane.child || lane.qa) rows.push({ kind: 'lane', lane });
     if (!check) continue;
-    rows.push({ kind: 'check', check });
+    // A lane holding its place without a session (#677) says so on its check.
+    rows.push({ kind: 'check', check, ...(lane.place && !lane.child ? { place: lane.place } : {}) });
     pending.delete(lane.phase);
   }
   for (const check of pending.values()) rows.push({ kind: 'check', check });
@@ -72,10 +75,13 @@ export function withChecks(lanes: readonly NowLane[], checks: readonly Verifying
  */
 export function VerifyingLaneRow({
   check,
+  place,
   now,
   current = false,
 }: {
   check: VerifyingLane;
+  /** The lane holds its place without a session (steady-console phase 47, #677): it holds no seat. */
+  place?: NowLane['place'];
   /** The list's clock, epoch ms; absent, the line keeps its own. */
   now?: number;
   /** The lane the address asked for (`?lane=pN`). */
@@ -103,6 +109,15 @@ export function VerifyingLaneRow({
           record={CHECK_RECORD}
           title={`The console is running this phase's ${purpose} itself: no session is behind it, and the phase's grant is held until the pass ends.`}
         />
+        {place && (
+          <span
+            data-testid="lane-place"
+            className="text-ink-muted"
+            title="Its session ended: the phase keeps its place and its scope, and its seat went back to the machine"
+          >
+            {PLACE_WORDS}
+          </span>
+        )}
         {/* The command whole on hover, however narrow the line cuts it. */}
         <Mono value={check.command} title={check.command} className="min-w-0 flex-1 truncate" />
         <time

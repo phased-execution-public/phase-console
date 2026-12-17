@@ -99,9 +99,12 @@
  * @property {string} [transcript]
  * @property {string} [owner]
  * @property {string} [scope]
+ * @property {true} [readOnly] - The console spawned this session with tools that cannot write (steady-console phase 8, #459): its own chat, its evaluator. Listed here and holding nothing — its inferred scope is `[]`, basis `read-only`. Never set for a person's terminal.
  * @property {string} [user]
  * @property {string} [host]
  * @property {number} [pid]
+ * @property {string} [tty] - The terminal a person's session is in (`ttys003`), where the hook could read one — which of their terminals it is (steady-console phase 29, N-25).
+ * @property {SessionHolds} [holds] - What it holds in this repository, and why — on `GET /api/sessions/registry` only, never on a `sessions` frame: reading a transcript per frame would cost what phase 6 took out. Absent for a lane (its phase's lock says it) and for an ended session.
  * @property {string} startedAt
  * @property {string} lastSeen
  * @property {string} [endedAt] - For a reported end the moment it gave; for an inferred one (`endedBy: 'probe'`) the last evidence of life.
@@ -114,6 +117,17 @@
  * @property {import('../run-lifecycle.js').Presence} presence
  * @property {{ slug: string; phase: number; strong: boolean; runId?: string }} [plan] - The plan and phase this session works: `strong` when a lock's `session=` or a run record named it, `false` when only the owner and the clock suggest it; `runId` when a run answered.
  * @property {{ since: string; kind: 'permission' | 'elicitation' | 'input'; note?: string; at?: string }} [waiting] - Set while the session sits blocked on a person — what it wants (`elicitation`: an MCP server asked it a question), since when.
+ */
+
+/**
+ * A session's scope in this repository (`server/sessions/scope-inference.ts`,
+ * steady-console phase 8): the tokens it holds, what that rests on, and when an
+ * inferred hold lapses.
+ * @typedef {object} SessionHolds
+ * @property {string[]} scope - Repos tokens; empty holds nothing.
+ * @property {'declared' | 'touched' | 'unknown' | 'elsewhere' | 'nothing' | 'read-only'} basis
+ * @property {number} [leaseUntil] - Epoch ms; `touched` and `unknown` only.
+ * @property {string[]} evidence - A few lines of what it was read from.
  */
 
 /**
@@ -157,6 +171,20 @@
  * @property {{ sessionId: string; presence: import('../run-lifecycle.js').Presence }} session
  * @property {string} [peers]
  * @property {string} [notice]
+ */
+
+/**
+ * Another console's live scope claim on this machine (Pro,
+ * `server/pro/scheduler/fleet-scopes.ts`), as `GET /api/locks` carries it for
+ * the Sessions page's *elsewhere* mark (steady-console phase 29).
+ * @typedef {object} FleetClaimRow
+ * @property {string} instance - The other console's instance id.
+ * @property {string} [name] - Its name (`pe-hub`).
+ * @property {string} slug
+ * @property {number} [phase]
+ * @property {string} runId
+ * @property {string[]} scope
+ * @property {string} [branch]
  */
 
 

@@ -35,7 +35,7 @@ describe('SSE → Query bridge', () => {
     expect(extra, `phantom events: ${extra.join(', ')}`).toEqual([]);
   });
 
-  it('carries every wire name, run events included — 35 free, six more Pro', () => {
+  it('carries every wire name, run events included — 37 free, six more Pro', () => {
     // 28 since 2026-09-18: `restart`, a restart's update moving — every tab's
     // Restart card and banner hear it, not only the tab that pressed.
     expect(SSE_EVENTS).toContain('restart');
@@ -97,7 +97,14 @@ describe('SSE → Query bridge', () => {
     // a review verdict, a landing packet, a plan's triggers, a spent budget.
     for (const name of ['review', 'landing', 'run:triggers', 'run:budget'])
       expect(SSE_EVENTS).toContain(name);
-    expect(SSE_EVENTS).toHaveLength(35 + proNames.length);
+    // steady-console phase 7 (N-58): `reset`, the 36th — a replay that would
+    // not fit is one frame, answered by refetching everything.
+    expect(SSE_EVENTS).toContain('reset');
+    // steady-console phase 43 (#684): `boards`, the 37th — the boards a soon
+    // `GET /api/plans` answered without have landed, so the list is read again.
+    expect(SSE_EVENTS).toContain('boards');
+    expect(EVENT_EFFECTS.boards.invalidate).toEqual([keys.plans()]);
+    expect(SSE_EVENTS).toHaveLength(37 + proNames.length);
     // The runner prefixes its own events (`server/runner/runner.ts` emits
     // `run:` + event). Listening for `phase` instead of `run:phase` is the
     // mistake this pins down.
@@ -710,6 +717,34 @@ describe('Your turn is read with the inbox it is projected from (control-tower p
       applyEffect(client, name, name === 'human-step' ? { step: { id: 's1', state: 'opened' } } : {});
       expect(client.getQueryState(keys.turn())?.isInvalidated, name).toBe(true);
       expect(client.getQueryState(keys.turn('2026-10-07T10:00:00.000Z'))?.isInvalidated, name).toBe(true);
+    }
+  });
+
+  it('a reset refetches every query the tab holds (steady-console phase 7, N-58)', () => {
+    const client = new QueryClient();
+    const held = [keys.runs(), keys.run('cart'), keys.plans(), keys.plan('cart'), keys.state(), keys.turn()];
+    for (const key of held) client.setQueryData(key, { held: true });
+    applyEffect(client, 'reset', { cursor: 412 });
+    for (const key of held)
+      expect(client.getQueryState(key)?.isInvalidated, `reset moves ${key.join('/')}`).toBe(true);
+  });
+
+  it('a run frame is its summary and a revision, and still moves the runs and its run (N-58)', () => {
+    for (const name of ['run:run', 'run:state'] as const) {
+      const client = new QueryClient();
+      for (const key of [keys.runs(), keys.run('cart'), keys.run('other')])
+        client.setQueryData(key, { held: true });
+      applyEffect(client, name, {
+        runId: 'r1',
+        slug: 'cart',
+        rev: 7,
+        summary: { id: 'r1', slug: 'cart', status: 'running' },
+      });
+      expect(client.getQueryState(keys.runs())?.isInvalidated, `${name} moves the runs`).toBe(true);
+      expect(client.getQueryState(keys.run('cart'))?.isInvalidated, `${name} moves its run`).toBe(true);
+      expect(client.getQueryState(keys.run('other'))?.isInvalidated, `${name} keeps another plan's run`).toBe(
+        false,
+      );
     }
   });
 

@@ -23,6 +23,8 @@ export function LoadMeter({
   valueText,
   reading,
   paint = 'running',
+  quarters = true,
+  mark,
   className,
 }: {
   /** The part. Absent, or with no whole to read it against, there is no meter — only `reading`. */
@@ -36,6 +38,14 @@ export function LoadMeter({
   /** A few characters at the bar's end, or the whole answer when there is no meter. */
   reading?: ReactNode;
   paint?: UiState;
+  /** The quarter ticks. A meter that marks one line of its own (`mark`) leaves them out. */
+  quarters?: boolean;
+  /**
+   * One line the reading is judged against — a floor a share must not pass — as
+   * a 2 px tick standing just past the track, at `at` in the whole's units and
+   * said by `label`.
+   */
+  mark?: { at: number; label: string } | undefined;
   className?: string;
 }) {
   if (value == null || max == null || !(max > 0)) {
@@ -56,7 +66,9 @@ export function LoadMeter({
         aria-valuetext={valueText}
         title={`${label}: ${valueText ?? value}${over ? ' — over' : ''}`}
         className={cn(
-          'relative block h-1.5 min-w-12 flex-1 overflow-hidden rounded-full bg-track',
+          'relative block h-1.5 min-w-12 flex-1 rounded-full bg-track',
+          // A marked meter lets its tick stand past the track; the fill is clamped either way.
+          !mark && 'overflow-hidden',
           `state-${paint}`,
         )}
       >
@@ -64,14 +76,24 @@ export function LoadMeter({
           className="block h-full rounded-full bg-state"
           style={{ width: `${Math.round(share * 100)}%` }}
         />
-        {[0.25, 0.5, 0.75].map((tick) => (
+        {quarters &&
+          [0.25, 0.5, 0.75].map((tick) => (
+            <span
+              key={tick}
+              aria-hidden
+              className="absolute inset-y-0 w-px bg-ground/70"
+              style={{ insetInlineStart: `${tick * 100}%` }}
+            />
+          ))}
+        {mark && (
           <span
-            key={tick}
             aria-hidden
-            className="absolute inset-y-0 w-px bg-ground/70"
-            style={{ insetInlineStart: `${tick * 100}%` }}
+            data-meter-mark=""
+            title={mark.label}
+            className="absolute -inset-y-[3px] w-0.5 rounded-full bg-ink-muted"
+            style={{ insetInlineStart: `${Math.round(Math.min(1, Math.max(0, mark.at / max)) * 100)}%` }}
           />
-        ))}
+        )}
       </span>
       {reading != null && <span className="shrink-0 text-meta text-ink-muted tnum">{reading}</span>}
     </span>

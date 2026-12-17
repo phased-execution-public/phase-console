@@ -32,6 +32,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { SKILL_DIR } = await import('../server/config.ts');
 const { nextQaRound, qaReportPath, highestQaRound } = await import('../server/qa-round.ts');
@@ -247,7 +248,7 @@ function corpusRoot(entry: (typeof CORPUS)[number]): string {
  * that can hurt somebody.
  */
 function engineRound(root: string, phase: number): { round: number; report: string } {
-  const brief = String(execFileSync('/bin/bash', [join(SCRIPTS, 'phase-graph.sh'), 'alpha', '--qa-prompt', String(phase)], {
+  const brief = String(execFileSync(vettedBash(), [join(SCRIPTS, 'phase-graph.sh'), 'alpha', '--qa-prompt', String(phase)], {
     encoding: 'utf8', env: { ...process.env, DOCS_ROOT: root }, stdio: ['ignore', 'pipe', 'pipe'],
   }));
   const m = /--report (\S+) --round (\d+)/.exec(brief);
@@ -324,7 +325,7 @@ test('every surface that hands out a report name asks the chooser', async () => 
   const { root, dir } = settledRoot();
   const named: Record<string, { report: string; round: number }> = {};
 
-  const engine = (flag: string) => String(execFileSync('/bin/bash',
+  const engine = (flag: string) => String(execFileSync(vettedBash(),
     [join(SCRIPTS, 'phase-graph.sh'), 'alpha', flag, '1'],
     { encoding: 'utf8', env: { ...process.env, DOCS_ROOT: root }, stdio: ['ignore', 'pipe', 'pipe'] }));
   const read = (where: string, text: string) => {

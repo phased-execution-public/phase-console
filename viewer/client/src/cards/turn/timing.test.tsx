@@ -32,6 +32,7 @@ import type { TurnItem } from '@/data/api';
 import { MemoryRouterProvider } from '@/shell/router';
 import { PAGE_CLOCK, clockState } from '@/ui/clock';
 import { ItemCard } from '../item-card';
+import { holdRefFrom } from './moves';
 import { TimingGrid, clockSpan } from './timing';
 
 const NOW = Date.parse('2026-10-13T12:00:00.000Z');
@@ -308,5 +309,88 @@ describe('TG-6 the Timing fold', () => {
     expect(clockState().fine).toBe(0);
     openTiming();
     expect(clockState().fine).toBe(1);
+  });
+});
+
+describe('TG-25 a person put it off (steady-console phase 25, #561 and N-27)', () => {
+  const record = (over: Record<string, unknown>) =>
+    ({
+      id: 's1',
+      kind: 'decision',
+      title: 'Pick the release name',
+      where: 'any',
+      birth: 'session',
+      slug: 'demo',
+      phase: 4,
+      state: 'notified',
+      declaredAt: '2026-10-13T09:00:00.000Z',
+      at: '2026-10-13T11:00:00.000Z',
+      opened: 0,
+      ...over,
+    }) as never;
+  const ledger = (over: Partial<TurnItem> = {}) =>
+    item({
+      record: 'ledger',
+      kind: 'decision',
+      type: 'decide',
+      readiness: 'now',
+      group: 'decide',
+      humanStep: humanStepView({
+        kind: 'decision',
+        title: 'Pick the release name',
+        state: 'notified',
+        stepId: 's1',
+      }),
+      ...over,
+    });
+
+  it('held: NOT YET with the ref in words, and the one press is Take it back now', () => {
+    wrap(
+      <ItemCard
+        item={ledger({
+          timing: {
+            assignedAt: '2026-10-13T09:00:00.000Z',
+            startWhen: 'when pull request #12 in acme/app is merged or closed',
+          },
+        })}
+        record={record({ heldUntil: 'gh:acme/app#pr/12' })}
+        perform={vi.fn()}
+      />,
+    );
+    const head = screen.getByTestId('turn-readiness');
+    expect(head.getAttribute('data-readiness')).toBe('not-yet');
+    expect(within(head).getByTestId('turn-readiness-when').textContent).toBe(
+      'when pull request #12 in acme/app is merged or closed',
+    );
+    const primary = screen.getByTestId('turn-primary');
+    expect(primary.getAttribute('data-move')).toBe('take-back');
+    expect(primary.textContent).toBe('Take it back now');
+  });
+
+  it('snoozed: NOT YET until the snooze ends, counting down; past it, Now again', () => {
+    wrap(
+      <ItemCard
+        item={ledger({
+          timing: { assignedAt: '2026-10-13T09:00:00.000Z', startAt: '2026-10-13T13:00:00.000Z' },
+        })}
+        record={record({ snoozeUntil: '2026-10-13T13:00:00.000Z' })}
+        perform={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('turn-readiness').getAttribute('data-readiness')).toBe('not-yet');
+    expect(screen.getByTestId('turn-primary').getAttribute('data-move')).toBe('take-back');
+    openTiming();
+    expect(screen.getByTestId('turn-do-it').textContent).toContain('in 1 h');
+  });
+
+  it("Hold until… reads a date and time, a GitHub link and a phase of the item's plan — nothing else", () => {
+    expect(holdRefFrom('phase 7', 'demo')).toBe('phase:demo/7');
+    expect(holdRefFrom('7', 'demo')).toBe('phase:demo/7');
+    expect(holdRefFrom('https://github.com/acme/app/pull/12', 'demo')).toBe(
+      'https://github.com/acme/app/pull/12',
+    );
+    expect(holdRefFrom('2026-10-14 09:00', 'demo')).toBe(`date:${new Date(2026, 9, 14, 9, 0).toISOString()}`);
+    expect(holdRefFrom('tomorrow', 'demo')).toBeNull();
+    expect(holdRefFrom('phase 7', undefined)).toBeNull();
   });
 });

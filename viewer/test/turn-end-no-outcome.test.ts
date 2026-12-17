@@ -24,6 +24,17 @@
  *   TE-2  `queued_turn_count: 1`: the CLI still holds the message as a turn, so
  *         its tag stays — the input waits for that turn (here, the idle close);
  *   TE-3  a message written AFTER the result was printed is not drained by it.
+ *
+ * Steady-console phase 15 (#452, N-13) made the rule one pure function,
+ * `closeDecision`, and gave it two more inputs:
+ *
+ *   TE-4  the table — an untagged write older than the grace is drained by
+ *         `queued_turn_count: 0` as a mark is; a recorded outcome with `0` closes
+ *         over anything still un-echoed; a waker of the session's own holds the
+ *         input whatever was recorded, until its ceiling; every deferral names
+ *         why (`spawn.close-deferred`'s fields);
+ *   TE-5  the baseline note is an operator mark (`markFor('baseline', …)`):
+ *         folded into the turn, the result drains it and closes `turn-end`.
  */
 
 import './state-sandbox.ts';
@@ -36,9 +47,10 @@ import { join } from 'node:path';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
-const { spawnClaude, markFor, FOLDED_MARK_GRACE_MS } = await import('../server/runner/spawn.ts');
+const { spawnClaude, markFor, closeDecision, structuredDeclares, OPERATOR_MARK, FOLDED_MARK_GRACE_MS } = await import('../server/runner/spawn.ts');
 const { frameSteer } = await import('../server/runner/runner-core.ts');
-import type { SpawnHandle, StreamEvent } from '../server/runner/spawn.ts';
+const { frameBaselineNote } = await import('../server/runner/runner-attempt.ts');
+import type { CloseInput, SpawnHandle, StreamEvent } from '../server/runner/spawn.ts';
 
 /**
  * A `claude` that answers its boot turn after `PC_RESULT_AFTER_MS`, reads (and
@@ -81,8 +93,13 @@ function bench(): { env: NodeJS.ProcessEnv; dir: string; cleanup: () => void } {
 }
 
 const steer = (id: string) => frameSteer('your context is 601k tokens of a 1M window (60 %) — wrap up now', markFor('steer', id));
+const baselineNote = (id: string) => frameBaselineNote({
+  at: new Date().toISOString(), tree: null, head: null, concurrent: true,
+  commands: [{ command: 'npm test', ok: false, code: 1, failures: ['suite › test A'] }],
+} as never, markFor('baseline', id));
 
-async function session(opts: { queued: number; idleCloseMs: number; sendAt: 'mid-turn' | 'after-result' }) {
+async function session(opts: { queued: number; idleCloseMs: number; sendAt: 'mid-turn' | 'after-result'; note?: (id: string) => string }) {
+  const note = opts.note ?? steer;
   const b = bench();
   const events: StreamEvent[] = [];
   let handle: SpawnHandle | null = null;
@@ -95,11 +112,11 @@ async function session(opts: { queued: number; idleCloseMs: number; sendAt: 'mid
       idleCloseMs: opts.idleCloseMs,
       onHandle: (h) => {
         handle = h;
-        if (opts.sendAt === 'mid-turn') setTimeout(() => handle!.send(steer('d38ec662')), 50);
+        if (opts.sendAt === 'mid-turn') setTimeout(() => handle!.send(note('d38ec662')), 50);
       },
       onEvent: (event) => {
         events.push(event);
-        if (event.kind === 'result' && opts.sendAt === 'after-result') handle!.send(steer('bf454714'));
+        if (event.kind === 'result' && opts.sendAt === 'after-result') handle!.send(note('bf454714'));
       },
     });
   } finally {
@@ -123,4 +140,88 @@ test('TE-2: a message the CLI still holds queued keeps its tag — the input wai
 test('TE-3: a message written after the result was printed is not drained by that result', async () => {
   const { cause } = await session({ queued: 0, idleCloseMs: 400, sendAt: 'after-result' });
   assert.equal(cause, 'idle');
+});
+
+/* ------------------------------------------------------------------ *
+ * TE-4 — the close rule, one pure function (steady-console phase 15)
+ * ------------------------------------------------------------------ */
+
+const AGED = FOLDED_MARK_GRACE_MS + 100;
+const YOUNG = FOLDED_MARK_GRACE_MS - 100;
+const input = (over: Partial<CloseInput>): CloseInput => ({
+  newTurn: true, queuedTurns: 0, unecho: [], holding: false, holdExpired: false, declared: false, ...over,
+});
+
+test('TE-4: closeDecision — an untagged write older than the grace is drained by queued 0, as a mark is (#452)', () => {
+  const drained = closeDecision(input({ untaggedAgeMs: AGED }));
+  assert.equal(drained.cause, 'turn-end');
+  assert.equal(drained.untaggedDrained, true);
+  // Too young to have been read before the result: held, and the deferral says why.
+  const young = closeDecision(input({ untaggedAgeMs: YOUNG }));
+  assert.equal(young.cause, 'idle');
+  assert.equal(young.deferred?.wroteUntagged, true);
+  // The CLI still holds a turn: nothing it read is vouched for.
+  const queued = closeDecision(input({ queuedTurns: 1, untaggedAgeMs: AGED }));
+  assert.deepEqual([queued.cause, queued.untaggedDrained, queued.deferred?.queuedTurns], ['idle', false, 1]);
+  // No count at all: the same — and the deferral reads `null`.
+  const unsaid = closeDecision(input({ queuedTurns: undefined, untaggedAgeMs: AGED }));
+  assert.deepEqual([unsaid.cause, unsaid.deferred?.queuedTurns], ['idle', null]);
+  // An aborted turn only stopped.
+  assert.equal(closeDecision(input({ aborted: true, untaggedAgeMs: AGED })).cause, 'idle');
+});
+
+test('TE-4: closeDecision — marks drain on age, and every deferral names what held it', () => {
+  const both = closeDecision(input({ unecho: [{ mark: 'steer:aaaa1111', ageMs: AGED }, { mark: 'msg:bbbb2222', ageMs: YOUNG }] }));
+  assert.deepEqual(both.drained, ['steer:aaaa1111']);
+  assert.equal(both.cause, 'idle');
+  assert.deepEqual(both.deferred, { wroteUntagged: false, unecho: ['msg:bbbb2222'], holding: false, queuedTurns: 0, declared: false });
+  assert.equal(closeDecision(input({ unecho: [{ mark: 'steer:aaaa1111', ageMs: AGED }] })).cause, 'turn-end');
+});
+
+test('TE-4: closeDecision — a recorded outcome with queued 0 closes over anything un-echoed; without the count it does not (N-13)', () => {
+  const said = closeDecision(input({ declared: true, untaggedAgeMs: YOUNG, unecho: [{ mark: 'relay:cccc3333', ageMs: YOUNG }] }));
+  assert.equal(said.cause, 'turn-end', 'the phase said its word and the CLI holds no turn');
+  assert.equal(said.deferred, undefined);
+  const unvouched = closeDecision(input({ declared: true, queuedTurns: undefined, unecho: [{ mark: 'relay:cccc3333', ageMs: AGED }] }));
+  assert.equal(unvouched.cause, 'idle', 'a write the CLI may still answer keeps the input');
+  assert.equal(unvouched.deferred?.declared, true);
+});
+
+test('TE-4: closeDecision — a waker of the session\'s own holds the input, recorded outcome or not, until its ceiling', () => {
+  for (const declared of [false, true]) {
+    const held = closeDecision(input({ holding: true, declared }));
+    assert.deepEqual([held.cause, held.hold, held.deferred?.holding], ['idle', true, true], `declared ${declared}`);
+  }
+  assert.equal(closeDecision(input({ holding: true, holdExpired: true })).cause, 'background-ceiling');
+  assert.equal(closeDecision(input({ holding: false, holdExpired: true })).cause, 'turn-end');
+});
+
+test('TE-4: closeDecision — a repeated result and a conversation decide no close, but still drain', () => {
+  const repeat = closeDecision(input({ newTurn: false, unecho: [{ mark: 'steer:aaaa1111', ageMs: AGED }], untaggedAgeMs: AGED }));
+  assert.deepEqual([repeat.cause, repeat.drained, repeat.untaggedDrained], [null, ['steer:aaaa1111'], true]);
+  assert.equal(closeDecision(input({ conversation: true, declared: true })).cause, null);
+});
+
+test('TE-4: structuredDeclares — a status other than none is a recorded outcome', () => {
+  assert.equal(structuredDeclares({ status: 'waiting-external' }), true);
+  assert.equal(structuredDeclares({ status: 'none' }), false);
+  assert.equal(structuredDeclares({ status: '' }), false);
+  assert.equal(structuredDeclares(undefined), false);
+  assert.equal(structuredDeclares('complete'), false);
+});
+
+/* ------------------------------------------------------------------ *
+ * TE-5 — the baseline note is an operator mark (#452)
+ * ------------------------------------------------------------------ */
+
+test('TE-5: the baseline note carries a baseline mark the close rule knows', () => {
+  const note = baselineNote('0a1b2c3d');
+  assert.match(note, /^\[\[baseline:0a1b2c3d\]\]/);
+  assert.deepEqual(OPERATOR_MARK.exec(note)?.slice(1, 3), ['baseline', '0a1b2c3d']);
+});
+
+test('TE-5: a baseline note folded into the turn does not hold the input open — the result closes it at once', async () => {
+  const { cause, ms } = await session({ queued: 0, idleCloseMs: 60_000, sendAt: 'mid-turn', note: baselineNote });
+  assert.equal(cause, 'turn-end', 'closed by the turn’s end, not the idle closer');
+  assert.ok(ms < 20_000, `closed in ${ms} ms`);
 });

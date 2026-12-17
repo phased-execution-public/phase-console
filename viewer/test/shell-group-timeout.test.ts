@@ -30,6 +30,7 @@ import { join } from 'node:path';
 
 import { engineQueue, run as engineRun, setEngineTimeouts } from '../server/engine.ts';
 import { shell } from '../server/shell.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const alive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -54,7 +55,7 @@ test('SG-1: at the ceiling the whole group goes, and the call answers at the cei
   const pidFile = join(dir, 'grandchild.pid');
   try {
     const started = Date.now();
-    const out = await shell('bash', ['-c', 'sleep 30 & echo $! > "$0"; wait', pidFile], {
+    const out = await shell(vettedBash(), ['-c', 'sleep 30 & echo $! > "$0"; wait', pidFile], {
       channel: 'shell', intent: 'sg-1', timeout: 400,
     });
     const took = Date.now() - started;
@@ -76,7 +77,7 @@ test('SG-2: an answer given before the ceiling is kept, and the grandchild holdi
     const started = Date.now();
     // bash prints its answer and exits 0 at once; the backgrounded sleep
     // inherits stdout and holds the pipe, so `close` cannot come by itself.
-    const out = await shell('bash', ['-c', 'echo answer; sleep 30 & echo $! > "$0"', pidFile], {
+    const out = await shell(vettedBash(), ['-c', 'echo answer; sleep 30 & echo $! > "$0"', pidFile], {
       channel: 'shell', intent: 'sg-2', timeout: 400,
     });
     const took = Date.now() - started;
@@ -93,7 +94,7 @@ test('SG-2: an answer given before the ceiling is kept, and the grandchild holdi
 });
 
 test('SG-3: a real timeout keeps what was said before the timer', async () => {
-  const out = await shell('bash', ['-c', 'echo partial; exec sleep 30'], {
+  const out = await shell(vettedBash(), ['-c', 'echo partial; exec sleep 30'], {
     channel: 'shell', intent: 'sg-3', timeout: 400,
   });
   assert.equal(out.timedOut, true);
@@ -102,7 +103,7 @@ test('SG-3: a real timeout keeps what was said before the timer', async () => {
 });
 
 test('SG-3: a timer that fires in the same pass as an exit that already happened is not a timeout', async () => {
-  const pending = shell('bash', ['-c', 'echo fast'], { channel: 'shell', intent: 'sg-3-starved', timeout: 150 });
+  const pending = shell(vettedBash(), ['-c', 'echo fast'], { channel: 'shell', intent: 'sg-3-starved', timeout: 150 });
   // Starve the loop well past the ceiling: the child exits meanwhile, and the
   // timer and the exit are delivered in one pass — timers first.
   const until = Date.now() + 700;

@@ -558,3 +558,152 @@ test('ID-2: a press on an identity park whose run still drains a live lane is re
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+/* ------------------------------------------------------------------ *
+ * Steady-console phase 5 — the in-pool rule (N-1) and the notice (N-35)
+ * ------------------------------------------------------------------ */
+
+const MOBIN: RunIdentity = { account: 'default', key: 'k-mobin', email: 'mobin@example.com', org: 'The Market' };
+const POOL = [{ id: 'account-b2fb', minHeadroomPct: 0 }, { id: 'account-4c23', minHeadroomPct: 0 }, { id: 'default', minHeadroomPct: 0 }];
+
+test('N-1 in-pool: a login change to a person another account of the run\'s own pool answers re-binds the run and boards the next phase — with no pool account answering it parks as before', async () => {
+  for (const answering of [true, false]) {
+    const r = stubbedPlan();
+    try {
+      let who: RunIdentity = INFO;
+      const boarded: number[] = [];
+      const spawn: SpawnFn = async (request) => {
+        const phase = phaseOf(request);
+        boarded.push(phase);
+        r.markDone(phase);
+        if (phase === 1) who = MOBIN;
+        return ok();
+      };
+      const asked: string[] = [];
+      const poolAnswering = (_state: RunState, now: { email?: string }) => {
+        asked.push(now.email ?? '');
+        return answering && now.email === 'mobin@example.com' ? 'account-b2fb' : null;
+      };
+      const { instance, events } = runner(r, spawn, { identityOf: () => who, poolAnswering } as never);
+      await instance.start({ slug: 'demo', root: r.root, actor: pressActor(PERSON as never) });
+      await instance.wait();
+      const state = instance.current()!;
+      assert.deepEqual(asked, ['mobin@example.com'], `${answering}: the pool is asked about the new login`);
+      if (answering) {
+        assert.deepEqual(boarded, [1, 2, 3], 'the next phase boards on the login the pool already answers');
+        assert.equal(state.status, 'finished');
+        assert.equal(state.halt ?? null, null);
+        assert.equal(state.identity?.key, 'k-mobin', 're-bound to the new login');
+        const accepted = journalled(events, 'run.identity-accepted');
+        assert.equal(accepted.length, 1);
+        assert.deepEqual({ choice: accepted[0].choice, by: accepted[0].by, why: accepted[0].why, poolAccount: accepted[0].poolAccount },
+          { choice: 'continue', by: 'console', why: 'in-pool', poolAccount: 'account-b2fb' });
+        assert.equal((accepted[0].was as RunIdentity).email, 'info@example.com');
+        assert.equal((accepted[0].now as RunIdentity).email, 'mobin@example.com');
+        assert.ok(journalled(events, 'run.identity').some((e) => e.reason === 'accepted' && e.email === 'mobin@example.com'));
+        assert.equal(journalled(events, 'run.identity-changed').length, 0, 'nothing parked');
+      } else {
+        assert.deepEqual(boarded, [1], 'nothing boards on a login no pool account answers');
+        assert.equal(state.status, 'halted');
+        assert.equal(state.halt?.kind, 'identity-changed');
+        assert.equal(journalled(events, 'run.identity-accepted').length, 0);
+        assert.equal(state.identity?.key, 'k-info');
+      }
+    } finally { r.cleanup(); }
+  }
+});
+
+test('N-1 in-pool: the service re-binds a stored run whose pool answers the new login — accepted, not parked; read through the real predicate (email, and org when both name one)', async () => {
+  const root = scratch();
+  const svc = service(root);
+  try {
+    const answers: Record<string, RunIdentity | undefined> = {
+      'account-b2fb': { account: 'account-b2fb', key: 'k-b2fb', email: 'mobin@example.com', org: 'The Market' },
+      'account-4c23': { account: 'account-4c23', key: 'k-4c23', email: 'ops@example.com', org: 'The Market' },
+    };
+    svc.accounts.identityOf = ((id?: string) => answers[id ?? 'default']) as typeof svc.accounts.identityOf;
+    const bindInfo = (state: RunState) => {
+      state.status = 'paused'; state.halt = null;
+      state.identity = { ...INFO, at: '2026-12-06T09:00:00.000Z' };
+      state.accounts = POOL;
+    };
+    const run = haltedOnDefault(root, bindInfo);
+    (svc as unknown as { identityChanged: (accountId: string, now: RunIdentity) => number }).identityChanged('default', MOBIN);
+    const after = loadRun(root, 'alpha', run.id, null)!;
+    assert.equal(after.halt ?? null, null, 'not parked: a person put that login in the run\'s pool');
+    assert.equal(after.identity?.key, 'k-mobin');
+    const lines = journalOn(root, run.id);
+    const accepted = lines.filter((l) => l.event === 'run.identity-accepted');
+    assert.equal(accepted.length, 1);
+    assert.deepEqual({ by: accepted[0].data?.by, why: accepted[0].data?.why, poolAccount: accepted[0].data?.poolAccount, choice: accepted[0].data?.choice },
+      { by: 'console', why: 'in-pool', poolAccount: 'account-b2fb', choice: 'continue' });
+    assert.ok(lines.some((l) => l.event === 'run.identity' && l.data?.reason === 'accepted'));
+    assert.equal(lines.filter((l) => l.event === 'run.identity-changed').length, 0);
+
+    // Another organisation under the same address is not the same person.
+    answers['account-b2fb'] = { account: 'account-b2fb', key: 'k-b2fb', email: 'mobin@example.com', org: 'Another Org' };
+    const second = haltedOnDefault(root, bindInfo);
+    (svc as unknown as { identityChanged: (accountId: string, now: RunIdentity) => number }).identityChanged('default', MOBIN);
+    const parked = loadRun(root, 'alpha', second.id, null)!;
+    assert.equal(parked.halt?.kind, 'identity-changed', 'no pool account answers the new login: parked as before');
+    assert.equal(journalOn(root, second.id).filter((l) => l.event === 'run.identity-accepted').length, 0);
+  } finally { svc.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+/** What `claude auth login` leaves in a profile's config dir. */
+function signIn(dir: string, who: { email: string; org: string; token: string }): void {
+  writeFileSync(join(dir, '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { accessToken: who.token, refreshToken: `refresh-${who.token}`, expiresAt: Date.now() + 4 * 3_600_000, subscriptionType: 'max' },
+  }));
+  writeFileSync(join(dir, '.claude.json'), JSON.stringify({
+    oauthAccount: { emailAddress: who.email, organizationUuid: who.org, organizationName: 'The Market' },
+  }));
+}
+
+test('N-35: a login change parks the stored runs bound to the old identity the moment a console reads it — every console that shares the login, and one opened after it, at boot', async () => {
+  const roots = [scratch(), scratch(), scratch()];
+  const first = service(roots[0]);
+  let second: InstanceType<typeof Service> | null = null;
+  let third: InstanceType<typeof Service> | null = null;
+  let profile = '';
+  try {
+    const made = first.accounts.beginProfile('n35-shared');
+    profile = made.id;
+    signIn(made.dir, { email: 'info@example.com', org: 'org-market', token: 'tok-info' });
+    const bound = first.accounts.identityOf(profile)!;
+    assert.equal(bound.email, 'info@example.com');
+    const bindTo = (state: RunState) => {
+      state.status = 'paused'; state.halt = null;
+      state.accountId = profile;
+      state.identity = { ...bound, at: '2026-12-06T09:00:00.000Z' };
+    };
+    const runs = roots.map((root) => haltedOnDefault(root, bindTo));
+    // A second console over the same machine: same registry, same learned store.
+    second = service(roots[1]);
+    assert.equal(second.accounts.identityOf(profile)?.key, bound.key);
+
+    signIn(made.dir, { email: 'mobin@example.com', org: 'org-market', token: 'tok-mobin' });
+    // What the usage poller's notice does (`onIdentity` → a fresh identityOf).
+    first.accounts.identityOf(profile);
+    const one = loadRun(roots[0], 'alpha', runs[0].id, null)!;
+    assert.equal(one.halt?.kind, 'identity-changed', 'the first console parks its run within that read');
+    const changed = journalOn(roots[0], runs[0].id).filter((l) => l.event === 'run.identity-changed');
+    assert.equal(changed.length, 1);
+    assert.equal(changed[0].data?.by, 'service');
+
+    second.accounts.identityOf(profile);
+    const two = loadRun(roots[1], 'alpha', runs[1].id, null)!;
+    assert.equal(two.halt?.kind, 'identity-changed', 'the second console parks its own run — the machine-wide row had already moved');
+
+    // A console opened after the change parks at its boot, before anything boards.
+    third = service(roots[2]);
+    const three = loadRun(roots[2], 'alpha', runs[2].id, null)!;
+    assert.equal(three.halt?.kind, 'identity-changed', 'parked at open');
+    assert.equal(journalOn(roots[2], runs[2].id).filter((l) => l.event === 'run.identity-changed').length, 1);
+  } finally {
+    third?.close(); second?.close();
+    if (profile) await first.accounts.remove(profile).catch(() => {});
+    first.close();
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  }
+});

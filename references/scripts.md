@@ -16,16 +16,19 @@ as `$PE_SCRIPTS/<script>`; a boot prompt says `"${PE_SCRIPTS:-<skill-root>/scrip
 runs by hand. Write them that way in a handoff, too. The boot prompt also carries the console's commit,
 and says so when the skill you loaded is at another one: then the prompt and `$PE_SCRIPTS` win.
 
-- `scripts/new-plan.sh <slug>` — scaffold `docs/plans/<slug>.md` from `templates/plan.md`.
+- `scripts/new-plan.sh <slug>` — scaffold `docs/plans/<slug>.md` from `templates/plan.md`. `-h`/`--help`
+  prints the usage on stdout and exits 0; any other leading `-`, or a slug not matching
+  `^[a-z0-9][a-z0-9-]*$`, prints it on stderr and exits 2 before anything is read or written (#431),
+  as a slug ending `-p<number>` (a lane branch's name) already did.
 - `scripts/phase-graph.sh <slug> [<mode> [N]]` — **the engine**: the live board by default (done / in
   progress / stuck / ready / waiting, unmet deps, gated flags, `SUGGESTED BATCHES:` when sizes are
   present), and one machine mode per question. `--help` prints them all, one line each. Reading a phase:
   `--section`, `--deps`, `--dependents`, `--ready`, `--ready-after`, `--size`, `--repos`, `--setup`,
-  `--verify-in`, `--checkout`, `--floor`, `--out-of-scope` (a phase's `- **Out of scope:**` lines), `--model`, `--model-policy`, `--subagent-model`, `--permission-mode`,
+  `--verify-in`, `--verify-ci` (each §Verification line ending `# ci: <check>`, `check<TAB>line`), `--checkout`, `--floor`, `--out-of-scope` (a phase's `- **Out of scope:**` lines), `--model`, `--model-policy`, `--subagent-model`, `--permission-mode`,
   `--fast-gate`, `--may-delete-tests`, `--human-steps`, `--notes`, `--decisions`, `--boot-prompt`, `--boot-fanout`, `--brief` (the SessionStart
   brief the presence hook prints for a supervised session; under `PE_BRIEF=hook`, `--boot-prompt` leaves
   out what it carries). Gates and QA:
-  `--gated`, `--gate-kind`, `--gate-status`, `--qa-mode`, `--qa-result`, `--qa-history`, `--qa-prompt`,
+  `--gated`, `--gate-kind`, `--gate-status`, `--gate-delegations`, `--qa-mode`, `--qa-result`, `--qa-history`, `--qa-prompt`,
   `--qa-exhausted`, `--person-check`, `--verified`. Waits and budgets: `--wait-budget`, `--wait-count`,
   `--waits-on`, `--verify-timeout`, `--verification-tier`. Resources: `--skills`, `--plugins`, `--mcp`,
   `--mcp-policy`, `--credentials`, `--credential-policy`, `--accounts`. Landing and issues: `--land`, `--gitlink`, `--isolation`,
@@ -43,8 +46,19 @@ and says so when the skill you loaded is at another one: then the prompt and `$P
   `Gate-check`, F25 a decision row nobody owes, F26 a note to an unknown phase, F27 an unknown landing
   word, F29 a `landed` gate on an unknown phase, F31 an unknown permission mode, F37 a `Human step:` the
   reader skips, F42 a `guide:` file that is missing. The **advisory family F15–F19, F22–F23, F28, F30,
-  F32–F36, F38–F41, F43, F45–F52** warns on stderr and never changes the exit code.
-  `phase-graph.sh --explain <F-code>` prints any lint's name, tier and paragraph (`scripts/lints.env`).
+  F32–F36, F38–F41, F43, F45–F58** warns on stderr and never changes the exit code. **Exit 70** is the
+  engine failing to RUN, never a verdict about the plan: its lint crashed, or a sub-call it makes could
+  not read the plan graph — `VALIDATE UNRUN: the engine could not read the plan graph for phase N (exit
+  S): …`, after one more read (steady-console phase 2, #474) — even when a `LINT OK` line came first.
+  `phase-graph.sh --explain <F-code>` prints any lint's name, tier and paragraph (`scripts/lints.env`);
+  F54 `errand-due-missing` (steady-console phase 23, #511) names an `## Operator errands` row that says
+  when it falls (`after 3`, `before 5`, a bare `7`) whose bullet names neither `due:` nor `unblocks:`.
+  **`--phase <N>`** checks ONE phase's handoff (steady-console phase 4, #496): the same handoff checks
+  — status, the boot section, `depends_on` against the plan graph (exit 70 on a dead read, as above),
+  the body and secret warnings — over phase N's `phase-NN-*.md` files alone, and no structural lint, so
+  another phase's broken handoff never answers for this one. It prints `VALIDATE OK: <slug> phase N` or
+  `VALIDATE FAIL: <slug> phase N — k handoff problem(s)` and exits 0, 1 or 70; a phase with no handoff
+  yet is OK. The Stop hook holds a finishing session on it, once.
 - `scripts/new-handoff.sh <slug> <N> <title> [status] [--qa] [--force]` — scaffold the phase handoff
   and its `INDEX.md` row; fills `depends_on`/`blocks` and the `## ▶ Start next phase(s)` pointer.
   `status` is one of `complete | in-progress | blocked | pending` (default `complete`); `--force`
@@ -56,7 +70,11 @@ and says so when the skill you loaded is at another one: then the prompt and `$P
   S] [--scope CSV] [--session ID] [--worktree PATH] [--branch NAME] [--here] [--git] [--force]` —
   cooperative phase locks under `docs/handoffs/<slug>/.locks/`. `conflicts` asks across every plan
   (exit 0 clear, 1 collides); a branch AND a tree carve two intersecting scopes apart
-  (`references/conventions.md` §Locking).
+  (`references/conventions.md` §Locking). `-h`/`--help` prints the header's usage block, every flag
+  named, and exits 0; no argument prints it on stderr and exits 2 (#437). `<slug> mirror-file
+  <gate-status.md|gate-delegations.md|landing.md>` is the console's: it commits that one file it
+  wrote, alone (`gate-status.md` with its `gate-notes/`), never pulled or pushed — any other path exits
+  2 (N-52).
 - `scripts/phase-lane.sh <slug> <create|merge|remove|list> <N> [--qa R] [--detach] [--repo TOKEN]
   [--owner ID] [--force]` — a hand checkout of your own under `<root>/.worktrees/hand/`.
 - `scripts/phase-landing.sh <slug> <N> <state> [--repo KEY] [--policy WORD] [--ref REF] [--sha SHA]
@@ -68,6 +86,14 @@ and says so when the skill you loaded is at another one: then the prompt and `$P
   phase's `- **QA:**` bullet.
 - `scripts/wait-budget.sh <slug> [--phase N [--ref REF]…] <max>` · `<slug> [--phase N] --count <n>` —
   the writer for `**Wait budget:**` / `- **Waits on:**` and `**Wait count:**`.
+- `scripts/phase-job.sh run [--heavy] --sentinel <file> [--log <file>] -- <command…>` · `--help` — a
+  session's own long job: forks ONE detached wrapper (its own process group, stdin from `/dev/null`,
+  output to the log, default `<sentinel>.log`) and returns at once, printing `job <id>`, `pid <wrapper>`,
+  `sentinel <path>`, `log <path>`. With `--heavy` the wrapper first waits for a seat in the machine's
+  heavy-job budget (a `session-job` token held by the wrapper's pid, a waiting marker meanwhile), runs the command, releases the seat and writes its exit code to the
+  sentinel LAST (a temp file, then a rename), so the file's existence means the job is over. An existing
+  sentinel, a missing `--sentinel` or command, or an unknown flag exits 2. Pair it with `waiting-external
+  --watch cmd:"test -f <file>"`. `PE_JOB_BUDGET` is a test knob.
 - `scripts/phase-tasks.sh <slug> <N> <reset|create|update> [--id ID] [--subject TEXT] [--status
   pending|in_progress|completed|deleted] [--active-form TEXT]` — the session's task list ("What it is
   doing"); `deleted` belongs to `update` alone.
@@ -99,21 +125,33 @@ and says so when the skill you loaded is at another one: then the prompt and `$P
 - `scripts/decisions.sh <slug> [--phase N] answer <key> --value TEXT | waive <key> --reason TEXT |
   promote --from-ruling <id> --key <key> | list` with `[--by WHO] [--blocking yes|no] [--evidence
   TEXT]` — the writer for `decisions.md`, merged over the plan's `## Decisions`.
-- `scripts/gate-approve.sh <slug> <N> [--by WHO] [--note TEXT] [--revoke]` — record or revoke a gate
-  clearance in `gate-status.md`; commit and push it.
+- `scripts/gate-approve.sh <slug> <N> [--by WHO] [--note TEXT] [--revoke] [--delegation ID]` — record
+  or revoke a gate clearance in `gate-status.md`, its note whole in `gate-notes/phase-NN.md` (at most
+  `GATE_NOTE_MAX` characters, else exit 2); commit and push both. `<slug> --delegate WHO --expires
+  ISO|Nd [--phases LIST] [--class WORD] [--covers WORDS]` grants a delegation (a person's door only) and
+  `<slug> --revoke-delegation ID` ends one (any door), both in `gate-delegations.md`; `--delegation ID`
+  records the delegate's approval, Door `delegated:<ID>` (plan-format §Gated phases).
 - `scripts/repair-artefacts.sh <slug> [--apply] [--reset-not-started N[,N…]]` — the deterministic
   repair of an INDEX cell, a handoff's `depends_on`, an expired lock and a never-started `blocked`
   marker; it reports by default.
 - `scripts/close-plan.sh <slug> [--status abandoned|superseded|complete] [--reason "…"] [--reopen]
   [--force]` — the stored decision "does anyone still care?"; `complete` is refused while work is
-  unlanded or a `plan:<slug>` issue is open, and (even with `--force`) while the plan's
-  `## Not yet specified` section holds a line. Ask with `phase-graph.sh <slug> --closed`.
+  unlanded or a `plan:<slug>` issue is open — in the docs root and every NESTED submodule of it — and
+  (even with `--force`) while the plan's `## Not yet specified` section holds a line. Ask with
+  `phase-graph.sh <slug> --closed`. `-h`/`--help` and the slug rule are `new-plan.sh`'s: a leading `-`
+  or a slug that is not kebab-case exits 2 before the plan is read, so a stray
+  `docs/plans/--help.md` is never closed by a flag (a person deletes it).
 - `scripts/amend-plan.sh <slug> --title "…" --size S|M|L --repos <csv> --depends <csv|-> [--from <id>]
-  [--gate "<type> <value>"] [--goal "…"] [--date YYYY-MM-DD]` — the ONE writer of a plan amendment: a
-  `### Phase N` section numbered last, then its graph row, then the dated `*(Amendment K, …)*` note, then
-  the `phases:` count, each an atomic write in that order (#416); prints N; exit 2 on bad arguments, 1
-  (plan restored) when the lint finds a problem the original lacked (`references/plan-format.md`
-  §Amendments).
+  [--gate "<type> <value>"] [--goal "…"] [--date YYYY-MM-DD] [--blocks <csv>] [--exit "…"]…
+  [--verify "…"]…` — the ONE writer of a plan amendment: a `### Phase N` section numbered last, then
+  its graph row, then the dated `*(Amendment K, …)*` note, then the `phases:` count, each an atomic
+  write in that order (#416); prints N; exit 2 on bad arguments, 1 (plan restored) when the lint finds
+  a problem the original lacked (`references/plan-format.md` §Amendments). `--blocks <csv>` makes each
+  named phase's row and `- **Depends on:**` bullet wait on the new phase (refused for a cycle, a phase
+  the plan lacks or a started one); `--exit` writes a numbered `- **Exit criteria:**` item and
+  `--verify` a backticked command, both repeatable, the row's Exit-criteria cell holding the texts
+  joined by `; `. Without `--blocks` one warning says the appended phase has no path into the release
+  tail (F57 says the same at every lint).
 
 ## Sourced, hooked and the operator's
 

@@ -160,12 +160,53 @@ test('a planted early exit reads red under the suite\'s own reporters, naming th
   assert.match(output, /suite gap: stops\.test\.mjs stopped part way — 1 of 3 tests reported/);
   assert.doesNotMatch(output, /suite gap: whole\.test\.mjs/);
   const rows = readFileSync(ledger, 'utf8').trim().split('\n');
-  assert.deepEqual(rows, ['stops.test.mjs\t3\t1', 'whole.test.mjs\t1\t1']);
+  assert.deepEqual(rows, ['stops.test.mjs\t3\t1\t3', 'whole.test.mjs\t1\t1\t1']);
   // Without the ledger the same run is green — which is the whole defect (#339).
   const bare = spawnSync(process.execPath, ['--test', '--test-force-exit', 'stops.test.mjs'], {
     cwd: dir, encoding: 'utf8', timeout: 60_000, env: childEnv(),
   });
   assert.equal(bare.status, 0, 'node --test alone reads the stopped file as green');
+});
+
+test('a test registered after a slow top-level await is red under the ledger reporter, naming the declared and reported counts, and green once moved above the await', () => {
+  // N-40 (steady-console phase 33): under `--test-force-exit` the runner exits
+  // the module the moment the tests it knows are done — so a registration that
+  // follows a top-level `await` that follows a registration never runs, and the
+  // run reads green without it. The ledger's fourth column counts what the file
+  // DECLARES, and the gap names both counts.
+  const dir = mkdtempSync(join(tmpdir(), 'pc-suite-late-'));
+  TRASH.push(dir);
+  const ledger = join(dir, 'ledger.tsv');
+  const flags = ['--test-force-exit', '--test-reporter=spec', '--test-reporter-destination=stdout',
+    `--test-reporter=${join(SKILL_DIR, 'viewer', 'test', 'suite-ledger.mjs')}`, `--test-reporter-destination=${ledger}`];
+  const late = [
+    "import { test } from 'node:test';",
+    "test('first', () => {});",
+    'await new Promise((r) => setTimeout(r, 150));',
+    "test('second, registered after the await', () => {});",
+    '',
+  ].join('\n');
+  writeFileSync(join(dir, 'late.test.mjs'), late);
+  const red = spawnSync(process.execPath, ['--test', ...flags, 'late.test.mjs'], {
+    cwd: dir, encoding: 'utf8', timeout: 60_000, env: childEnv(),
+  });
+  const output = `${red.stdout}${red.stderr}`;
+  assert.equal(red.status, 1, `the late registration must fail the run:\n${output}`);
+  assert.match(output,
+    /suite gap: late\.test\.mjs declares 2 top-level tests and reported 1 — a test registered after a top-level await never ran under --test-force-exit/);
+  assert.deepEqual(readFileSync(ledger, 'utf8').trim().split('\n'), ['late.test.mjs\t1\t1\t2']);
+  // Green once the registration moves above the await.
+  writeFileSync(join(dir, 'late.test.mjs'), [
+    "import { test } from 'node:test';",
+    "test('first', () => {});",
+    "test('second, above the await', () => {});",
+    'await new Promise((r) => setTimeout(r, 150));',
+    '',
+  ].join('\n'));
+  const green = spawnSync(process.execPath, ['--test', ...flags, 'late.test.mjs'], {
+    cwd: dir, encoding: 'utf8', timeout: 60_000, env: childEnv(),
+  });
+  assert.equal(green.status, 0, `${green.stdout}${green.stderr}`);
 });
 
 test('a node test line the console runs carries the ledger through NODE_OPTIONS, and reads a stop as red', async () => {

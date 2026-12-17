@@ -38,13 +38,16 @@
  * thing that cannot proceed without you is the row you came to see.
  */
 
+import { scopeOfRow } from '@shared/scope.js';
 import { describeWord, type StatusView } from '@shared/status-model.js';
 import { taskSummary } from '@shared/task-model.js';
 import type { SessionVocab } from '@/ui/status';
 import type {
   AccountView,
+  FleetClaimRow,
   ForeignSession,
   LaneLiveness,
+  LockRow,
   PhaseRecord,
   PhaseTask,
   PlanDetail,
@@ -57,6 +60,7 @@ import { endedLabel, foreignVehicle, otherSessions, type NowLane } from '@/data/
 import { defineFilters, defineSorts, matchesWords, words } from '@/lib/list-model';
 import { accountName } from '@/shell/limits';
 import { phaseHref, runHref, sessionsHref } from '@/shell/routes';
+import { EVERYTHING, behindOf, sessionRepos, type RowRepo, type Waiter } from './repos';
 
 /* ------------------------------------------------------------------ *
  * The kinds
@@ -199,6 +203,16 @@ export interface SessionRow {
   conversation?: string;
   /** A lane's run's own checkout, when it has one. */
   worktree?: string;
+  /** The repositories it works in, each marked (`repos.ts`) — absent for a shell or a session in none. */
+  repos?: readonly RowRepo[];
+  /** The phase claims it holds here — what the tooltip and the opened row list. */
+  locks?: readonly LockRow[];
+  /** The phases queued behind those claims (`repos.ts`). */
+  behind?: readonly Waiter[];
+  /** A console's read-only session: its tools cannot write, so it holds nothing. */
+  holdsNothing?: true;
+  /** Which of a person's terminals a reported session is in (N-25). */
+  terminal?: { tty?: string; pid?: number };
   /**
    * The record the row was BUILT FROM — printed in the inspector's Raw tab,
    * never read: a branch on it would make it a fifth view of the same facts.
@@ -257,11 +271,24 @@ export function sessionRows(input: {
   details?: ReadonlyMap<string, PlanDetail> | undefined;
   /** The registry's accounts — what names an account id. */
   accounts?: readonly AccountView[] | undefined;
+  /** Every phase claim in the source (`GET /api/locks`). */
+  locks?: readonly LockRow[] | undefined;
+  /** Every other console's live claim (Pro). */
+  elsewhere?: readonly FleetClaimRow[] | undefined;
+  /** The phases other consoles have queued behind this one's claims (Pro). */
+  waiters?: readonly Waiter[] | undefined;
   now?: number;
 }): SessionRow[] {
   const now = input.now ?? Date.now();
   const rows: SessionRow[] = [];
   const pending = (input.approvals ?? []).filter((card) => card.status === 'pending');
+  const locks = input.locks ?? [];
+  const claims = input.elsewhere;
+  const waiters = input.waiters;
+  const registry = new Map((input.foreign ?? []).map((session) => [session.sessionId, session]));
+  /** The claims a conversation holds by name, and what the column says of them. */
+  const claimedBy = (conversation: string | undefined) =>
+    conversation ? locks.filter((lock) => lock.session === conversation) : [];
 
   for (const lane of input.lanes ?? []) {
     const card = pending.find((a) => a.runId === lane.runId && (a.phase == null || a.phase === lane.phase));
@@ -269,6 +296,12 @@ export function sessionRows(input: {
     // 105, #193): which line of which pass, and it is live.
     const check = lane.check ? checkLabel(lane.check) : null;
     const started = lane.startedAt ? Date.parse(lane.startedAt) : undefined;
+    // The row's LAST clock is the lane's last output, as a pty's is its last
+    // output and a foreign session's its last sighting: a lane that has worked
+    // for three hours was heard from seconds ago, not three hours ago. Its
+    // start stays the row's `createdAt`; a lane with no liveness yet falls back.
+    const output = lane.liveness?.lastOutputAt ? Date.parse(lane.liveness.lastOutputAt) : undefined;
+    const heard = output != null && Number.isFinite(output) ? output : started;
     const facts = laneFacts(lane, input);
     const title = lane.title ?? phaseTitle(input.details?.get(lane.slug), lane.phase);
     rows.push({
@@ -280,11 +313,21 @@ export function sessionRows(input: {
       href: runHref(lane.slug),
       lane: { slug: lane.slug, phase: lane.phase, runId: lane.runId },
       live: lane.status === 'running' || check != null,
-      ...(started != null && Number.isFinite(started) ? { startedAt: started, createdAt: started } : {}),
+      ...(heard != null && Number.isFinite(heard) ? { startedAt: heard } : {}),
+      ...(started != null && Number.isFinite(started) ? { createdAt: started } : {}),
       vocab: 'phase',
       view: describeWord('phase', lane.status),
       ...facts,
       ...(card ? { attention: { kind: 'permission' as const, since: card.createdAt } } : {}),
+      ...held(
+        locks.filter(
+          (lock) =>
+            lock.slug === lane.slug &&
+            lock.phase === lane.phase &&
+            (!lock.runId || lock.runId === lane.runId),
+        ),
+        { granted: phaseRepos(input.details?.get(lane.slug), lane.phase), claims, waiters },
+      ),
       record: lane,
     });
   }
@@ -311,6 +354,14 @@ export function sessionRows(input: {
       // A QA reviewer's list, folded by the server from its inbox — the one
       // pty whose list the console can see.
       ...(session.tasks?.length ? { tasks: session.tasks, ...progressOf(session.tasks) } : {}),
+      // A claude pty is its conversation in the registry: its claims, and what it holds.
+      ...(claude && session.meta?.claudeSessionId
+        ? held(claimedBy(session.meta.claudeSessionId), {
+            record: registry.get(session.meta.claudeSessionId),
+            claims,
+            waiters,
+          })
+        : {}),
       record: session,
     });
   }
@@ -343,6 +394,21 @@ export function sessionRows(input: {
       ...(session.presence === 'live' && session.waiting
         ? { attention: { kind: session.waiting.kind, since: session.waiting.since } }
         : {}),
+      ...held(claimedBy(session.sessionId), {
+        record: session,
+        claims,
+        waiters,
+        runId: /^autopilot\/(.+)$/.exec(session.owner ?? '')?.[1],
+      }),
+      // Which terminal, for a person's own session.
+      ...(session.kind === 'foreign' && (session.tty || session.pid)
+        ? {
+            terminal: {
+              ...(session.tty ? { tty: session.tty } : {}),
+              ...(session.pid ? { pid: session.pid } : {}),
+            },
+          }
+        : {}),
       record: session,
     });
   }
@@ -355,6 +421,47 @@ export function sessionRows(input: {
       (b.startedAt ?? 0) - (a.startedAt ?? 0) ||
       a.label.localeCompare(b.label),
   );
+}
+
+/** Which of a person's terminals, as a person looks for it: "ttys003, pid 22334". */
+export function terminalLine(terminal: { tty?: string; pid?: number }): string {
+  return [terminal.tty, terminal.pid ? `pid ${terminal.pid}` : ''].filter(Boolean).join(', ');
+}
+
+/** A lane's grant: the Repos cell of the phase it runs, when the plan detail has landed. */
+function phaseRepos(detail: PlanDetail | undefined, phase: number): string[] | undefined {
+  const row = detail?.phases?.find((view) => view.phase === phase)?.row;
+  return row ? scopeOfRow(row.repos) : undefined;
+}
+
+/** A row's claims and the repositories they and it name (`repos.ts`) — nothing where there is nothing. */
+function held(
+  locks: readonly LockRow[],
+  from: {
+    granted?: readonly string[] | undefined;
+    record?: ForeignSession | undefined;
+    claims?: readonly FleetClaimRow[] | undefined;
+    waiters?: readonly Waiter[] | undefined;
+    runId?: string | undefined;
+  },
+): Pick<SessionRow, 'repos' | 'locks' | 'behind' | 'holdsNothing'> {
+  const readOnly = from.record?.readOnly === true || from.record?.holds?.basis === 'read-only';
+  const repos = readOnly
+    ? []
+    : sessionRepos({
+        locks,
+        granted: from.granted,
+        holds: from.record?.holds,
+        claims: from.claims,
+        runId: from.runId,
+      });
+  const behind = behindOf(locks, from.waiters);
+  return {
+    ...(repos.length ? { repos } : {}),
+    ...(locks.length ? { locks } : {}),
+    ...(behind.length ? { behind } : {}),
+    ...(readOnly ? { holdsNothing: true as const } : {}),
+  };
 }
 
 /** A phase's title in its plan's detail, when the detail has landed. */
@@ -459,10 +566,18 @@ function laneFacts(
  * ------------------------------------------------------------------ */
 
 const byLive = (a: SessionRow, b: SessionRow) => Number(b.live) - Number(a.live);
+/** By the first repository named, rows that name none last. */
+const byRepo = (a: SessionRow, b: SessionRow) => {
+  const left = a.repos?.[0]?.token;
+  const right = b.repos?.[0]?.token;
+  if (left === undefined || right === undefined)
+    return Number(left === undefined) - Number(right === undefined);
+  return left.localeCompare(right);
+};
 const byLabel = (a: SessionRow, b: SessionRow) => a.label.localeCompare(b.label);
 const byRecency = (a: SessionRow, b: SessionRow) => (b.startedAt ?? 0) - (a.startedAt ?? 0) || byLabel(a, b);
 
-export type SessionSortId = 'activity' | 'created' | 'kind';
+export type SessionSortId = 'activity' | 'created' | 'kind' | 'repo';
 
 export const { SORTS, isSortId, sortRows } = defineSorts<SessionRow, SessionSortId>(
   {
@@ -485,6 +600,12 @@ export const { SORTS, isSortId, sortRows } = defineSorts<SessionRow, SessionSort
       blurb: 'The four kinds in the order the groups use, each newest first.',
       compare: (a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || byLive(a, b) || byRecency(a, b),
     },
+    repo: {
+      label: 'Repo',
+      hint: 'the repository each works in',
+      blurb: 'Rows of one repository together, by name; the rows that work in none come last.',
+      compare: (a, b) => byRepo(a, b) || byLive(a, b) || byRecency(a, b),
+    },
   },
   { pin: (row) => Boolean(row.attention) },
 );
@@ -499,6 +620,8 @@ export type SessionFilters = {
   query: string;
   /** One `SessionGroupKind`, or every kind. A word the list does not offer reads as every kind. */
   kind: string;
+  /** One repository token — the rows that work in it. */
+  repo: string;
 };
 
 export const { NO_FILTERS, applyFilters, activeCount } = defineFilters<SessionRow, SessionFilters>({
@@ -510,13 +633,17 @@ export const { NO_FILTERS, applyFilters, activeCount } = defineFilters<SessionRo
       // The directory is the only thing that tells eight `zsh` shells apart,
       // and an id is what a lock, a journal line or a `--resume` command hands you.
       matchesWords(
-        `${row.label} ${row.detail ?? ''} ${row.id ?? ''} ${row.sessionId ?? ''} ${row.conversation ?? ''}`,
+        `${row.label} ${row.detail ?? ''} ${row.id ?? ''} ${row.sessionId ?? ''} ${row.conversation ?? ''} ${row.repos?.map((repo) => repo.token).join(' ') ?? ''} ${row.terminal?.tty ?? ''}`,
         terms as string[],
       ),
   },
   kind: {
     initial: '',
     keep: (row, value) => row.kind === value,
+  },
+  repo: {
+    initial: '',
+    keep: (row, value) => Boolean(row.repos?.some((repo) => repo.token === value)),
   },
 });
 
@@ -533,6 +660,16 @@ export function kindCounts(rows: readonly SessionRow[]): Record<SessionGroupKind
   >;
   for (const row of rows) counts[row.kind]++;
   return counts;
+}
+
+/** The repositories the rows name, each with how many rows name it — by name, "everything" last. */
+export function repoCounts(rows: readonly SessionRow[]): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const row of rows)
+    for (const repo of row.repos ?? []) counts.set(repo.token, (counts.get(repo.token) ?? 0) + 1);
+  return [...counts].sort(
+    ([a], [b]) => Number(a === EVERYTHING) - Number(b === EVERYTHING) || a.localeCompare(b),
+  );
 }
 
 /* ------------------------------------------------------------------ *

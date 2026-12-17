@@ -24,7 +24,9 @@
  */
 
 import { CAPABILITY_WORDS } from '@shared/capability-model.js';
-import type { ConsoleState } from '@/data/api';
+import type {
+  ConsoleState,
+} from '@/data/api';
 import { settingsHref } from '@/shell/routes';
 import {
   Mono,
@@ -76,6 +78,7 @@ function FlagRows({
     </ul>
   );
 }
+
 
 export function UnitGroup({ state }: { state: ConsoleState }) {
   const field = (flag: string): boolean => {

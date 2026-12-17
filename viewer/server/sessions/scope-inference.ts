@@ -12,9 +12,12 @@
  *  - the paths its Edit / Write / MultiEdit / NotebookEdit calls named;
  *  - the repositories it CHANGED — each edited path's repository, and every
  *    directory it ran a changing `git -C <dir> <verb>` in;
- *  - the plans its `phase-lock.sh` / `phase-graph.sh` calls named, with the
- *    `DOCS_ROOT=` the call set — a plan of ANOTHER docs root is evidence the
- *    session works there, and a lock call's `--scope` is its own word.
+ *  - the phases it CLAIMED (`phase-lock.sh … claim N`, its `--scope` its own
+ *    word) while their locks are on disk — and the plans its `phase-lock.sh` /
+ *    `phase-graph.sh` calls named, with the `DOCS_ROOT=` the call set, as
+ *    evidence of WHERE it works: a plan of ANOTHER docs root says it works
+ *    there. Naming a phase of this root holds nothing (steady-console phase 8,
+ *    N-5): a `conflicts`, a `status`, a `mirror` or a board read is a read.
  *
  * Read from the transcript's tail, incrementally (`TranscriptReader`), because
  * the peer feed asks on every admission scan and a transcript only grows.
@@ -62,8 +65,18 @@ const MAX_PLANS = 64;
 const MAX_EVIDENCE = 6;
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-/** The `git` verbs that change a repository — a `git -C <dir> <verb>` touches `<dir>`. */
-const GIT_CHANGING = /\bgit\s+-C\s+("([^"]+)"|'([^']+)'|([^\s;&|]+))\s+(commit|add|rm|mv|checkout|switch|merge|rebase|reset|restore|stash|apply|am|cherry-pick|revert|pull)\b/g;
+/**
+ * The `git` verbs that change a repository — a `git -C <dir> <verb>` touches
+ * `<dir>`. The verb ends where the shell ends a word (steady-console phase 8,
+ * #507): whitespace, `;`, `&`, `|`, `)` or the end of the command. A `\b`
+ * there also ended it before a `-`, so the reads a supervisor runs to prove a
+ * landing — `merge-base`, `merge-tree` — and `commit-tree`, `checkout-index`
+ * each counted as the verb they begin with and held the repository for ten
+ * minutes.
+ */
+const GIT_CHANGING = /\bgit\s+-C\s+("([^"]+)"|'([^']+)'|([^\s;&|]+))\s+(commit|add|rm|mv|checkout|switch|merge|rebase|reset|restore|stash|apply|am|cherry-pick|revert|pull)(?=[\s;&|)]|$)/g;
+/** `git stash list` and `git stash show` read the stash; every other `stash` form changes the tree (#507). */
+const STASH_READ = /^\s+(?:list|show)(?=[\s;&|)]|$)/;
 const SCRIPT_CALL = /phase-(lock|graph)\.sh\s+([A-Za-z0-9][A-Za-z0-9._-]*)([^;&|\n]*)/g;
 const DOCS_ROOT_SET = /\bDOCS_ROOT=("([^"]+)"|'([^']+)'|([^\s;&|]+))/;
 const LOCK_PHASE = /^\s+(claim|conflicts|release|status|mirror)\s+(\d+)/;
@@ -75,8 +88,12 @@ export type Touch = { path: string; dir?: true; at?: number };
 export type PlanTouch = { slug: string; docsRoot?: string; phase?: number; verb?: LockVerb; scope?: string[]; at?: number };
 export type SessionTouches = { paths: Touch[]; plans: PlanTouch[] };
 
-/** How a session's scope was read — the words the queue and the run card show. */
-export type ScopeBasis = 'declared' | 'touched' | 'unknown' | 'elsewhere' | 'nothing';
+/**
+ * How a session's scope was read — the words the queue and the run card show.
+ * `read-only` (steady-console phase 8, #459): a session the console spawned
+ * with tools that cannot write — registered and listed, holding nothing.
+ */
+export type ScopeBasis = 'declared' | 'touched' | 'unknown' | 'elsewhere' | 'nothing' | 'read-only';
 
 export type InferredScope = {
   /** What it holds. Empty holds nothing. */
@@ -113,6 +130,7 @@ export function touchesOf(jsonl: string): SessionTouches {
       if (use.name !== 'Bash' || typeof use.input.command !== 'string') continue;
       const command = use.input.command;
       for (const m of command.matchAll(GIT_CHANGING)) {
+        if (m[5] === 'stash' && STASH_READ.test(command.slice((m.index ?? 0) + m[0].length))) continue;
         const dir = quoted(m, 1);
         if (dir?.startsWith('/')) out.paths.push({ path: dir, dir: true, ...stamp });
       }
@@ -485,8 +503,12 @@ const clock = (at: number | undefined): string => (at != null && Number.isFinite
 /**
  * What a session holds in `root`, and why.
  *
- * In order: a declared `PE_SCOPE` is its own word; what it touched under the
- * root, held until `PEER_CLAIM_WINDOW_MS` after its LAST touch there (an idle
+ * In order: a session the console spawned with tools that cannot write holds
+ * nothing (`read-only`, steady-console phase 8, #459 — the spawn door says so
+ * through `PE_READ_ONLY`, the hook as `read_only`, the registry as
+ * `readOnly`); a declared `PE_SCOPE` is its own word; what it touched under the
+ * root — an edit, a changing git verb, a `claim` whose lock is on disk —
+ * held until `PEER_CLAIM_WINDOW_MS` after its LAST touch there (an idle
  * terminal lapses, an active one keeps holding); evidence that it works
  * ELSEWHERE — every edit outside, or a plan of another docs root — holds
  * nothing; and with no evidence at all, the unknown lease: what its cwd could
@@ -504,7 +526,7 @@ const clock = (at: number | undefined): string => (at != null && Number.isFinite
  */
 export function inferSessionScope(input: {
   root: string;
-  record: { scope?: string; cwd: string; startedAt?: string; resumedAt?: string; configDir?: string };
+  record: { scope?: string; cwd: string; startedAt?: string; resumedAt?: string; configDir?: string; readOnly?: boolean };
   touches: SessionTouches | null;
   /** This root's plans: a phase's scope, `[]` for a plan with no phase named, undefined for a plan it does not have. */
   planScope?: (slug: string, phase?: number) => string[] | undefined;
@@ -517,6 +539,9 @@ export function inferSessionScope(input: {
   now: number;
 }): InferredScope {
   const { record, now } = input;
+  // Its tools cannot write, so there is nothing for a lease to protect (#459):
+  // registered and listed, holding nothing — whatever it read or declared.
+  if (record.readOnly) return { scope: [], basis: 'read-only', evidence: ['spawned by the console with tools that cannot write'] };
   const declared = parseScope(record.scope ?? '');
   if (declared.length) return { scope: declared, basis: 'declared', evidence: [`declared PE_SCOPE ${declared.join(',')}`] };
 
@@ -576,8 +601,12 @@ export function inferSessionScope(input: {
       return;
     }
     if (ours === undefined) { elsewhere = true; note(away, `named plan ${plan.slug}, not a plan of this root`); return; }
+    // Only a claim holds (N-5): naming a phase of this root — a `conflicts`, a
+    // `status`, a `mirror`, any board read — is a read, and no evidence of
+    // where the session works either, so it falls through to the leases below.
+    if (plan.verb !== 'claim' || plan.phase == null) return;
     for (const token of ours) hold(token, plan.at);
-    if (ours.length) held.push({ line: `named ${named}`, ...(plan.at != null ? { at: plan.at } : {}) });
+    if (ours.length) held.push({ line: `claimed ${named}`, ...(plan.at != null ? { at: plan.at } : {}) });
   });
 
   if (inside.length) {

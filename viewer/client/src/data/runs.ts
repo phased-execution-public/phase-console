@@ -16,7 +16,7 @@ import type {
   WeekReportAnswer,
 } from '@shared/wire/runs.js';
 import { q, request } from './http';
-import { keys } from './keys';
+import { keys, runsOfPlanKey } from './keys';
 
 /** The measured shapes this module reads — the wire's (`shared/wire/runs.js`), re-exported for their importers. */
 export type {
@@ -162,7 +162,8 @@ export function useRunRecords(slugs: readonly string[], enabled = true) {
 }
 
 /**
- * Every run of every plan, newest first — each one's WHOLE record.
+ * One plan's runs, newest first — each one's WHOLE record (`?view=full&slug=`;
+ * steady-console phase 7, N-15: there is no answer carrying every run whole).
  *
  * What the 6.2 pages draw, and nothing new should: on a console with history
  * the whole list is megabytes, re-read on every phase event (#234). A list
@@ -174,11 +175,11 @@ export function useRunRecords(slugs: readonly string[], enabled = true) {
  * the dashboard's live strip — would drop to a skeleton every few seconds
  * precisely while there is something to watch.
  */
-export function useRuns(enabled = true) {
+export function useRuns(slug: string | undefined, enabled = true) {
   return useQuery({
-    queryKey: keys.runs(),
-    queryFn: api.runs,
-    enabled,
+    queryKey: runsOfPlanKey(slug ?? ''),
+    queryFn: () => api.runs(slug ?? ''),
+    enabled: enabled && Boolean(slug),
     placeholderData: keepPreviousData,
   });
 }

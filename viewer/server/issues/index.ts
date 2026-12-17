@@ -112,6 +112,8 @@ export type IssueBrief = {
 /** What the ticket door gets back: what resolved, and what did not. */
 export type ResolvedIssues = { issues: IssueBrief[]; unknown: string[] };
 
+type ProvenanceLookup = (nameWithOwner: string, number: number) => IssueProvenance | undefined;
+
 export type IssuesStoreOptions = {
   /** The console's source directory, or nothing when none is open. */
   root: () => string | undefined;
@@ -125,8 +127,14 @@ export type IssuesStoreOptions = {
    * did (phase 12). Answered from the plans' issue ledgers by the Pro half;
    * absent — the free console, or a test — means no issue carries a chip.
    * Joined on every `list()`, never written into the cache.
+   *
+   * A FACTORY, asked once per `list()` (steady-console phase 6, N-57, #654): it
+   * answers the lookup for that one build. The lookup was a per-issue question
+   * the Pro half answered by reading every plan's ledger — 1,984 issues x 66
+   * ledgers on the hub — so the Pro half now keeps an index, refreshed only for
+   * a ledger that moved, and hands the store the lookup over it.
    */
-  provenance?: (nameWithOwner: string, number: number) => IssueProvenance | undefined;
+  provenanceIndex?: () => (nameWithOwner: string, number: number) => IssueProvenance | undefined;
   /**
    * Which phases of a LOCAL plan name an issue on their `Fixes:` line
    * (control-tower phase 118, `fixes.ts`) — what turns "planned in
@@ -198,13 +206,18 @@ export class IssuesStore {
    * and the failure — the two facts a person needs to decide whether to trust
    * what they are looking at.
    */
-  list(): IssuesPayload {
+  list(only: { key?: string; provenance?: boolean } = {}): IssuesPayload {
     const at = this.now;
-    const repos = this.repos().map((repo) => this.rowFor(repo, at));
+    // One lookup per build, not one per issue — and none for a caller (the
+    // dedupe) that reads titles and bodies alone (steady-console phase 6, N-57).
+    const lookup = only.provenance === false ? undefined : this.opts.provenanceIndex?.();
+    const repos = this.repos()
+      .filter((repo) => only.key === undefined || repo.key === only.key)
+      .map((repo) => this.rowFor(repo, at, lookup));
     return { at, refreshing: this.inFlight.size > 0, repos };
   }
 
-  private rowFor(repo: ListedRepo, at: number): RepoIssues {
+  private rowFor(repo: ListedRepo, at: number, lookup: ProvenanceLookup | undefined): RepoIssues {
     const base = {
       key: repo.key,
       label: repo.label,
@@ -250,7 +263,7 @@ export class IssuesStore {
         : {}),
       ...(fetchedAt != null ? { fetchedAt, ageMs } : {}),
       ...(cache?.truncated ? { truncated: true } : {}),
-      issues: this.joined(name, cache?.issues ?? []),
+      issues: this.joined(name, cache?.issues ?? [], lookup),
     };
   }
 
@@ -260,8 +273,7 @@ export class IssuesStore {
    * COPIES, so the cache is never written with either: it holds GitHub's
    * answer, and a derivation of it is recomputed from the plans as they stand.
    */
-  private joined(nameWithOwner: string, issues: readonly Issue[]): Issue[] {
-    const lookup = this.opts.provenance;
+  private joined(nameWithOwner: string, issues: readonly Issue[], lookup: ProvenanceLookup | undefined): Issue[] {
     const fixes = this.opts.fixes;
     return issues.map((issue) => {
       const provenance = lookup?.(nameWithOwner, issue.number);

@@ -41,7 +41,9 @@ const {
   overRoundBudget, roundBudgetUsd,
 } = await import('../server/runner/qa-recover.ts');
 import type { SpawnFn, SpawnOutcome, SpawnRequest } from '../server/runner/spawn.ts';
-import { stubRepo, VALIDATE_OK_SH } from './fixtures/repo.ts';
+import { stubRepo, VALIDATE_OK_SH } from './fixtures/repo.ts';const { Service } = await import('../server/service.ts');
+
+
 
 /* ------------------------------------------------------------------ *
  * The pure half — words and arithmetic, no process
@@ -570,7 +572,7 @@ test('QA round 1 (M4): the `fresh` STRATEGY does not make qa-rerun board fresh o
  * The SERVICE's own doors — the refusals that stand before any spawn
  * ------------------------------------------------------------------ */
 
-const { Service } = await import('../server/service.ts');
+
 
 /**
  * A console over the stub root, allowed to run and to write.

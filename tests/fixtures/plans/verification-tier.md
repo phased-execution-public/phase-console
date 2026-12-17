@@ -2,7 +2,7 @@
 slug: verification-tier
 created: 2026-10-26
 status: active
-phases: 4
+phases: 5
 handoffs: docs/handoffs/verification-tier/
 memory: project_verification-tier
 ---
@@ -23,6 +23,7 @@ memory: project_verification-tier
 | 2 | A release | 1 | — | r | x |
 | 3 | Unbolded, upper case | 2 | — | r | x |
 | 4 | An unreadable bullet | 3 | — | r | x |
+| 5 | Tier first, with a CI-marked line | 4 | — | r | x |
 
 ## Phases
 
@@ -44,3 +45,8 @@ memory: project_verification-tier
 - **Verification tier:** sometimes
 - **Verification:**
   - `true`
+
+### Phase 5 — Tier first, with a CI-marked line
+- **Verification tier:** full
+- **Verification:**
+  - `node scripts/check.sh # ci: verify-check`

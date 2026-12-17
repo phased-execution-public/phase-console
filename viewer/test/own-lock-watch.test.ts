@@ -18,6 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { SKILL_DIR } = await import('../server/config.ts');
 const { Service } = await import('../server/service.ts');
@@ -120,7 +121,7 @@ test('OL-1 — the script refuses a watch on the declarer\'s own lock with the c
   const dir = mkdtempSync(join(tmpdir(), 'pc-own-lock-sh-'));
   try {
     const outcome = join(dir, 'outcome.json');
-    const run = (...args: string[]) => spawnSync('/bin/bash', [join(SCRIPTS, 'phase-outcome.sh'), ...args], {
+    const run = (...args: string[]) => spawnSync(vettedBash(), [join(SCRIPTS, 'phase-outcome.sh'), ...args], {
       encoding: 'utf8',
       env: { PATH: process.env.PATH, HOME: dir, XDG_STATE_HOME: dir, PE_OUTCOME_FILE: outcome, PE_RULINGS_FILE: join(dir, 'r.ndjson') },
     });
@@ -174,14 +175,20 @@ test('OL-1 — supervised ingest: a declaration an older script wrote is refused
   assert.ok(errand?.how.includes(OWN_LOCK_WATCH_REFUSAL), errand?.how);
 });
 
-test('OL-1 — a lock watch on another phase\'s lock is still the lock wait it always was', async () => {
-  const { lines } = await runOnce({
+test('OL-1 — a lock watch on another phase\'s lock is the lock wait: parked on that watch, never a refusal', async () => {
+  const { state, lines, calls } = await runOnce({
     status: 'blocked', needs: 'lock', reason: 'lock held by someone/else', watch: ['lock:other-plan/3'],
   }, { autoRecover: false });
   assert.equal(lines.filter((l) => l.event === 'phase.watch-refused').length, 0);
-  // The stub's session re-declares the same wait each time the free lock lets
-  // it board again — every one of those is the lock wait, none a refusal.
-  assert.ok(lines.filter((l) => l.event === 'phase.outcome-lock-blocked').length >= 1);
+  // Parked on the holder's lock (steady-console phase 8, #552): one session,
+  // one declaration, and the watch clock's landing resumes it — it is no
+  // longer re-boarded fresh each time admission finds the scope free.
+  assert.equal(calls, 1, 'one session: the wait is a park, not a re-board');
+  const blocked = lines.filter((l) => l.event === 'phase.outcome-lock-blocked');
+  assert.equal(blocked.length, 1);
+  assert.equal(blocked[0].data.parked, 'poll-park');
+  assert.equal(state.phases['1'].status, 'waiting');
+  assert.deepEqual(state.phases['1'].declared?.watch, ['lock:other-plan/3']);
 });
 
 /* ---- the unsupervised door: a hand session's file through the inbox ---- */

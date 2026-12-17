@@ -32,7 +32,7 @@ plan: docs/plans/<slug>.md
 phase: <N>
 title: <kebab-title>
 status: complete            # complete | in-progress | blocked | pending
-completed: <YYYY-MM-DD>
+completed: <YYYY-MM-DDTHH:MM:SSZ>   # UTC, when new-handoff.sh scaffolded it; a handoff from before #661 carries a bare date
 next_phase: <N+1 | none>    # linear hint only; the live ready-set comes from phase-graph.sh
 depends_on: [<phases that had to finish before this one>]   # auto-filled from the plan graph
 blocks: [<phases that list this one as a dependency>]        # auto-filled from the plan graph

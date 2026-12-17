@@ -48,7 +48,7 @@ import { holdBinds } from './fleet-hold.ts';
 import { type ConvergeClock, REAL_CLOCK } from './converge.ts';
 import type { RunState, PhaseRecord } from './runner/state.ts';
 import {
-  pollableRefs, probeWatchRef, nextDueFor, declaredWindowOf, WATCH_FLOOR_MS, WATCH_CEILING_MS, WATCH_CMD_TIMEOUT_MS,
+  pollableRefs, probeWatchRef, nextDueFor, declaredWindowOf, WATCH_FLOOR_MS, WATCH_CEILING_MS, WATCH_CMD_TIMEOUT_MS, WATCH_CMD_BACKOFF_MS,
   MAX_CMD_RUNS_PER_PHASE, MAX_WATCH_REFS, watchEligible, cmdRefProblem, notRunDetail,
   type WatchProbeDeps, type WatchRefTarget, type WatchState, backstopVerdict,
 } from './watch-refs.ts';
@@ -119,6 +119,13 @@ export type WatchSchedulerDeps = {
    */
   fleetHold?: () => { at: string; by?: string; plans?: readonly string[] } | null | undefined;
   /**
+   * Does the machine's hold keep this plan's watches waiting? The service's
+   * `fleetHoldFor(slug)`: a release gate's hold (#434) past its ceiling, or
+   * scope-only, binds only a plan reaching the gated repository. Absent, the
+   * hold read through `holdBinds` with the slug alone, as before.
+   */
+  holdFor?: (slug: string) => unknown;
+  /**
    * Is `cmd:` execution switched on? Absent or false means a `cmd:` ref is
    * `unknown` — the console has not judged the command, it simply did not ask.
    */
@@ -154,6 +161,12 @@ export type WatchSchedulerDeps = {
   phaseDone?: WatchProbeDeps['phaseDone'];
   /** `verify:<slug>/<N>` — the declaring phase's red lines on a new head (`verify-watch.ts`). */
   verifyProbe?: WatchProbeDeps['verifyProbe'];
+  /**
+   * Why a `verify:` ref is refused at its DECLARATION, or null (steady-console
+   * phase 18, #492): no console verdict and no red proof — nothing to re-run.
+   * The timer asks `verifyProbe`, which reads the same as `unknown`.
+   */
+  verifyDeclared?: (target: Extract<WatchRefTarget, { kind: 'verify' }>) => Promise<string | null>;
   /** `unit:<host>/<unit>` (control-tower phase 121) — the service's one `UnitProber`. */
   unitProbe?: WatchProbeDeps['unitProbe'];
   /** `credential:<id>` — presence by name (control-tower phase 132); the service wires `probeCredential`. */
@@ -269,6 +282,14 @@ export class WatchScheduler {
   private inPass = false;
   /** `<slug>:<message>` failures already logged (`watch.run-failed`). */
   private runFailures = new Set<string>();
+  /**
+   * `<slug>:<phase>:<ref>` — a `cmd:` ref asked past its phase's wait budget
+   * because the phase's keep held a live job of its own (steady-console phase
+   * 14, #475). Once the keep names no job any more (the runner drops an ended
+   * job from it, `releaseEndedKeeps`), the ref is due at once for ONE last ask,
+   * and refused after it as any other ref past its budget is.
+   */
+  private keptJobRefs = new Set<string>();
   private again = false;
   /** When the last pass ENDED — what `snapshot` and the stall check read. */
   private lastPassAt: number | null = null;
@@ -410,7 +431,7 @@ export class WatchScheduler {
 
     const now = this.clock.now();
     for (const { slug, state } of runs) {
-      if (holdBinds(hold, slug)) continue;
+      if (this.holdsPlan(hold, slug)) continue;
       // One run's malformed record must not starve every other run's refs:
       // each run is its own try, and the failure is said with its slug.
       try {
@@ -480,6 +501,81 @@ export class WatchScheduler {
   }
 
   /**
+   * Every outstanding ref of every watch-eligible phase of ONE run, asked now
+   * (steady-console phase 18, #481) — what a wake asks before it starts the
+   * run again. Measured on hub 4123: a run woke on one phase's clock and
+   * parked again for a day behind another phase's `cmd:` ref that had landed
+   * eleven minutes earlier — the timer's next step for it was 45 minutes out,
+   * and nothing at the wake asked. Each ref is probed fresh (the pass cache
+   * may hold a verdict a back-off old) and folded through `apply` exactly as
+   * a pass folds it. A landing is FOLDED, never offered here: the wake's own
+   * start resumes the run, and `standingWait` will not restate a wait whose
+   * row reads `landed`, so the relaunch boards the phase — a second door (the
+   * healer's drive) would race that start. A wake that starts nothing leaves
+   * the landed row to the next pass, which re-delivers it. Saves what it
+   * wrote; a fleet hold on the plan asks nothing.
+   */
+  async probeOutstanding(slug: string, state: RunState): Promise<{
+    refs: { phase: number; ref: string; state: WatchState['state']; detail?: string }[];
+    landed: { phase: number; ref: string }[];
+  }> {
+    let hold: { by?: string; plans?: readonly string[] } | null | undefined;
+    try { hold = this.deps.fleetHold?.(); } catch { hold = null; }
+    if (this.holdsPlan(hold, slug)) return { refs: [], landed: [] };
+    try { this.passRuns = this.deps.runs(); } catch { this.passRuns = []; }
+    const now = this.clock.now();
+    const fresh = (target: WatchRefTarget): Promise<WatchState> =>
+      bounded(this.probeOf(target, WATCH_CMD_TIMEOUT_MS), WATCH_PROBE_BOUND_MS, (): WatchState => ({
+        ref: target.ref, state: 'unknown', detail: `not answered within ${Math.round(WATCH_PROBE_BOUND_MS / 1000)} s — asked again on its cadence`,
+      })).catch((error): WatchState => ({
+        ref: target.ref, state: 'unknown', detail: String((error as Error)?.message ?? error).slice(0, 160),
+      }));
+    const sink = { changed: false };
+    let changed = false;
+    const refs: { phase: number; ref: string; state: WatchState['state']; detail?: string }[] = [];
+    const landings: { phase: number; landed: WatchState }[] = [];
+    for (const record of Object.values(state.phases ?? {})) {
+      const due = this.dueFor(slug, record, Number.POSITIVE_INFINITY, sink);
+      if (!due.length) continue;
+      const asked = await this.askRecord(slug, state, record, due, now, fresh);
+      if (asked.changed) changed = true;
+      landings.push(...asked.landings);
+      for (const verdict of asked.verdicts) {
+        refs.push({ phase: record.phase, ref: verdict.ref, state: verdict.state, ...(verdict.detail ? { detail: verdict.detail.slice(0, 160) } : {}) });
+      }
+    }
+    if (changed || sink.changed) {
+      try { this.deps.save?.(slug, state); } catch { /* the verdicts are journalled by the caller */ }
+    }
+    return { refs, landed: landings.map((landing) => ({ phase: landing.phase, ref: landing.landed.ref })) };
+  }
+
+  /**
+   * The landings a wake folded (`probeOutstanding`), delivered once its own
+   * start has a live loop (steady-console phase 18, #481): each landed row of
+   * a phase still parked is offered exactly as a pass offers it, so the loop's
+   * own lanes resume the phase's session on what landed (`landWatch`) instead
+   * of the run parking again behind it. Never a second door: the caller
+   * delivers only to a run whose loop it started. Answers each outcome.
+   */
+  async deliverLanded(
+    slug: string, state: RunState, landed: readonly { phase: number; ref: string }[],
+  ): Promise<WatchLandingOutcome[]> {
+    const landings: { phase: number; landed: WatchState }[] = [];
+    for (const { phase, ref } of landed) {
+      const row = state.phases[String(phase)]?.watchState?.refs.find((r) => r.ref === ref);
+      if (row?.state !== 'landed') continue;
+      landings.push({ phase, landed: { ref, state: 'landed', ...(row.detail ? { detail: row.detail } : {}) } });
+    }
+    if (!landings.length) return [];
+    const offered = await this.offerLandings(slug, state, landings);
+    if (offered.changed) {
+      try { this.deps.save?.(slug, state); } catch { /* the landing is offered again by the timer */ }
+    }
+    return offered.outcomes;
+  }
+
+  /**
    * One record's due refs, asked and folded in — the body of a pass, shared
    * with `recheck`. `ask` is the pass cache on the timer and a fresh probe on
    * a person's press. Answers whether the record changed, the landings to
@@ -528,6 +624,13 @@ export class WatchScheduler {
       const stepEnd = stepWindowEndOf(record);
       const budgetEnd = target.kind === 'cmd' && !record.declared?.budgetSpent
         ? (stepEnd !== undefined ? stepEnd : waitBudgetEndOf(record)) : null;
+      // …and a phase whose KEEP still holds a live job of its own
+      // (steady-console phase 14, #475): its probe is that job's verdict, and
+      // the keep holds the tree until the job ends or a person lets it go, so
+      // the budget's end does not refuse it. Past the end it is asked on its
+      // slowest step, and once more when the job is gone — then refused.
+      const keptJob = budgetEnd !== null && now >= budgetEnd && target.kind === 'cmd' && stepEnd === undefined
+        ? this.keptJobAsk(`${slug}:${record.phase}:${target.ref}`, record) : null;
       // A `lock:` ref naming THIS phase's own lock never lands (#42): the
       // console holds that lock for the phase and releases it at the
       // session's closeout, so its release is the phase's own teardown and
@@ -548,7 +651,7 @@ export class WatchScheduler {
               ref: target.ref, state: 'refused' as const,
               detail: `run ${MAX_CMD_RUNS_PER_PHASE} times without landing — this console will not run it again`,
             }
-            : budgetEnd !== null && now >= budgetEnd
+            : budgetEnd !== null && now >= budgetEnd && !keptJob
               ? {
                 ref: target.ref, state: 'refused' as const,
                 detail: `${stepEnd !== undefined ? "the human step's window" : "the phase's wait budget"} ended `
@@ -569,6 +672,7 @@ export class WatchScheduler {
       if (this.apply(slug, state, record, target, verdict, now, {
         terminal: mintedHeld || refusedByName || (settledLanding && verdict.state === 'landed'),
         retire: refusedByName,
+        slowest: keptJob === 'running',
       })) changed = true;
       verdicts.push(verdict);
       // A settled landing re-read and still landed is not a new landing:
@@ -751,8 +855,26 @@ export class WatchScheduler {
         if (this.deps.resumeInFlight?.(slug, record.phase)) return false;
       }
       if (isPoked(target)) return true;
+      // Asked past its budget on a keep's live job, and the keep names no job
+      // any more: due now, for its one last ask (#475).
+      if (target.kind === 'cmd' && !record.keepsLane?.jobs?.length
+        && this.keptJobRefs.has(`${slug}:${record.phase}:${target.ref}`)) return true;
       return row.nextDueAt === undefined || row.nextDueAt <= now;
     });
+  }
+
+  /**
+   * A `cmd:` ref past its phase's wait budget, and the phase's keep (#475):
+   * `running` while the keep names a live job of its own — asked, on the
+   * slowest step — `last` for the one ask after that job is gone, and `null`
+   * when neither, which the budget refuses.
+   */
+  private keptJobAsk(key: string, record: PhaseRecord): 'running' | 'last' | null {
+    if (record.keepsLane?.jobs?.length) {
+      this.keptJobRefs.add(key);
+      return 'running';
+    }
+    return this.keptJobRefs.delete(key) ? 'last' : null;
   }
 
   /**
@@ -840,6 +962,14 @@ export class WatchScheduler {
     this.handle = this.clock.setTimeout(() => { void this.tick(); }, delay);
   }
 
+  /** The hold binds this plan's watches — per plan, through the service when it says (#434). */
+  private holdsPlan(hold: Parameters<typeof holdBinds>[0], slug: string): boolean {
+    if (this.deps.holdFor) {
+      try { return Boolean(this.deps.holdFor(slug)); } catch { return holdBinds(hold, slug); }
+    }
+    return holdBinds(hold, slug);
+  }
+
   /**
    * Ask a declaration's refs NOW, while the session that wrote it is still
    * running `phase-outcome.sh` (control-tower phase 50, #86) — the ingest
@@ -865,7 +995,7 @@ export class WatchScheduler {
     let hold: { plans?: readonly string[] } | null | undefined;
     try { hold = this.deps.fleetHold?.(); } catch { hold = null; }
     const targets = pollableRefs(refs).slice(0, MAX_WATCH_REFS);
-    if (holdBinds(hold, slug)) {
+    if (this.holdsPlan(hold, slug)) {
       return { landed: null, refs: targets.map((t) => ({ ref: t.ref, state: 'unknown' as const, detail: 'the console is frozen' })) };
     }
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -888,6 +1018,12 @@ export class WatchScheduler {
       if (target.kind === 'cmd') {
         const problem = cmdRefProblem(target.command) ?? this.deps.judgeCommand?.(target.command) ?? null;
         if (problem) return { ref: target.ref, state: 'refused', detail: problem.slice(0, 240) };
+      }
+      // A `verify:` ref with no red line on record waits on nothing (#492):
+      // refused now, in words that say how to record the red line first.
+      if (target.kind === 'verify' && this.deps.verifyDeclared) {
+        const problem = await this.deps.verifyDeclared(target).catch(() => null);
+        if (problem) return { ref: target.ref, state: 'refused', detail: problem.slice(0, 400) };
       }
       const asked = this.probeOf(target, Math.min(WATCH_CMD_TIMEOUT_MS, opts.budgetMs));
       const answer = await Promise.race([
@@ -986,7 +1122,7 @@ export class WatchScheduler {
   private apply(
     slug: string, state: RunState, record: PhaseRecord,
     target: WatchRefTarget, verdict: WatchState, now: number,
-    opts: { terminal?: boolean; retire?: boolean } = {},
+    opts: { terminal?: boolean; retire?: boolean; slowest?: boolean } = {},
   ): boolean {
     const at = new Date(now).toISOString();
     const store = (record.watchState ??= { at, refs: [] });
@@ -1016,7 +1152,10 @@ export class WatchScheduler {
         // A `cmd:` ref's clock backs off with the runs it has made — once the
         // declared window is over; inside it, a sixth of the window (#87).
         const resetAt = record.watchResetAt ? Date.parse(record.watchResetAt) : null;
-        const next = opts.terminal ? null : nextDueFor(target, verdict.state, now, runs, declaredWindowOf(record), resetAt);
+        // Past the budget on a keep's live job (#475): the slowest step.
+        const next = opts.terminal ? null
+          : opts.slowest && verdict.state === 'pending' ? now + WATCH_CMD_BACKOFF_MS[WATCH_CMD_BACKOFF_MS.length - 1]!
+            : nextDueFor(target, verdict.state, now, runs, declaredWindowOf(record), resetAt);
         return next === null ? {} : { nextDueAt: next };
       })(),
     };

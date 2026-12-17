@@ -30,6 +30,8 @@ import {
 } from '../server/analysis/metrics.ts';
 import { count } from '../server/counters.ts';
 import { LOOP_DELAY_WINDOW_MS, LoopDelayWindow, type DelayHistogram } from '../server/runtime-probe.ts';
+import * as probe from '../server/runtime-probe.ts';
+import { recent } from '../server/log.ts';
 
 /* ------------------------------------------------------------------ *
  * a real parser, so "parseable" means parsed
@@ -586,5 +588,128 @@ test('IS-6: a stall shows as the window max and p99 for a whole window, where a 
   assert.equal(healthy.maxSeconds, 0.015);
   assert.equal(healthy.p99Seconds, 0.015);
   assert.equal(histogram.resets, 2);
+});
+
+/**
+ * steady-console phase 6 (N-55, N-65): a stalled window is told from a slept one by the CPU counted
+ * across its longest gap — the process's and the machine's — through the window's seams.
+ */
+const CORES = 8;
+
+function probeRig(maxMs: number, gc = { ms: 0, maxMs: 0 }) {
+  let now = 0;
+  let cpu = 0;
+  let machine = 0;
+  const histogram = fakeHistogram();
+  const window = new LoopDelayWindow(histogram, {
+    now: () => now,
+    cpu: () => cpu,
+    machine: () => ({ ms: machine, cores: CORES }),
+    gc: () => gc,
+    onClose: (reading) => probe.reportWindow(reading),
+  });
+  /** One second of an awake, mostly idle machine: the cores count it all, the process a little. */
+  const awakeSecond = () => { now += 1000; cpu += 20; machine += 1000 * CORES; window.tick(); };
+  for (let i = 0; i < 5; i++) awakeSecond();
+  return {
+    histogram, window, maxMs,
+    /** The gap itself: the clock jumps `ms`, the counters move by what each one counted. */
+    gap: (ms: number, counted: { cpu: number; machine: number }, sampled = true) => {
+      now += ms; cpu += counted.cpu; machine += counted.machine; if (sampled) histogram.record(maxMs); window.tick();
+    },
+    awakeSecond,
+    /** Awake seconds until the window has run its length, then it closes. */
+    close: () => { while (now < LOOP_DELAY_WINDOW_MS) awakeSecond(); window.rotate(); },
+  };
+}
+
+const linesOf = (event: string, maxMs: number) => recent(500).filter((e) => e.event === event && e.data?.maxMs === maxMs);
+
+test('N-55 a 492 s gap across which neither the process nor the machine counted CPU is process.suspend, never process.loop-stall', () => {
+  const rig = probeRig(492_000);
+  rig.gap(492_000, { cpu: 0, machine: 0 });
+  rig.close();
+  assert.equal(linesOf('process.loop-stall', 492_000).length, 0, 'a slept machine is not a stalled loop');
+  const [line] = linesOf('process.suspend', 492_000);
+  assert.ok(line, 'process.suspend was journalled');
+  assert.equal(line!.level, 'info');
+  assert.equal(line!.data!.gapMs, 492_000);
+  assert.equal(line!.data!.cpuMs, 0);
+  assert.equal(line!.data!.machineMs, 0);
+  assert.equal(line!.data!.gcMs, 0);
+  assert.equal(typeof line!.data!.p99Ms, 'number');
+  assert.equal(typeof line!.data!.windowMs, 'number');
+});
+
+test('N-55 a CPU-bound 30 s block is process.loop-stall and says what the process burned', () => {
+  const rig = probeRig(30_000);
+  rig.gap(30_000, { cpu: 29_000, machine: 30_000 * CORES });
+  rig.close();
+  assert.equal(linesOf('process.suspend', 30_000).length, 0);
+  const [line] = linesOf('process.loop-stall', 30_000);
+  assert.ok(line, 'process.loop-stall was journalled');
+  assert.equal(line!.level, 'warn');
+  assert.equal(line!.data!.cpuMs, 29_000);
+  assert.equal(line!.data!.gapMs, 30_000);
+});
+
+test('N-55 a 30 s wait on a synchronous child (the machine counting, the process not) is a stall, never a suspend', () => {
+  const rig = probeRig(31_000);
+  rig.gap(31_000, { cpu: 40, machine: 31_000 * CORES });
+  rig.close();
+  assert.equal(linesOf('process.suspend', 31_000).length, 0, 'a machine awake across the gap did not sleep');
+  const [line] = linesOf('process.loop-stall', 31_000);
+  assert.ok(line, 'process.loop-stall was journalled');
+  assert.equal(line!.data!.cpuMs, 40);
+  assert.equal(line!.data!.machineMs, 31_000 * CORES);
+});
+
+test('N-55 a sleep whose tick runs before the histogram\'s overdue sample is still process.suspend: the close waits one tick, once', () => {
+  const rig = probeRig(301_000);
+  // After the wake the probe's tick runs first: the gap is seen, the sample it caused is not taken yet.
+  rig.gap(301_000, { cpu: 0, machine: 0 }, false);
+  rig.window.rotate();
+  assert.equal(linesOf('process.suspend', 301_000).length + linesOf('process.loop-stall', 301_000).length, 0, 'the close waits for the sample');
+  // One tick later the histogram's timer has caught up, and the gap and the max meet.
+  rig.histogram.record(301_000);
+  rig.awakeSecond();
+  rig.window.rotate();
+  assert.equal(linesOf('process.loop-stall', 301_000).length, 0, 'a sleep across the close is not a stall in the next window');
+  assert.equal(linesOf('process.suspend', 301_000).length, 1, 'process.suspend was journalled once');
+});
+
+test('N-55 a window with a busy minute still tells a slept gap: the CPU read is across the longest gap, not the window', () => {
+  const rig = probeRig(276_000);
+  // Thirteen CPU-seconds in a minute would hide a 30 s sleep in a window-wide ratio.
+  for (let i = 0; i < 40; i++) rig.awakeSecond();
+  rig.gap(276_000, { cpu: 0, machine: 0 });
+  rig.close();
+  assert.equal(linesOf('process.suspend', 276_000).length, 1);
+  assert.equal(linesOf('process.loop-stall', 276_000).length, 0);
+});
+
+test('N-65 a 1.2 s GC pause writes process.gc-pause and rides the window line as gcMaxMs', () => {
+  probe.noteGcPause(1234, 'major');
+  const [pause] = recent(500).filter((e) => e.event === 'process.gc-pause' && e.data?.ms === 1234);
+  assert.ok(pause, 'process.gc-pause was written');
+  assert.equal(pause!.level, 'warn');
+  assert.equal(pause!.data!.kind, 'major');
+  probe.noteGcPause(40, 'minor');
+  assert.equal(recent(500).filter((e) => e.event === 'process.gc-pause' && e.data?.ms === 40).length, 0, 'a short pause is summed, not written');
+
+  const rig = probeRig(1_500, { ms: 1250, maxMs: 1200 });
+  rig.gap(1_500, { cpu: 1_400, machine: 1_500 * CORES });
+  rig.close();
+  const [line] = linesOf('process.loop-stall', 1_500);
+  assert.equal(line!.data!.gcMs, 1250);
+  assert.equal(line!.data!.gcMaxMs, 1200);
+});
+
+test('N-65 takeGcSample answers the pauses since the last take and starts over', () => {
+  probe.takeGcSample();
+  probe.noteGcPause(30, 'minor');
+  probe.noteGcPause(70, 'major');
+  assert.deepEqual(probe.takeGcSample(), { ms: 100, count: 2, maxMs: 70 });
+  assert.deepEqual(probe.takeGcSample(), { ms: 0, count: 0, maxMs: 0 });
 });
 

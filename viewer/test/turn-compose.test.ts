@@ -30,7 +30,7 @@ import { join } from 'node:path';
 const { buildInbox } = await import('../server/inbox.ts');
 const { turnView } = await import('../server/turn/index.ts');
 const {
-  composeItem, composeLanding, landingFilesWords, MACHINE_WORDS, PATH_LIST, scopeWords, shortTitle, TITLE_MAX,
+  composeItem, composeLanding, landingFilesWords, MACHINE_WORDS, PATH_LIST, scopeWords, shortTitle, timingOf, TITLE_MAX,
 } = await import('../server/turn/compose.ts');
 const { FirstSeen, FIRST_SEEN_MAX } = await import('../server/turn/first-seen.ts');
 const { humanStepPush, humanStepReminderPush } = await import('../server/push/catalogue.ts');
@@ -541,5 +541,24 @@ test('TC-8 (#377): the headline counts — to do now, coming up, done today — 
   assert.equal(answer.headline, `${parts.join(' · ')}.`);
   for (const item of TURN_GROUPS.flatMap((group) => answer.groups[group])) assert.ok(!answer.headline.includes(item.title), item.title);
   assert.equal(turnView({ items: [], generatedAt: new Date(NOW).toISOString() }, { now: NOW }).headline, 'Nothing needs you now.');
+});
+
+
+/** steady-console phase 23, #486 — an act the plan holds for the phase it unblocks says so, and no clock. */
+test('#486: an upcoming unblocks: act\'s card says "held until phase 7 is next"', () => {
+  const base = { source: 'plan', record: 'ledger', kind: 'operator-act', proofType: 'attest', why: 'permission', slug: 'demo', phase: 6, now: NOW } as const;
+  const held = timingOf({
+    ...base,
+    step: { title: 'Press Start on the console run (E-2)', state: 'upcoming', dueAfter: [5, 6], unblocks: [{ slug: 'demo', phase: 7 }], windowMinutes: 2880 },
+  } as never);
+  assert.equal(held.startWhen, 'held until phase 7 is next');
+  assert.equal(held.openUntil, undefined, 'no window runs yet');
+  // Once due, the card reads like any other act: no start, its window open.
+  const due = timingOf({
+    ...base,
+    step: { title: 'Press Start on the console run (E-2)', state: 'notified', dueAfter: [5, 6], unblocks: [{ slug: 'demo', phase: 7 }], until: '2026-12-09T09:00:00.000Z' },
+  } as never);
+  assert.equal(due.startWhen, undefined);
+  assert.equal(due.openUntil, '2026-12-09T09:00:00.000Z');
 });
 

@@ -38,7 +38,7 @@
 
 import { useId, useMemo, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { OwedRed, PhaseEvaluation, PhaseView, RunState } from '@/data/api';
+import type { OwedRed, PhaseEvaluation, PhaseView, PlanDetail, RunState } from '@/data/api';
 import { runsApi, type VerifyWaiver } from '@/data/api/runs';
 import { keys } from '@/data/keys';
 import { press } from '@/data/press';
@@ -208,10 +208,15 @@ export function RunVerificationFold({
   slug,
   run,
   planPhases,
+  allowWrites = false,
 }: {
   slug: string;
   run: RunState | null;
   planPhases: readonly Pick<PhaseView, 'phase' | 'title'>[];
+  /** Writes are on: the owner's presses (the evaluator's override, a waiver taken back) are offered. */
+  allowWrites?: boolean;
+  /** The plan's `**Evaluator:**` word and the owner's override (steady-console phase 26); Pro. */
+  evaluator?: PlanDetail['evaluator'];
 }) {
   const id = useId();
   const [phase, setPhase] = useState<number | undefined>(undefined);
@@ -316,6 +321,7 @@ export function RunVerificationFold({
               share={share}
               title={titles.get(share.phase)}
               runId={run?.id ?? null}
+              allowWrites={allowWrites}
             />
           ))}
         </div>
@@ -349,11 +355,13 @@ function PhaseVerification({
   share,
   title,
   runId,
+  allowWrites = false,
 }: {
   slug: string;
   share: PhaseShare;
   title: string | undefined;
   runId: string | null;
+  allowWrites?: boolean;
 }) {
   const owes = share.owes.length + share.owedByOthers.length;
   return (
@@ -415,6 +423,7 @@ function PhaseVerification({
                 {waiver.by}: {waiver.reason}
               </span>
               <When at={waiver.at} />
+              {allowWrites && <UnwaiveLine slug={slug} phase={share.phase} waiver={waiver} runId={runId} />}
             </li>
           ))}
         </Part>
@@ -516,6 +525,45 @@ function EvaluationPart({ evaluation }: { evaluation: PhaseEvaluation }) {
     </Part>
   );
 }
+
+/**
+ * *Take the waiver back* (steady-console phase 26): one press — the line runs
+ * again at the phase's next verification, journalled
+ * `phase.verify-waive-revoked`. The same `override` press as the waiver.
+ */
+function UnwaiveLine({
+  slug,
+  phase,
+  waiver,
+  runId,
+}: {
+  slug: string;
+  phase: number;
+  waiver: VerifyWaiver;
+  runId: string | null;
+}) {
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const unwaive = async () => {
+    setBusy(true);
+    try {
+      const pressed = await press(() => runsApi.runVerifyUnwaive(slug, phase, waiver.fp, runId ?? undefined));
+      if (pressed.state === 'asked') toast(pressed.words, 'info');
+      else toast(`Phase ${phase} runs this line again at its next verification.`, 'ok');
+    } catch (error) {
+      toast(String((error as Error)?.message || 'The waiver was not taken back and said nothing.'), 'error');
+    } finally {
+      setBusy(false);
+      for (const key of keys.afterRunAct(slug)) void client.invalidateQueries({ queryKey: key });
+    }
+  };
+  return (
+    <Button size="sm" data-testid="verification-unwaive" disabled={busy} onClick={() => void unwaive()}>
+      {busy ? 'Taking it back' : 'Take the waiver back'}
+    </Button>
+  );
+}
+
 
 /**
  * Waive this line (one-pool phase 21, #267): the owner's word that a red is

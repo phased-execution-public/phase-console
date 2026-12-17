@@ -138,6 +138,42 @@ else
   echo "== shellcheck (skipped — not installed) =="
 fi
 
+# The bare-! guard (#678, SC2314): under bats a bare `! cmd` line is DEAD —
+# errexit is suspended for an inverted status, so the line can never fail its
+# test. `run ! cmd` or `! cmd || false` can. The one shape that still fails
+# its test is a test's LAST line (its status IS the test's), so that alone is
+# allowed. Run always, with or without shellcheck: it is pure awk.
+guard_bare_bangs() {
+  local bad=0 findings=""
+  local f
+  for f in "$HERE"/unit/*.bats "$HERE"/integration/*.bats; do
+    [ -f "$f" ] || continue
+    findings="$findings
+$(awk -v file="$f" '
+      BEGIN { pending = 0 }
+      {
+        if (pending) {
+          if ($0 !~ /^[[:space:]]*$/ && $0 !~ /^[[:space:]]*\}/) {
+            print file ":" pendingline ": a bare `! cmd` line is dead under bats (SC2314) — write `run ! cmd`, or end the line in `|| false`"
+            bad = 1
+          }
+          if ($0 !~ /^[[:space:]]*$/) pending = 0
+        }
+        if ($0 ~ /^[[:space:]]*! [^|]/ && $0 !~ /\|\|/) { pending = 1; pendingline = NR }
+      }
+      END { exit bad }
+    ' "$f")" || bad=1
+  done
+  if [ "$bad" -ne 0 ]; then
+    fail=1
+    echo "== bare ! assertions =="
+    printf '%s\n' "$findings" | sed '/^$/d'
+  else
+    echo "== bare ! assertions: clean =="
+  fi
+}
+guard_bare_bangs
+
 if [ -n "$ONLY" ]; then
   only=()
   for f in $ONLY; do

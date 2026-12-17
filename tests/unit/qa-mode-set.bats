@@ -259,7 +259,7 @@ EOF
   [ "$status" -eq 0 ]
   [ "$output" = "off" ]
   grep -qxF -- '- **Goal:** decide whether **QA:** on is the right call for phase 2' "$(plan diamond)"
-  ! grep -q '^- \*\*QA:\*\*' "$(plan diamond)"
+  ! grep -q '^- \*\*QA:\*\*' "$(plan diamond)" || false
 }
 
 @test "per phase: a bullet the engine cannot read (a trailing note) is rewritten into one it can" {

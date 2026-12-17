@@ -69,7 +69,9 @@ the disk is not enough, the previous handoff was deficient — note the gap so i
   user**: wait, stop that session, take over (`--force`), or pick a ready phase with a disjoint scope.
   **Unattended**, declare `phase-outcome.sh <slug> <N> blocked --needs lock --reason "lock held by
   <owner>" --watch lock:<holder-slug>/<holder-phase>` — the HOLDER's lock as `conflicts` named it (your
-  own phase's watch is refused, exit 2) — hand off `in-progress` if you already did work, and stop.
+  own phase's watch is refused, exit 2) — hand off `in-progress` if you already did work, and stop. The
+  console parks the phase on that watch and resumes this same session when the lock frees; a
+  `--wait-minutes` bounds the wait.
 - **A checkout of your own** — a QA round or a review beside a live build: `scripts/phase-lane.sh
   <slug> create <N> [--qa <round>] [--detach] [--repo <token>] [--owner <id>]` makes one under
   `<root>/.worktrees/hand/` on `pe/<slug>-p<N>[-qa<round>]` (or detached), locked while it lives, and

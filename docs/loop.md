@@ -68,7 +68,7 @@ true before 2.3.0; what follows is what it does when a phase does **not** simply
 owner, host, lease, `session=`, and the registry's presence for it), work in the tree (dirty files,
 commits since the attempt), the transcript (turns, cost), a declared outcome, the gate kind, the MCP
 preflight, health issues, a live-session hit — and `classifySituation(evidence)` (pure) answers with
-**one** of seventeen words. The vocabulary is `viewer/shared/situation-model.js`, imported by the server,
+**one** of eighteen words. The vocabulary is `viewer/shared/situation-model.js`, imported by the server,
 the client and the tests by identity, so a chip, a journal line and an errand can never disagree.
 
 | id | actor | label | it means |
@@ -76,6 +76,7 @@ the client and the tests by identity, so a chip, a journal line and an errand ca
 | `superseded` | none | Superseded | the board reads the phase done; the record is history |
 | `qa-failed` | machine | QA failed | a recorded `fail` holds the dependents — the ladder retries the verdict |
 | `qa-pending` | machine | QA pending | the plan gates on QA and none is recorded — nobody scheduled the review |
+| `identity-changed` | person | Login changed — a person chooses | the run is halted `identity-changed`: its account now signs in as somebody else (steady-console phase 5, N-1). No rung — every rung re-boarded into the park it came from; the identity park's errand is the one ask (continue on the new login, or move to the profile of the identity it started on) |
 | `foreign-live` | wait | Another session is in it | a LIVE session holds the lock — queue, never fight |
 | `foreign-stale` | machine | Stale foreign claim | an expired claim over unfinished work, nobody in it |
 | `waiting-external` | wait | Waiting on the outside | the session declared a clock it does not control |
@@ -104,7 +105,7 @@ prescribing a lint that is already passing.
 into `PHASE_HALT_KINDS` (`verify-failed` · `no-handoff` · `phase-blocked` · `needs-human` ·
 `plan-approval` · `awaiting-person` · `waiting-external-timeout` · `verification-preflight` · `mcp-preflight` ·
 `recovery-failed` · `orphaned-session` · `phase-crashed` · `worktree-merge` · `landing-conflict` ·
-`verify-timeout` · `run-tree-config` · `run-tree-locked`) and `RUN_HALT_KINDS` (`budget` ·
+`verify-timeout` · `verify-cancelled` · `run-tree-config` · `run-tree-locked`) and `RUN_HALT_KINDS` (`budget` ·
 `failure-streak` · `models-exhausted` · `run-preflight` · `plan-unreadable` · `plan-lint` ·
 `runner-crashed` · `plan-deadlocked` · `nothing-ready` · `interrupted-by-restart` · `operator-stop` ·
 `credential-refused` · `identity-changed` · `isolation-refused` · `unlanded`).
@@ -446,7 +447,7 @@ first — the session's own testimony — else `record.watch`), plus a `lock:` r
 | `date:` / `until:` | `date:<ISO8601>` | `now ≥ t` | **once**, at its instant | arithmetic; nothing executes |
 | `lock:` | `lock:<slug>/<phase>` — somebody ELSE's: one naming the declaring phase is refused at the script and at ingest (`phase.watch-refused {why: own-lock}`), and retired if it was armed before that | nothing holds that phase's scope — no lock, a lapsed lease, or a holder whose session **ended** | 1 min | the console's own lock store (a GRANT is not seen — see the phase-2 handoff) |
 | `phase:` | `phase:<slug>/<N>` — a sibling phase, the way to wait on one (never a `cmd:` grep of its handoff) | the console's RECORD of phase N reads `done`, after its own §Verification — and it UN-lands if that phase is re-opened | 1 min, and at once whenever the board moves (`WatchScheduler.boardMoved`) | the console's own run state; nothing executes |
-| `verify:` | `verify:<slug>/<N>` — the declaring phase's OWN, for "my blocker is a sibling's red" | its red §Verification lines all pass on one branch head; they are re-run only when the head moves | 2 min (a `git rev-parse`; the lines run only on a new head, `verify-watch.ts`) | the policy §Verification gets |
+| `verify:` | `verify:<slug>/<N>` — the declaring phase's OWN, for "my blocker is a sibling's red" | each of its red §Verification lines — the console's verdict, else the session's red proofs; with neither on record the ref is refused at its declaration — has passed at the head of the repository THAT LINE runs in; a line re-runs only when that head moves, in plan order, under its own limit (the phase's last pass, else the plan's word or its history), a heavy one in a seat of the heavy-job budget (purpose `watch`), and a line its clock cut reads `pending`, not red, until the head moves or a Re-check (steady-console phase 18, #442, #492) | 2 min (a `git rev-parse` per repository; the lines run only on a new head, `verify-watch.ts`) | the policy §Verification gets |
 | `cmd:` | `cmd:<command>` or `cmd:"<command>"` | the command exits 0 | 5 min, 15 min, 1 h, then **6 h until the phase's wait budget ends** | the policy §Verification gets (NOT read-only — `npm ci` passes it), 60 s, `watchCmdRefs` |
 | `unit:` | `unit:<host>/<unit>` — a systemd unit on another machine; the host is a name in the machine profile's `hosts.<name>` (`address`, `user`, `key`, `port`), and a host the profile lacks is refused | the unit is no longer `activating`, `active`, `reloading`, `deactivating` or `refreshing` — its `Result=` and exit time go into the wait history; a unit the host reports `LoadState=not-found` is refused | 5 min | `ssh -o BatchMode=yes` with fixed argv, one shared `ControlMaster` connection per host (`server/watch-unit.ts`); ssh's failure told in fixed words of its class, never its text |
 | `credential:` | `credential:<id>` — `credential:gh`, `credential:claude`, `credential:env:<NAME>`, `credential:keychain:<service>`, `credential:file:<path>`; the proof a `secret-entry` step names (control-tower phase 132) | the credential is PRESENT — read by name, never its value | 1 min | a presence read (a `security` lookup, an env read, a stat); the value is never read back |
@@ -856,8 +857,9 @@ console's url and state directory, or `kind=unowned` with `how=candidate` or `ho
 sole-instance fallback, and with no node the bash half reads the registry and answers `how=no-node`.
 `PHASE_CONSOLE_URL` overrides a registered owner's url. It POSTs one JSON line — `{version, session_id,
 event, cwd, transcript_path, source, reason, owner: $PE_OWNER, scope: $PE_SCOPE, user, host, pid, root,
-message, notification_type, probe, owner_kind, owner_how, at}` (`message` and `notification_type` filled
-on a Notification only) — to `POST /hooks/session`
+message, notification_type, probe, owner_kind, owner_how, read_only, at}` (`message` and `notification_type` filled
+on a Notification only; `read_only` true when the console spawned the session with tools that cannot
+write, `PE_READ_ONLY=1`) — to `POST /hooks/session`
 (loopback only; a request through the `--remote` proxy is 403 — forged presence from a phone could
 release a real lock). A console that is down gets the record in `INSTANCE_STATE_DIR/sessions/inbox/`; a session no registered
 console owns gets it in the machine's UNOWNED sink, `<stateHome>/fleet/sessions/inbox/`, which nothing
@@ -944,8 +946,14 @@ repository for as long as it lived. Admission reads it as a **`session` holder**
 pid and cwd, its `leaseUntil` the window's end so the lock timer re-scans the moment it shuts (queued
 behind, never capped into a park, never released; with the repository guard off only a peer
 correlated to this very phase still blocks); boarding reads it again in the grant→spawn window
-(`phase.peer-race`); and the classifier reads it with no lock at all, so `foreign-live` is reachable
-from presence alone — the ladder waits rather than climbing into a tree a person is in.
+(`phase.peer-race`). It is a **queue holder, never a situation** (steady-console phase 8, N-4): the run
+reads `queued` with the window's end as its ETA and boards when the window shuts, and the classifier
+names `foreign-live` only from a lock a live session holds — a lock-free peer is evidence on the
+phase's card, never a rung, so a terminal a person left open no longer parks a phase for good. Two
+sessions hold nothing at all: one the console spawned with tools that cannot write (`PE_READ_ONLY=1`,
+said by the presence hook as `read_only` and kept on the record; its scope reads `read-only`), and —
+for a run that works in its own checkout (`.worktrees/runs/…`) — any session whose cwd is outside that
+tree: only a session inside the run's own tree is a peer of its phases.
 
 **Human sessions' outcomes.** `phase-outcome.sh` in a session nobody supervises (no `PE_OUTCOME_FILE`)
 writes the same declaration into the console's inbox — `~/.local/state/phase-console/runs/<instance>/
@@ -1223,15 +1231,26 @@ ladder's one hard promise is never the same rung twice per situation per phase, 
 re-fire on every attempt of a long phase needs its false-positive rate measured on real runs before it
 is allowed to spend money.
 
-The inbox's own five stall rows (`shared/attention-model.js` `STALL_KINDS`) are a longer-clocked
+The inbox's own stall rows (`shared/attention-model.js` `STALL_KINDS`) are a longer-clocked
 superset, computed on read: `session-silent` (30 min — the runner notices at ten and announces, the
 inbox asks a person at thirty), `queued-behind-lock` (1 h, half the runner's own lock-wait cap),
 `park-overdue` (10 min past a park's own `parkedUntil` — the arming failed, not the waiting; announced
 once per clock from the converge pass, and a `waiting` record whose clock nothing will fire is
 SETTLED on load — `pending` with its declaration intact, or `interrupted` on a run that is over,
 `phase.wait-settled` saying which, WAI-6),
-`plan-idle` (7 d, read from the Insights computation rather than re-derived) and `verify-hanging`
-(15 min — the runtime half of lint F16).
+`plan-idle` (7 d, read from the Insights computation rather than re-derived), `verify-hanging` — read
+from the lane entry (`state.verifying`), a verdict's command on ITS OWN clock against ITS OWN limit
+since steady-console phase 18 (#476): news once it has run the later of 15 min and
+`VERIFY_HANG_FRACTION` (80 %) of its limit, a person's only `VERIFY_HANG_OVERDUE_MS` (2 min) past the
+limit, never for a baseline, a wrap-up gate or a line whose process is not up; its doors are *Leave it
+running* (an ack, asked again for the next command or once the limit passes) and *Cancel this
+verification* (the lane's stop, which parks the phase `verify-cancelled`), and the advice to split the
+wait behind a gate — the runtime half of lint F16 — only where the command waits on an external clock
+— and `watch-overdue` (#481: 10 min past a ref's `nextDueAt`, or 10 min after a declaration whose ref
+has no row; one item per phase, its one action *Check now*, `recheck`; none while a fleet hold binds
+the plan). Every wake door — a limit resume, an overdue wait — asks each outstanding ref first
+(`run.refs-probed`) and folds each answer into its row; the run it then starts boards a phase whose ref
+landed, and each landing is handed to that live loop's own lanes, so nothing re-parks behind it.
 
 ## Sessions — how one ends, and what it may spend
 

@@ -47,6 +47,13 @@ export type Delivery =
 export type PushMessage = {
   title: string;
   body: string;
+  /**
+   * The "how" — what an operator woken by the phone must DO, beyond what the
+   * body says is needed. The webhook and the out-of-band notifier always
+   * carried it; the push did not, so the remedy never reached the lock screen
+   * (#739). Cut like the body, never a secret.
+   */
+  detail?: string;
   /** Collapses repeats: the same tag replaces rather than stacks. */
   tag: string;
   /** Where clicking it should land. Built by `routeFor`, never by hand. */
@@ -96,6 +103,8 @@ import type { HumanStepPush } from './catalogue.ts';
  * lock screen anyway, so it is trimmed at the source rather than rejected.
  */
 const MAX_BODY = 400;
+/** The remedy is the second thing read on a lock screen — shorter than the body. */
+const MAX_DETAIL = 240;
 
 export function encrypt(subscription: Subscription, payload: Buffer): Buffer {
   const uaPublic = Buffer.from(subscription.keys.p256dh, 'base64url');
@@ -150,6 +159,9 @@ export async function deliver(
   const payload = Buffer.from(JSON.stringify({
     ...message,
     body: message.body.length > MAX_BODY ? `${message.body.slice(0, MAX_BODY - 1)}…` : message.body,
+    detail: message.detail
+      ? (message.detail.length > MAX_DETAIL ? `${message.detail.slice(0, MAX_DETAIL - 1)}…` : message.detail)
+      : undefined,
   }));
 
   let body: Buffer;

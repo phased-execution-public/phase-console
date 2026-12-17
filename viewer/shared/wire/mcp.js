@@ -28,6 +28,7 @@
  * @property {string} [url]
  * @property {string} [command]
  * @property {boolean} enabled
+ * @property {{ at: string; by: string }} [notUsed] - a person marked it *Not used here* (steady-console phase 27, N-26): it raises no sign-in item; absent when unmarked
  * @property {{ kind: 'none' | 'oauth' | 'header' | 'env'; secrets: { ref: string; held: boolean }[] }} auth - which values it needs, and whether the console holds each; never the values
  * @property {McpStatus} status
  * @property {string} [checkedAt] - when that status was taken, so the UI can age it honestly
@@ -137,6 +138,7 @@
  * @property {{ kind: string; name: string }} [secretRef]
  * @property {string} [secret]
  * @property {Record<string, string>} [vars] - a value for each `${VAR}` the registration writes and nothing supplies (#363)
+ * @property {boolean} [notUsed] - set (`true`) or clear (`false`) *Not used here* (steady-console phase 27, N-26)
  */
 
 /**

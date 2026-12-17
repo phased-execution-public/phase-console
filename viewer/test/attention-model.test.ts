@@ -45,6 +45,8 @@ import {
   STALL_META,
   STALL_SIGNALS,
   STALL_SIGNAL_META,
+  VERIFY_HANG_FRACTION,
+  VERIFY_HANG_OVERDUE_MS,
   inboxItemId,
   parseInboxItemId,
   sortInbox,
@@ -80,8 +82,8 @@ test('INBOX_KINDS is the InboxKind union, same words, same order', () => {
     union,
     'shared/attention-model.js and shared/wire/turn.js have drifted — the union order is also the inbox sort tie-break, so a reorder is a behaviour change',
   );
-  // 18 since control-tower phase 41: `human-step`, a person's turn.
-  assert.equal(union.length, 18, union.join(','));
+  // 19 since steady-console phase 27: `account`, a retired or quarantined account (#546).
+  assert.equal(union.length, 19, union.join(','));
   assert.ok(Object.isFrozen(INBOX_KINDS), 'a vocabulary is frozen');
 });
 
@@ -92,9 +94,11 @@ test('conflict, question, policy, issue-draft and then message were APPENDED —
   // that keeps it true. `question` (zero-touch phase 14), `policy` (phase 19)
   // and `issue-draft` (many-plans-one-repo phase 12) went on the end, in that
   // order, and `message` (phase 15) after them; `supervisor` (control-tower
-  // phase 101) and `human-step` (control-tower phase 41) after that.
-  assert.equal(INBOX_KINDS[INBOX_KINDS.length - 1], 'human-step');
-  assert.equal(INBOX_KINDS[INBOX_KINDS.length - 2], 'supervisor');
+  // phase 101) and `human-step` (control-tower phase 41) after that, and
+  // `account` (steady-console phase 27) last.
+  assert.equal(INBOX_KINDS[INBOX_KINDS.length - 1], 'account');
+  assert.equal(INBOX_KINDS[INBOX_KINDS.length - 2], 'human-step');
+  assert.equal(INBOX_KINDS[INBOX_KINDS.length - 3], 'supervisor');
   assert.deepEqual(
     INBOX_KINDS.slice(0, 15),
     ['errand', 'approval', 'gate', 'sign-in', 'mcp-auth', 'qa', 'lock', 'health', 'stall', 'ruling', 'session-ask', 'conflict', 'question', 'policy', 'issue-draft'],
@@ -533,4 +537,17 @@ test('parseInboxItemId is inboxItemId read backwards, and nothing else', () => {
   for (const junk of ['', 'nonsense', 'a:b:c', 'a:b:c:d:e:f']) {
     assert.equal(parseInboxItemId(junk), null, `${junk} must not parse`);
   }
+});
+
+test('steady-console phase 18: the watch-overdue stall (#481) and the verify-hanging clocks (#476) are declared here, with their words', () => {
+  assert.ok((STALL_KINDS as readonly string[]).includes('watch-overdue'));
+  const overdue = STALL_META['watch-overdue' as keyof typeof STALL_META];
+  assert.equal(overdue.afterMs, 10 * 60_000, 'ten minutes past its due probe');
+  assert.equal(overdue.severity, 'needs-you');
+  assert.ok(overdue.label && overdue.blurb);
+  // The hang item: news at max(afterMs, 80 % of the command's limit), a person's 2 minutes past it.
+  assert.equal(VERIFY_HANG_FRACTION, 0.8);
+  assert.equal(VERIFY_HANG_OVERDUE_MS, 2 * 60_000);
+  assert.equal(STALL_META['verify-hanging'].afterMs, 15 * 60_000, 'the floor');
+  assert.match(STALL_META['verify-hanging'].blurb, /OWN clock against its OWN limit/);
 });

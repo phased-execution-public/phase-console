@@ -306,3 +306,166 @@ test('BA-6: a switch away from a retired account journals the retirement\'s evid
     assert.deepEqual(switched[0].evidence, evidence);
   } finally { r.cleanup(); }
 });
+
+/* ------------------------------------------------------------------ *
+ * BA-7 — the words the API returned WITH the kind (#455)
+ *
+ * Measured 2026-10-27 on both consoles: the API refused a subscription it
+ * could not bill under the ORGANISATION's kind, and its own sentence — which
+ * named the payment — was the text of the very message that carried the kind.
+ * The console kept the kind, dropped the sentence, and told its reader that a
+ * policy blocked the credential.
+ * ------------------------------------------------------------------ */
+
+const PAST_DUE = [
+  'Claude Code can\'t use your Claude subscr', 'iption, usually because a pay', 'ment is past due',
+  ' · Pay or renew at https://claude.ai/settings/bil', 'ling (if you just paid, try again shortly),',
+  ' or use an Anthropic API key instead',
+].join('');
+const ORG_OFF = ['Your organiz', 'ation has dis', 'abled Claude subscr', 'iption access for Claude Code'].join('');
+const BILLING_REASON = 'billing or credit balance needs attention';
+const POLICY_REASON = 'organization policy blocks this credential';
+
+test('BA-7: the flagged message\'s own text is kept beside its kind — and a past-due payment under the organisation\'s kind is a BILLING refusal', async () => {
+  const b = bench([
+    init,
+    said('Reading the plan.'),
+    said(PAST_DUE, { error: 'oauth_org_not_allowed' }),
+    { type: 'result', subtype: 'success', session_id: SID, is_error: true, num_turns: 85, total_cost_usd: 6.75,
+      terminal_reason: 'api_error', result: PAST_DUE },
+  ]);
+  try {
+    const outcome = await spawnClaude({ prompt: 'BOOT phase 3', cwd: b.dir, env: b.env });
+    assert.deepEqual(outcome.signal.apiErrors, ['oauth_org_not_allowed']);
+    assert.deepEqual(outcome.signal.apiSaid, { oauth_org_not_allowed: PAST_DUE }, 'the words that came with the kind, and no other line');
+    const d = classify(outcome.signal);
+    assert.equal(d.kind, 'credential-refused');
+    if (d.kind === 'credential-refused') {
+      assert.equal(d.class, 'billing', 'the API said the payment — not a policy');
+      assert.equal(d.reason, BILLING_REASON);
+      assert.deepEqual(d.evidence, { source: 'api', matched: 'oauth_org_not_allowed', said: PAST_DUE });
+    }
+    assert.equal(structuredRefusal(outcome.signal), true, 'still a verdict the API returned as data');
+  } finally { b.cleanup(); }
+});
+
+test('BA-7: a retry event\'s own message is the words for its kind — a real policy refusal stays a policy refusal', async () => {
+  const b = bench([
+    init,
+    { type: 'system', subtype: 'api_retry', session_id: SID, error: 'oauth_org_not_allowed', attempt: 1, max_retries: 1,
+      error_status: 403, message: ORG_OFF },
+    { type: 'result', subtype: 'error_during_execution', session_id: SID, is_error: true, num_turns: 1, total_cost_usd: 0, result: '' },
+  ]);
+  try {
+    const outcome = await spawnClaude({ prompt: 'BOOT phase 3', cwd: b.dir, env: b.env });
+    assert.deepEqual(outcome.signal.apiSaid, { oauth_org_not_allowed: ORG_OFF });
+    const d = classify(outcome.signal);
+    assert.equal(d.kind, 'credential-refused');
+    if (d.kind === 'credential-refused') {
+      assert.equal(d.class, 'org-policy');
+      assert.equal(d.reason, POLICY_REASON);
+      assert.deepEqual(d.evidence, { source: 'api', matched: 'oauth_org_not_allowed', said: ORG_OFF });
+    }
+  } finally { b.cleanup(); }
+});
+
+test('BA-7: the sentence is one bounded line, never a guess — no words with the kind, no sentence; another kind\'s words are not this kind\'s', () => {
+  const refused = (partial: Partial<StopSignal>): StopSignal =>
+    ({ subtype: 'success', isError: true, code: 0, turns: 1, costUsd: 0, ...partial });
+  const verdict = (signal: StopSignal) => {
+    const d = classify(signal);
+    assert.equal(d.kind, 'credential-refused');
+    return d as Extract<ReturnType<typeof classify>, { kind: 'credential-refused' }>;
+  };
+
+  const long = verdict(refused({
+    apiErrors: ['oauth_org_not_allowed'], apiSaid: { oauth_org_not_allowed: `  ${ORG_OFF}\nsecond line\n${'x'.repeat(900)}` },
+  }));
+  assert.equal(long.evidence?.said, ORG_OFF, 'the first line, trimmed');
+  const wide = verdict(refused({ apiErrors: ['oauth_org_not_allowed'], apiSaid: { oauth_org_not_allowed: 'y'.repeat(900) } }));
+  assert.equal(wide.evidence?.said?.length, 300, 'bounded: a sentence, never a log');
+
+  // The kind arrived with no words of its own. stderr and the result text are
+  // on the channel, but nothing says THEY are what the API answered.
+  const bare = verdict(refused({ apiErrors: ['oauth_org_not_allowed'], apiText: `(node:1) warning\n${PAST_DUE}`, text: PAST_DUE }));
+  assert.deepEqual(bare.evidence, { source: 'api', matched: 'oauth_org_not_allowed' });
+  assert.equal(bare.class, 'org-policy', 'and with no words of its own the kind keeps its own class');
+
+  const other = verdict(refused({ apiErrors: ['oauth_org_not_allowed'], apiSaid: { rate_limit: PAST_DUE } }));
+  assert.deepEqual(other.evidence, { source: 'api', matched: 'oauth_org_not_allowed' });
+  assert.equal(other.class, 'org-policy');
+
+  // Only the organisation's kind is re-read: a refused LOGIN that mentions the
+  // billing page is still a refused login, mended by signing in.
+  const login = verdict(refused({ apiErrors: ['authentication_failed'], apiSaid: { authentication_failed: PAST_DUE } }));
+  assert.equal(login.class, 'auth');
+  assert.equal(login.evidence?.said, PAST_DUE);
+  // And a billing kind keeps its words beside it.
+  const bill = verdict(refused({ apiErrors: ['billing_error'], apiSaid: { billing_error: BALANCE } }));
+  assert.equal(bill.class, 'billing');
+  assert.deepEqual(bill.evidence, { source: 'api', matched: 'billing_error', said: BALANCE });
+
+  // The sentence is KEPT — the learned store, the halt, a notice — so a refusal
+  // that quoted the credential it refused keeps its words and loses the value.
+  const quoted = ['sk-ant-', 'oat01-', 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'].join('');
+  const leaky = verdict(refused({
+    apiErrors: ['authentication_failed'], apiSaid: { authentication_failed: `The bearer ${quoted} was refused` },
+  }));
+  assert.doesNotMatch(leaky.evidence?.said ?? '', /AbCdEfGh/, 'never the value');
+  assert.match(leaky.evidence?.said ?? '', /^The bearer \S+ was refused$/, 'the sentence around it stays');
+});
+
+test('BA-7: the past-due sentence with NO kind, from a session that spent nothing, is a billing refusal of one credential — never from prose', () => {
+  const d = classify({ subtype: 'success', isError: true, code: 0, turns: 1, costUsd: 0, text: PAST_DUE });
+  assert.equal(d.kind, 'credential-refused');
+  if (d.kind === 'credential-refused') {
+    assert.equal(d.class, 'billing');
+    assert.equal(d.evidence?.source, 'text');
+    assert.equal(d.evidence?.matched, PAST_DUE.slice(0, 200));
+    assert.equal(d.evidence?.said, undefined, 'the matched line IS the sentence; nothing is said twice');
+  }
+  assert.equal(structuredRefusal({ subtype: 'success', isError: true, turns: 1, costUsd: 0, text: PAST_DUE }), false,
+    'a sentence, so it reaches one credential and never its organisation');
+  // A session that worked and quotes the sentence is narrating (#57).
+  assert.notEqual(classify(worked({ subtype: 'error_max_turns', isError: true, text: `the fixture renders: ${PAST_DUE}` })).kind, 'credential-refused');
+});
+
+test('BA-7: the errand of a billing refusal names the bill — never a sign-in, never an organisation that "allows it"', async () => {
+  const r = stubbedPlan();
+  const refused: SpawnFn = async () => ({
+    signal: {
+      subtype: 'success', isError: true, code: 0, turns: 1, costUsd: 0, terminalReason: 'api_error',
+      text: PAST_DUE, apiText: PAST_DUE, apiErrors: ['oauth_org_not_allowed'], apiSaid: { oauth_org_not_allowed: PAST_DUE },
+    },
+    sessionId: 'sess-455', costUsd: 0, turns: 1, resultText: PAST_DUE, durationMs: 10, argv: [],
+  } as unknown as SpawnOutcome);
+  const left: LeaveReason[] = [];
+  const events: { event: string; data: Record<string, unknown> }[] = [];
+  const instance = new Runner({
+    scriptsDir: r.scripts, spawn: refused, verificationText: () => '`true`',
+    onEvent: (event, data) => events.push({ event, data }),
+    leaveAccount: (accountId, leaving) => { left.push(leaving); return leaveStub(accountId, leaving); },
+  });
+  try {
+    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going' } as never);
+    await instance.wait();
+    const state = instance.current()!;
+    assert.equal(state.halt?.kind, 'credential-refused');
+    const halted = state.halt as { evidence?: { said?: string } } | null | undefined;
+    assert.equal(halted?.evidence?.said, PAST_DUE, 'the halt carries what the API said');
+    // The disposition line names the class: the supervisor reads it there, and
+    // a refusal for the bill is not a login to sign in again.
+    assert.equal(journalled(events, 'phase.disposition').at(-1)?.class, 'billing');
+    const errand = state.errand!;
+    assert.match(errand.need, /\(billing\): billing or credit balance needs attention/);
+    assert.match(errand.how, /billing page/);
+    assert.match(errand.how, /Settings ▸ Accounts/);
+    assert.match(errand.how, /stays retired for every run until a person clears it/);
+    assert.doesNotMatch(errand.how, /Sign in or register/);
+    assert.doesNotMatch(errand.how, /organisation that allows it/);
+    const retirement = left.find((leaving) => leaving.kind === 'credential');
+    assert.equal(retirement?.class, 'billing');
+    assert.equal(retirement?.structured, true, 'the kind is data the API returned: the organisation\'s row hears it');
+    assert.equal(retirement?.evidence?.said, PAST_DUE, 'and the breaker keeps the sentence for the account\'s row');
+  } finally { r.cleanup(); }
+});

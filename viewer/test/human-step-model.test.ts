@@ -29,6 +29,7 @@ import {
   SECRET_PATTERNS, REDACTED, canTransition, humanStepKindOf, isOpenableUrl, looksLikeSecret, redactSecrets,
   secretRegExp, DEVICE_CODE_RE, CREDENTIAL_ID_RE,
 } from '../shared/human-step-model.js';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 /** Secret-shaped values, assembled at run time so no literal sits in the tree. */
 const TOKEN = `gh${'p'}_${'k'.repeat(36)}`;
@@ -235,7 +236,7 @@ test('phase-outcome.sh refuses exactly what looksLikeSecret calls a secret — o
     };
     const disagreements: string[] = [];
     for (const value of [...PLANTED, ...ORDINARY]) {
-      const run = spawnSync('bash', [script, 'demo', '8', 'needs-human', '--needs', 'credential',
+      const run = spawnSync(vettedBash(), [script, 'demo', '8', 'needs-human', '--needs', 'credential',
         '--step', 'browser-login', '--title', 'sign in', '--step-line', value], { env, encoding: 'utf8' });
       rmSync(join(dir, 'outcome.json'), { force: true });
       const refused = run.status === 2 && /shaped like a secret/.test(run.stderr);

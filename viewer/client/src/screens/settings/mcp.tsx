@@ -522,6 +522,26 @@ function ServerDetails({
               Switch off
             </Button>
           )}
+          {/* *Not used here* (steady-console phase 27, N-26): no sign-in item for it while it stands. */}
+          <span className="flex min-w-0 flex-col gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="self-start"
+              disabled={busy !== null}
+              data-mcp-not-used={server.notUsed ? 'on' : 'off'}
+              onClick={() =>
+                void run('not-used', () => api.mcpPatch(server.id, { notUsed: !server.notUsed }))
+              }
+            >
+              {server.notUsed ? 'Use it here again' : 'Not used here'}
+            </Button>
+            {server.notUsed && (
+              <span className="text-meta text-ink-muted">
+                Marked not used here — it raises no sign-in item on this console.
+              </span>
+            )}
+          </span>
           <ConfirmButton
             size="sm"
             variant="ghost"

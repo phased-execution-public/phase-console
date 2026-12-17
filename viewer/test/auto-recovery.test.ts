@@ -1806,13 +1806,18 @@ function declaredParkRun(root: string): RunState {
   record.watch = [...OUTAGE_REFS];
   record.declared = { status: 'needs-human', reason: OUTAGE, watch: [...OUTAGE_REFS], at: new Date().toISOString() };
   record.sessionId = 'sess-own-1';
+  // The open rung's session RAN — its attempt began after the rung opened —
+  // and re-declared: the evidence a settlement reads before the record's word
+  // (steady-console phase 3, #553: no attempt after the rung is `withdrawn`).
+  const rungAt = new Date(Date.now() - 60_000).toISOString();
+  record.attemptStartedAt = new Date(Date.now() - 30_000).toISOString();
   (state.recoveries ??= {})['2'] = {
     attempts: 3,
     lastAt: new Date().toISOString(),
     rungs: [
-      { situation: 'work-in-progress', rung: 'resume-own-session', at: new Date().toISOString(), outcome: 'interrupted' },
-      { situation: 'work-in-progress', rung: 'reboard-resume-brief', at: new Date().toISOString(), outcome: 'failed' },
-      { situation: 'work-in-progress', rung: 'reboard-resume-brief', at: new Date().toISOString(), outcome: 'running' },
+      { situation: 'work-in-progress', rung: 'resume-own-session', at: new Date(Date.now() - 180_000).toISOString(), outcome: 'interrupted' },
+      { situation: 'work-in-progress', rung: 'reboard-resume-brief', at: new Date(Date.now() - 120_000).toISOString(), outcome: 'failed' },
+      { situation: 'work-in-progress', rung: 'reboard-resume-brief', at: rungAt, outcome: 'running' },
     ],
     errand: {
       phase: 2, situation: 'plan-broken:verification', at: new Date().toISOString(),
@@ -2755,6 +2760,179 @@ test('a gone session skips the own-session rung outright — the fresh review is
 });
 
 /* ------------------------------------------------------------------ *
+ * #570 — a phase's own QA, and a row nobody filled
+ * ------------------------------------------------------------------ */
+
+/**
+ * #570's plan: the PLAN's gate is off, and phase 1 carries its own
+ * `- **QA:** on` — so phase 1's row alone holds phase 2.
+ */
+const OWN_QA_PLAN = PLAN
+  .replace('## Phases\n', '## Session budget\n\n**QA gate:** off\n\n## Phases\n')
+  .replace('### Phase 1 — schema\n- **Size:** S\n', '### Phase 1 — schema\n- **Size:** S\n- **QA:** on\n');
+
+/**
+ * The 2026-12-05 shape (run 7c054811a6c7): the watchdog checkpointed phase 1
+ * after its handoff read complete, its reviewer died with it, and the record
+ * closed `done` with the row reading `row` (`null`: no row at all). The run
+ * parked over the dependent the owed review holds.
+ */
+function reviewOwedRun(root: string, row: string | null): RunState {
+  assert.notEqual(OWN_QA_PLAN, PLAN, 'the fixture edits the plan it means to');
+  writeFileSync(join(root, 'docs', 'plans', 'alpha.md'), OWN_QA_PLAN, 'utf8');
+  mkdirSync(join(root, 'docs', 'handoffs', 'alpha'), { recursive: true });
+  writeFileSync(
+    join(root, 'docs', 'handoffs', 'alpha', 'phase-01-schema.md'),
+    '---\nplan: docs/plans/alpha.md\nphase: 1\ntitle: schema\nstatus: complete\n---\n# done\n',
+    'utf8',
+  );
+  writeFileSync(
+    join(root, 'docs', 'handoffs', 'alpha', 'test-status.md'),
+    `# QA\n\n## QA status\n\n| Phase | Result | Report |\n|--:|--|--|\n${row == null ? '' : `| 1 | ${row} | - |\n`}`,
+    'utf8',
+  );
+  const state = newRun({ slug: 'alpha', root, autoRecover: true });
+  state.status = 'parked';
+  state.stoppedBy = 'system';
+  const record = phaseRecord(state, 1);
+  record.status = 'done';
+  record.sessionId = 'sess-p1';
+  record.note = 'closed while checkpointed — the board reads done; not verified by this run';
+  state.halt = {
+    at: new Date().toISOString(),
+    reason: `nothing left to run on its own — phase 1 is done but its QA verdict is ${row ?? 'none'}, which holds phase 2.`,
+    phase: 1,
+    kind: 'plan-deadlocked',
+  };
+  saveRun(state);
+  return state;
+}
+
+test('#570: a phase whose own QA gates, done with no verdict (`-`, no row, `pending`), is climbed by the healer — never "Superseded — nothing to climb"', async () => {
+  for (const row of ['-', null, 'pending']) {
+    const label = `row ${row ?? '(none)'}`;
+    const s = scratch();
+    try {
+      const state = reviewOwedRun(s.root, row);
+      const svc = service(s.root);
+      stubMint(svc);
+      stubQaRecover(svc);
+      // The premise, from the engine: the plan does not gate, phase 1 does,
+      // and its owed review holds the dependent.
+      assert.notEqual((await svc.qaMode('alpha')).mode, 'on', `${label}: the plan's own gate is off`);
+      assert.equal((await svc.qaMode('alpha', 1)).mode, 'on', `${label}: phase 1 gates by its own directive`);
+      assert.equal(await svc.qaVerdict('alpha', 1), row ?? 'none', `${label}: the engine answers the row's word`);
+      assert.equal((await svc.board('alpha')).states[2], 'waiting', `${label}: the owed review holds phase 2`);
+
+      const result = await svc.maybeAutoRecover('alpha');
+      assert.equal(result.launched, true, `${label}: ${JSON.stringify(result)}`);
+      assert.doesNotMatch(String(result.reason ?? ''), /Superseded|nothing to climb/i, label);
+      assert.match(String(result.situation ?? ''), /^qa-pending/, `${label}: the anchor is the owed review`);
+      const rungs = loadRun(s.root, 'alpha', state.id, null)!.recoveries?.['1']?.rungs ?? [];
+      assert.equal(rungs[0]?.situation?.split(':')[0], 'qa-pending', `${label}: the first rung climbed is the review's`);
+    } finally { s.cleanup(); }
+  }
+});
+
+test('#570: the open-rung sweep never settles a review rung `fixed` on a `-` row, nor clears its errand as answered', async () => {
+  // The sweep's `met` read any word but `pending`/`none` as a verdict, so the
+  // review rung that came back with the row still `-` settled `fixed` — and
+  // a standing qa-pending errand dissolved as "answered".
+  const s = scratch();
+  try {
+    const state = reviewOwedRun(s.root, '-');
+    const at = new Date().toISOString();
+    state.recoveries = {
+      1: {
+        attempts: 1, lastAt: at,
+        rungs: [{ situation: 'qa-pending', rung: 'resume-own-session', at, outcome: 'running', params: { mode: 'qa-verdict' }, turns: 12 }],
+      },
+    };
+    saveRun(state);
+    const svc = service(s.root);
+    stubMint(svc);
+    stubQaRecover(svc);
+
+    await svc.maybeAutoRecover('alpha');
+    const rung = loadRun(s.root, 'alpha', state.id, null)!.recoveries?.['1']?.rungs?.[0];
+    assert.equal(rung?.outcome, 'failed', 'the review ran and recorded no verdict — never `fixed`');
+    assert.match(rung?.note ?? '', /still -/, 'the note quotes the row');
+  } finally { s.cleanup(); }
+
+  const t = scratch();
+  try {
+    const state = reviewOwedRun(t.root, '-');
+    const at = new Date().toISOString();
+    state.recoveries = {
+      1: {
+        attempts: 2, lastAt: at,
+        rungs: [{ situation: 'qa-pending', rung: 'resume-own-session', at, outcome: 'failed', params: { mode: 'qa-verdict' }, turns: 8 }],
+        errand: {
+          phase: 1, situation: 'qa-pending', tried: ['resume-own-session (qa-verdict) → failed'],
+          need: 'A QA verdict for this phase — the plan gates on QA and none is recorded.',
+          how: 'Run QA from the phase page.', at,
+        },
+      },
+    };
+    saveRun(state);
+    const svc = service(t.root);
+    stubMint(svc);
+    stubQaRecover(svc);
+
+    const result = await svc.maybeAutoRecover('alpha');
+    // The sweep reads the row before anything climbs: a `-` answers nothing,
+    // so no `phase.errand-cleared` is written on it. (The ladder then takes
+    // the ask back by climbing its next rung — a fresh review — which is the
+    // ladder's to do, not the verdict's.)
+    const journal = readFileSync(join(runDir(t.root, 'alpha'), `run-${state.id}.jsonl`), 'utf8')
+      .split('\n').filter(Boolean).map((l) => JSON.parse(l) as { event: string; data?: Record<string, unknown> });
+    assert.deepEqual(journal.filter((e) => e.event === 'phase.errand-cleared').map((e) => e.data), [],
+      'a `-` row answers nothing — neither the sweep nor the reconcile clears the qa-pending ask on it');
+    assert.equal(result.launched, true, JSON.stringify(result));
+    assert.equal(result.rung, 'fix-agent', 'the owed review is the next rung');
+  } finally { t.cleanup(); }
+});
+
+test('#570: the diagnosis panel\'s QA proof reads the phase\'s own regime, not the plan\'s', async () => {
+  const s = scratch();
+  try {
+    reviewOwedRun(s.root, '-');
+    const svc = service(s.root);
+    const diagnosis = await svc.phaseDiagnosis('alpha', 1);
+    assert.equal(diagnosis?.proof?.qa, 'pending', 'phase 1 gates on its own QA and its review is owed');
+    const qaWhy = (diagnosis?.proof?.why ?? []).find((w) => w.startsWith('qa:')) ?? '';
+    assert.match(qaWhy, /^qa: on\b/, `the proof names phase 1's regime, not the plan's: ${qaWhy}`);
+  } finally { s.cleanup(); }
+});
+
+test('#570: the reconcile retires no QA ask on a done phase — the phase reading done is not its answer', async () => {
+  // `retireSettledErrands` (#43) retired every errand of a phase that reads
+  // `done`. A QA ask is about a done phase by nature, so it vanished from
+  // Your turn the first time the board was reconciled, and the run parked over
+  // an owed review with nobody asked. Its answer is a verdict, read by the
+  // healer's sweep; a skipped phase is still owed nothing.
+  const { retireSettledErrands } = await import('../server/runner/state.ts');
+  const s = scratch();
+  try {
+    const state = reviewOwedRun(s.root, '-');
+    const at = new Date().toISOString();
+    const errand = (phase: number, situation: string) => ({ phase, situation, tried: [], need: 'n', how: 'h', at });
+    phaseRecord(state, 2).status = 'done';
+    phaseRecord(state, 3).status = 'skipped';
+    state.recoveries = {
+      1: { attempts: 2, lastAt: at, errand: errand(1, 'qa-pending') },
+      2: { attempts: 2, lastAt: at, errand: errand(2, 'verify-red') },
+      3: { attempts: 2, lastAt: at, errand: errand(3, 'qa-failed') },
+    };
+    const cleared: Array<Record<string, unknown>> = [];
+    const retired = retireSettledErrands(state, (_event: string, data: Record<string, unknown>, phase?: number) => { cleared.push({ ...data, phase }); });
+    assert.deepEqual(retired, [2, 3], 'the done phase\'s verify ask and the skipped phase\'s go; the review owed stays');
+    assert.equal(state.recoveries?.['1']?.errand?.situation, 'qa-pending');
+    assert.deepEqual(cleared.map((c) => [c.phase, c.reason]), [[2, 'done'], [3, 'skipped']]);
+  } finally { s.cleanup(); }
+});
+
+/* ------------------------------------------------------------------ *
  * The record follows the ledger
  * ------------------------------------------------------------------ */
 
@@ -3052,6 +3230,9 @@ test('RCV-6: the settlement sweep journals each rung with its situation and its 
       },
     });
     run.phases['2'].status = 'done';
+    // …and the attempt each was charged for began after it opened (the
+    // evidence a settlement reads first since steady-console phase 3, #553).
+    run.phases['2'].attemptStartedAt = new Date(Date.now() - 30_000).toISOString();
     saveRun(run);
     await svc.maybeAutoRecover('alpha');
     const settled = journalOf(s.root, 'alpha', run.id).filter((e) => e.event === 'phase.rung-settled');
@@ -3122,7 +3303,7 @@ test('RCV-10: mcp-unavailable driven end to end — the wait rung is accounted w
   } finally { s.cleanup(); }
 });
 
-test('RCV-10/ACC-3.2: resource-wall:auth driven end to end — a retired credential, a spare account with headroom: the run moves and relaunches without a press', async () => {
+test('RCV-10/ACC-3.2 (N-1): a retired credential with a spare account in headroom — the healer stands down on the credential-refused halt: nothing moves, nothing starts, the wall\'s errand is the one ask', async () => {
   const s = scratch();
   const svc = service(s.root);
   let spare: { id: string } | null = null;
@@ -3147,20 +3328,30 @@ test('RCV-10/ACC-3.2: resource-wall:auth driven end to end — a retired credent
     assert.equal(readFileSync(join(ACCOUNTS_DIR, spare.id, 'token'), 'utf8').trim(), 'token-spare-cccccccccccccccc');
     svc.accounts.retire('default', undefined, 'organization policy blocks this credential', 'classifier', 'org-policy');
 
-    const result = await svc.maybeAutoRecover('alpha');
-    assert.equal(result.launched, true, result.reason);
-    assert.equal(result.situation, 'resource-wall:auth');
-    assert.equal(result.rung, 'switch-account');
+    // Steady-console phase 5 (N-1): a credential-refused halt is a person's
+    // press unless its LOGIN lapsed and works again (KA-5/ID-3). An
+    // organisation-policy refusal is not a lapse, so the healer neither
+    // classifies nor climbs — the switch to the spare is the person's choice,
+    // made from the wall's errand (ACC-3.2 used to move the run by itself).
+    const first = await svc.maybeAutoRecover('alpha');
+    assert.equal(first.launched, false);
+    assert.match(first.reason ?? '', /credential-refused halt is lifted by a person's press/);
+    const again = await svc.maybeAutoRecover('alpha');
+    assert.equal(again.launched, false);
     const after = loadRun(s.root, 'alpha', run.id, null)!;
-    assert.equal(after.accountId, spare.id, 'the run moved to the account with headroom');
-    assert.equal(after.recoveries?.['2']?.rungs?.at(-1)?.rung, 'switch-account');
+    assert.equal(after.accountId ?? 'default', 'default', 'the run did not move by itself');
+    assert.equal(after.status, 'halted');
+    assert.equal(after.halt?.kind, 'credential-refused');
+    assert.equal(after.halt?.at, at, 'the halt stands as the person left it');
+    assert.equal(after.recoveries?.['2']?.rungs?.length ?? 0, 0, 'no rung was climbed');
     const events = journalOf(s.root, 'alpha', run.id);
-    const switched = events.find((e) => e.event === 'run.account-switched')!;
-    assert.deepEqual({ at: switched.data.at, from: switched.data.from, account: switched.data.account, reason: switched.data.reason },
-      { at: 'ladder', from: 'default', account: spare.id, reason: 'resource-wall:auth' });
-    assert.equal(starts.length, 1);
-    assert.equal(starts[0].accountId, spare.id, 'the relaunch names the account, so the preflight judges the right login');
-    assert.equal(starts[0].resumeRunId, run.id);
+    assert.equal(events.filter((e) => e.event === 'run.account-switched').length, 0);
+    assert.equal(events.filter((e) => e.event === 'phase.situation').length, 0, 'the healer did not classify');
+    const refused = events.filter((e) => e.event === 'run.heal-refused');
+    assert.equal(refused.length, 1, 'one heal-refused per halt, however many passes');
+    assert.deepEqual({ kind: refused[0].data.kind, why: refused[0].data.why, haltAt: refused[0].data.haltAt },
+      { kind: 'credential-refused', why: 'press-only', haltAt: at });
+    assert.equal(starts.length, 0);
   } finally {
     svc.accounts.clearRetired('default');
     if (spare) await svc.accounts.remove(spare.id);
@@ -3212,6 +3403,39 @@ test('RCV-10: a declared blocker on the outside world with no ref parks on the l
   } finally { s.cleanup(); }
 });
 
+
+test('RCV-10 (N-36): the timed park never clears a halt only a person lifts — the run stays down, its phase waits on the ladder\'s clock', async () => {
+  for (const shape of ['spent streak under a phase-blocked halt', 'failure-streak halt on a parked run'] as const) {
+    const s = scratch();
+    try {
+      const svc = service(s.root);
+      stubMint(svc);
+      const spent = shape === 'spent streak under a phase-blocked halt';
+      const run = haltedRun(s.root, {
+        ...(spent ? {} : { status: 'parked' as const }),
+        halt: {
+          at: new Date().toISOString(), reason: spent ? 'phase 2 declared itself blocked: the deploy window opens tonight' : '2 phases failed in a row',
+          phase: 2, kind: spent ? 'phase-blocked' : 'failure-streak',
+        },
+      });
+      run.maxConsecutiveFailures = 2;
+      run.consecutiveFailures = spent ? 2 : 0;
+      const record = run.phases['2'];
+      record.status = 'failed';
+      record.sessionId = 'sess-external';
+      record.note = 'the deploy window opens tonight';
+      record.declared = { status: 'blocked', reason: 'the deploy window opens tonight', watch: [], needs: 'external', requested: new Date().toISOString(), by: 'session' } as never;
+      saveRun(run);
+      const result = await svc.maybeAutoRecover('alpha');
+      assert.equal(result.vehicle, 'timed-park', `${shape}: ${result.reason}`);
+      const after = loadRun(s.root, 'alpha', run.id, null)!;
+      assert.equal(after.phases['2'].status, 'waiting', `${shape}: the phase waits on its clock`);
+      assert.equal(after.halt?.kind, run.halt!.kind, `${shape}: the halt stands`);
+      assert.equal(after.status, run.status, `${shape}: the run stays down — never \`waiting\` on a clock that would relaunch it`);
+      assert.equal(after.waitUntil ?? null, null, `${shape}: no run clock is armed`);
+    } finally { s.cleanup(); }
+  }
+});
 
 /* ── G-PIN12 — the seven mutation-proved pins from the phase-12 QA report ─────
  * `console-parallel-repaint` phase 12's QA round found five arms the phase had
@@ -3658,4 +3882,143 @@ test('AP-5: a park NO card raised is not lifted by its phase completing — the 
   assert.equal(state.status, 'parked');
   assert.equal(state.halt?.kind, 'awaiting-person');
   assert.equal(journalled(h, 'run.park-lifted').length, 0);
+});
+
+/* ------------------------------------------------------------------ *
+ * Steady-console phase 5 — N-34 (withdrawal streaks count, counters print
+ * counted rungs) and #514 (guards settle `withdrawn`, live phases are not
+ * judged)
+ * ------------------------------------------------------------------ */
+
+/** Phase 1 never started under a kindless park — `reboard-fresh` through the `retry` vehicle. */
+function neverStartedRun(root: string, rungs: Array<Record<string, unknown>> = []): RunState {
+  const state = newRun({ slug: 'alpha', root, autoRecover: true });
+  state.status = 'parked';
+  state.activePhase = null;
+  state.halt = { at: new Date().toISOString(), reason: 'nothing left to run on its own — phase 1 is interrupted (stopped by the operator)' };
+  state.finishedReason = state.halt.reason;
+  const record = phaseRecord(state, 1);
+  record.status = 'interrupted';
+  record.note = 'stopped by the operator';
+  record.startedAt = new Date(Date.now() + 5_000).toISOString();
+  if (rungs.length) state.recoveries = { 1: { attempts: rungs.length, lastAt: String(rungs.at(-1)?.at), rungs } } as never;
+  saveRun(state);
+  return state;
+}
+
+const withdrawnBy = (haltKind: string | null, minutesAgo: number[]) => minutesAgo.map((m) => ({
+  situation: 'never-started', rung: 'reboard-fresh', at: new Date(Date.now() - m * 60_000).toISOString(),
+  outcome: 'withdrawn', cause: 'never-ran', note: 'the lane never spawned — no attempt began after the rung opened',
+  ...(haltKind ? { haltKind } : {}),
+}));
+
+test('N-34: three re-boards withdrawn under one run-level halt count — the next climb is refused ladder-budget-spent with the phase\'s errand', async () => {
+  const { root, cleanup } = scratch();
+  try {
+    gitInit(root);
+    const svc = service(root, { allowAgent: false });
+    stubMint(svc);
+    const retried: number[] = [];
+    (svc as never as { retryPhase: (slug: string, phase: number) => Promise<null> }).retryPhase = async (_slug, phase) => { retried.push(phase); return null; };
+    const state = neverStartedRun(root, withdrawnBy('plan-unreadable', [30, 20, 10]));
+    const out = await svc.maybeAutoRecover('alpha');
+    assert.equal(out.launched, false);
+    assert.match(out.reason ?? '', /phase's ladder budget is spent \(3 of 3 rungs\)/);
+    assert.deepEqual(retried, [], 'nothing re-boarded');
+    const events = journalOf(root, 'alpha', state.id);
+    const refused = events.filter((e) => e.event === 'phase.ladder-refused');
+    assert.equal(refused.length, 1);
+    assert.deepEqual({ cap: refused[0].data.cap, spent: refused[0].data.spent, limit: refused[0].data.limit }, { cap: 'phase-rungs', spent: 3, limit: 3 });
+    assert.ok(events.some((e) => e.event === 'phase.errand' && e.phase === 1), 'the phase\'s errand is the ask');
+    // A second pass neither clears that errand nor climbs.
+    await svc.maybeAutoRecover('alpha');
+    const again = journalOf(root, 'alpha', state.id);
+    assert.equal(again.filter((e) => e.event === 'phase.errand-cleared').length, 0, 'the errand stands on counted evidence');
+    assert.deepEqual(retried, []);
+  } finally { cleanup(); }
+});
+
+test('N-34: withdrawals with no halt behind them count nothing — and the climb prints COUNTED rungs on phase.rung, the run.start counter and the push, never N > M', async () => {
+  const { root, cleanup } = scratch();
+  try {
+    gitInit(root);
+    const svc = service(root, { allowAgent: false });
+    stubMint(svc);
+    const pushed: Array<{ body?: string }> = [];
+    svc.push.announce = ((_category: string, message: { body?: string }) => { pushed.push(message); return null; }) as never;
+    const actors: Array<Record<string, unknown>> = [];
+    (svc as never as { retryPhase: (slug: string, phase: number, n: unknown, actor: Record<string, unknown>) => Promise<null> })
+      .retryPhase = async (_slug, _phase, _n, actor) => { actors.push(actor); return null; };
+    // Five withdrawn re-boards: the legacy counter reads 5; none of them counts.
+    const state = neverStartedRun(root, withdrawnBy(null, [50, 40, 30, 20, 10]));
+    const out = await svc.maybeAutoRecover('alpha');
+    assert.equal(out.launched, true, out.reason ?? '');
+    assert.equal(out.rung, 'reboard-fresh');
+    const rung = journalOf(root, 'alpha', state.id).filter((e) => e.event === 'phase.rung').at(-1)!;
+    assert.equal(rung.data.attempt, 1, 'the first COUNTED rung — not the sixth climb');
+    assert.equal(actors.length, 1);
+    assert.equal(actors[0].counter, 'ladderPerPhaseRungs:1/3', 'the run.start counter reads counted rungs');
+    assert.ok(pushed.some((m) => /\(rung 1 of 3\)/.test(m.body ?? '')), `the push says rung 1 of 3: ${pushed.map((m) => m.body).join(' | ')}`);
+    assert.equal(loadRun(root, 'alpha', state.id, null)!.recoveries!['1']!.attempts, 6, 'the legacy launch counter still moves — it is not what is printed');
+  } finally { cleanup(); }
+});
+
+test('#514: a re-board a guard refuses — the live-session sentence, the lease, RunBusyError, RecoveryBusyError — settles withdrawn with cause guard, and the phase\'s counted rungs stay where they were', async () => {
+  const { RunBusyError, RecoveryBusyError } = await import('../server/service-core.ts');
+  const { countedRungs } = await import('../shared/ladder-model.js');
+  const { guardRefusal } = await import('../server/service-recovery.ts');
+  const guards: Array<[string, () => Error]> = [
+    ['live-session', () => new Error('alpha phase 1 is still being worked by a live session (pid 30742, run 5b1d0212ea16) that this console is not driving. Stop it — or wait for it — before starting another run: two sessions on one working tree is what this refuses.')],
+    ['lease', () => new PhaseClaimedError('alpha', 1, { owner: 'autopilot/5b1d0212ea16', leaseUntil: Date.now() + 3_600_000 } as never)],
+    ['run-busy', () => new RunBusyError('alpha')],
+    ['recovery-busy', () => new RecoveryBusyError('alpha phase 1 is being edited by a recovery session', 'sess-r')],
+  ];
+  for (const [word, make] of guards) {
+    assert.equal(guardRefusal(make()), word, `${word}: read as a guard`);
+    const { root, cleanup } = scratch();
+    try {
+      gitInit(root);
+      const svc = service(root, { allowAgent: false });
+      stubMint(svc);
+      (svc as never as { retryPhase: () => Promise<null> }).retryPhase = async () => { throw make(); };
+      const state = neverStartedRun(root);
+      const out = await svc.maybeAutoRecover('alpha');
+      assert.equal(out.launched, true, `${word}: ${out.reason}`);
+      assert.ok(await until(() => {
+        const rungs = loadRun(root, 'alpha', state.id, null)?.recoveries?.['1']?.rungs ?? [];
+        return rungs.length > 0 && rungs.every((r) => r.outcome !== 'running');
+      }), `${word}: the rung settles`);
+      const slot = loadRun(root, 'alpha', state.id, null)!.recoveries!['1']!;
+      assert.deepEqual(slot.rungs!.map((r) => [r.outcome, r.cause]), [['withdrawn', 'guard']], word);
+      assert.equal(countedRungs(slot.rungs!).length, 0, `${word}: nothing counted`);
+      const settled = journalOf(root, 'alpha', state.id).filter((e) => e.event === 'phase.rung-settled');
+      assert.equal(settled.at(-1)?.data.cause, 'guard');
+    } finally { cleanup(); }
+  }
+  // Any other error still settles failed, on merit.
+  assert.equal(guardRefusal(new Error('spawn claude ENOENT')), null);
+});
+
+test('#514: a phase whose own session is live under this run draws no phase.situation and no rung', async () => {
+  const { root, cleanup } = scratch();
+  try {
+    gitInit(root);
+    const svc = service(root, { allowAgent: false });
+    stubMint(svc);
+    const retried: number[] = [];
+    (svc as never as { retryPhase: (slug: string, phase: number) => Promise<null> }).retryPhase = async (_slug, phase) => { retried.push(phase); return null; };
+    const state = neverStartedRun(root);
+    // Its lock, owned by this run's autopilot, held by a session the registry reads live.
+    (svc as never as { allLocks: () => unknown[] }).allLocks = () => [{ slug: 'alpha', phase: 1, owner: `autopilot/${state.id}`, session: 'sess-live', host: 'here', leaseUntil: Date.now() + 3_600_000 }];
+    (svc as never as { lockPresenceFor: () => string }).lockPresenceFor = () => 'live';
+    const out = await svc.maybeAutoRecover('alpha');
+    assert.equal(out.launched, false);
+    assert.match(out.reason ?? '', /phase 1 is being worked by its own live session under this run/);
+    // Nothing was said about the run at all — its journal may not even exist.
+    let events: ReturnType<typeof journalOf> = [];
+    try { events = journalOf(root, 'alpha', state.id); } catch { events = []; }
+    assert.equal(events.filter((e) => e.event === 'phase.situation').length, 0);
+    assert.equal(events.filter((e) => e.event === 'phase.rung').length, 0);
+    assert.deepEqual(retried, []);
+  } finally { cleanup(); }
 });

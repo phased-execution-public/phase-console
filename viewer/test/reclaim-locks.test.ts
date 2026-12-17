@@ -28,6 +28,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Service } from '../server/service.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SKILL_DIR = new URL('../..', import.meta.url).pathname;
 const LOCK_SCRIPT = join(SKILL_DIR, 'scripts', 'phase-lock.sh');
@@ -104,7 +105,7 @@ function claim(root: string, phase: number, ...args: string[]): string {
   for (const key of ['PE_WORKTREE', 'PE_BRANCH', 'PE_SCOPE', 'PE_OWNER', 'PE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID']) {
     delete (env as Record<string, string | undefined>)[key];
   }
-  execFileSync('bash', [LOCK_SCRIPT, 'demo', 'claim', String(phase), ...args], { cwd: root, env, encoding: 'utf8' });
+  execFileSync(vettedBash(), [LOCK_SCRIPT, 'demo', 'claim', String(phase), ...args], { cwd: root, env, encoding: 'utf8' });
   return readFileSync(join(root, 'docs', 'handoffs', 'demo', '.locks', `phase-0${phase}.lock`), 'utf8');
 }
 

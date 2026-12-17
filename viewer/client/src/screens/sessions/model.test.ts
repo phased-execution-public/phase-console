@@ -32,6 +32,7 @@ import { describeWord } from '@shared/status-model.js';
 import type {
   AccountView,
   ForeignSession,
+  LockRow,
   PlanDetail,
   RunDetail,
   TerminalSession,
@@ -267,7 +268,11 @@ describe('the fold — four lists into one', () => {
           exitedAt: ago(10),
         }),
       ],
-      lanes: [lane({ phase: 1, startedAt: at(45) }), lane({ phase: 2, status: 'queued' })],
+      lanes: [
+        lane({ phase: 1, startedAt: at(45) }),
+        lane({ phase: 2, status: 'queued' }),
+        lane({ phase: 3, startedAt: at(180), liveness: { lastOutputAt: at(1) } as NowLane['liveness'] }),
+      ],
       foreign: [foreign({ sessionId: 'f1', startedAt: at(300), lastSeen: at(4) })],
       now: NOW,
     });
@@ -281,6 +286,9 @@ describe('the fold — four lists into one', () => {
     expect(clocks('lane:run-1#1')).toEqual([ago(45), ago(45)]);
     // A lane that has not started has no clock at all, rather than the epoch.
     expect(clocks('lane:run-1#2')).toEqual([undefined, undefined]);
+    // A lane at work for three hours was last heard from a minute ago: its last
+    // output is the "Last heard" clock, never its start.
+    expect(clocks('lane:run-1#3')).toEqual([ago(1), ago(180)]);
     expect(clocks('foreign:f1')).toEqual([ago(4), ago(300)]);
   });
 
@@ -521,11 +529,12 @@ describe('inferred ends and unknown turns (REG-9)', () => {
 });
 
 describe('the orders', () => {
-  it('offers three, and the first one declared is what an unknown preference falls back to', () => {
+  it('offers four, and the first one declared is what an unknown preference falls back to', () => {
     expect(SORTS.map((s) => [s.id, s.label])).toEqual([
       ['activity', 'Activity'],
       ['created', 'Started'],
       ['kind', 'Kind'],
+      ['repo', 'Repo'],
     ]);
     expect(isSortId('activity')).toBe(true);
     expect(isSortId('whatever-a-later-build-called-it')).toBe(false);
@@ -611,7 +620,8 @@ describe('the filters', () => {
 
   it('keeps one kind, and counts as one filter set', () => {
     expect(applyFilters(rows, { ...NO_FILTERS, kind: 'foreign' }).map((r) => r.key)).toEqual(['other']);
-    expect(activeCount({ query: 'x', kind: 'lane' })).toBe(2);
+    expect(activeCount({ ...NO_FILTERS, query: 'x', kind: 'lane' })).toBe(2);
+    expect(activeCount({ ...NO_FILTERS, repo: 'app' })).toBe(1);
   });
 
   it('reads a stored kind the list offers, and any other word as every kind', () => {
@@ -903,5 +913,140 @@ describe('the row carries what the run record holds (#369)', () => {
       waiting: 1,
       accounts: 1,
     });
+  });
+});
+
+/** A claim as `GET /api/locks` serves it. */
+const lock = (over: Partial<LockRow> & { phase: number; scope: string[] }): LockRow => ({
+  slug: 'alpha',
+  phaseTitle: `Phase ${over.phase}`,
+  owner: 'autopilot/run-1',
+  presence: 'live',
+  lapsed: false,
+  holderKind: 'autopilot',
+  blocking: [],
+  ...over,
+});
+
+const reposOfRow = (rows: readonly SessionRow[], key: string) =>
+  rows.find((one) => one.key === key)?.repos?.map((repo) => `${repo.token}:${repo.mark}`);
+
+const planned = (phase: number, repos: string): PlanDetail =>
+  ({ phases: [{ phase, title: `Phase ${phase}`, row: { phase, repos } }] }) as unknown as PlanDetail;
+
+describe('the repos each session works in — the join (design §5)', () => {
+  it('shows a lane a held token per repo its phase lock holds, and the rest of its plan cell as edited', () => {
+    const rows = sessionRows({
+      lanes: [lane({ phase: 3 })],
+      locks: [lock({ phase: 3, scope: ['app', 'lib'], runId: 'run-1' })],
+      details: new Map([['alpha', planned(3, 'app, lib, docs')]]),
+      now: NOW,
+    });
+    expect(reposOfRow(rows, 'lane:run-1#3')).toEqual(['app:held', 'lib:held', 'docs:edited']);
+    expect(rows[0]!.locks?.map((one) => one.phase)).toEqual([3]);
+  });
+
+  it('reads a lock of another run of the plan as no claim of this lane', () => {
+    const rows = sessionRows({
+      lanes: [lane({ phase: 3 })],
+      locks: [lock({ phase: 3, scope: ['app'], runId: 'run-0' })],
+      details: new Map([['alpha', planned(3, 'lib')]]),
+      now: NOW,
+    });
+    expect(reposOfRow(rows, 'lane:run-1#3')).toEqual(['lib:edited']);
+  });
+
+  it('shows a person’s session that claimed a lock with --session holding it, and everything it names', () => {
+    const rows = sessionRows({
+      foreign: [foreign({ sessionId: 's-hand' })],
+      locks: [
+        lock({ phase: 2, scope: ['app'], session: 's-hand', owner: 'sam@laptop', holderKind: 'person' }),
+        lock({ phase: 4, scope: [], session: 's-hand', owner: 'sam@laptop', holderKind: 'person' }),
+      ],
+      now: NOW,
+    });
+    expect(reposOfRow(rows, 'foreign:s-hand')).toEqual(['app:held', 'everything:held']);
+  });
+
+  it('shows one that only edited with the pencil, from what the registry says it holds', () => {
+    const rows = sessionRows({
+      foreign: [
+        foreign({ sessionId: 's-edit', holds: { scope: ['app'], basis: 'touched', evidence: [] } }),
+        foreign({ sessionId: 's-none', holds: { scope: ['all'], basis: 'unknown', evidence: [] } }),
+      ],
+      now: NOW,
+    });
+    expect(reposOfRow(rows, 'foreign:s-edit')).toEqual(['app:edited']);
+    expect(reposOfRow(rows, 'foreign:s-none'), 'nothing read yet is not an edit').toBeUndefined();
+  });
+
+  it('marks a lapsed lease, and a live claim on the same repo beats it', () => {
+    const rows = sessionRows({
+      foreign: [foreign({ sessionId: 's-old' })],
+      locks: [
+        lock({ phase: 2, scope: ['app', 'lib'], session: 's-old', lapsed: true }),
+        lock({ phase: 5, scope: ['lib'], session: 's-old' }),
+      ],
+      now: NOW,
+    });
+    expect(reposOfRow(rows, 'foreign:s-old')).toEqual(['lib:held', 'app:lapsed']);
+  });
+
+  it('marks a repo another console claims, and another console’s own lane by its run', () => {
+    const elsewhere = [
+      { instance: 'hub-1', name: 'hub', slug: 'beta', phase: 7, runId: 'run-9', scope: ['app'] },
+    ];
+    const rows = sessionRows({
+      foreign: [
+        foreign({ sessionId: 's-edit', holds: { scope: ['app', 'lib'], basis: 'touched', evidence: [] } }),
+        foreign({ sessionId: 's-other', kind: 'autopilot', owner: 'autopilot/run-9' }),
+      ],
+      elsewhere,
+      now: NOW,
+    });
+    expect(reposOfRow(rows, 'foreign:s-edit')).toEqual(['app:elsewhere', 'lib:edited']);
+    expect(reposOfRow(rows, 'foreign:s-other')).toEqual(['app:elsewhere']);
+  });
+
+  it('says a console’s read-only session holds nothing, and says nothing of a shell', () => {
+    const rows = sessionRows({
+      terminals: [
+        pty({ id: 't-1' }),
+        pty({ id: 't-2', kind: 'claude', meta: { claudeSessionId: 's-chat' } }),
+      ],
+      foreign: [foreign({ sessionId: 's-chat', kind: 'agent', readOnly: true, presence: 'unknown' })],
+      now: NOW,
+    });
+    const chat = rows.find((one) => one.key === 'pty:t-2')!;
+    expect(chat.holdsNothing).toBe(true);
+    expect(chat.repos).toBeUndefined();
+    const shell = rows.find((one) => one.key === 'pty:t-1')!;
+    expect(shell.holdsNothing).toBeUndefined();
+    expect(shell.repos).toBeUndefined();
+  });
+
+  it('carries the terminal a person’s session is in', () => {
+    const rows = sessionRows({
+      foreign: [foreign({ sessionId: 's-tty', tty: 'ttys003', pid: 4711 })],
+      now: NOW,
+    });
+    expect(rows[0]!.terminal).toEqual({ tty: 'ttys003', pid: 4711 });
+  });
+
+  it('filters by repo and sorts by it, rows with none last', () => {
+    const rows = [
+      row({ key: 'b', kind: 'foreign', repos: [{ token: 'lib', mark: 'held' }] }),
+      row({ key: 'none', kind: 'shell' }),
+      row({
+        key: 'a',
+        kind: 'foreign',
+        repos: [
+          { token: 'app', mark: 'edited' },
+          { token: 'lib', mark: 'edited' },
+        ],
+      }),
+    ];
+    expect(applyFilters(rows, { ...NO_FILTERS, repo: 'lib' }).map((one) => one.key)).toEqual(['b', 'a']);
+    expect(sortRows(rows, 'repo').map((one) => one.key)).toEqual(['a', 'b', 'none']);
   });
 });

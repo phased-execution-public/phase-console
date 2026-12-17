@@ -50,6 +50,28 @@ handoff() { cat "$DOCS_ROOT/docs/handoffs/demo/$1"; }
   assert_contains "$(cat "$DOCS_ROOT/docs/handoffs/demo/INDEX.md")" "phase-04-merge.md"
 }
 
+@test "new-handoff: the closeout waits for the graph — the highest-numbered phase with open work is not the final phase (#733)" {
+  # Phase 4 is the diamond's last NUMBER, but 1–3 are unfinished, so 4 is not
+  # the plan's last phase. The frontmatter count alone used to promote it to
+  # `next_phase: none` with the closeout brief while work was still open.
+  run pe_newho demo 4 merge complete
+  [ "$status" -eq 0 ]
+  local body; body="$(handoff phase-04-merge.md)"
+  refute_contains "$body" "next_phase: none"
+  refute_contains "$body" "Final phase"
+}
+
+@test "new-handoff: the closeout arrives only when the graph has nothing else open" {
+  write_handoff demo 1 root complete
+  write_handoff demo 2 left complete
+  write_handoff demo 3 right complete
+  run pe_newho demo 4 merge complete
+  [ "$status" -eq 0 ]
+  local body; body="$(handoff phase-04-merge.md)"
+  assert_contains "$body" "next_phase: none"
+  assert_contains "$body" "Final phase"
+}
+
 @test "new-handoff: every body section the validator requires is present, in order" {
   pe_newho demo 1 root complete >/dev/null
   local body; body="$(handoff phase-01-root.md)"
@@ -146,7 +168,11 @@ handoff() { cat "$DOCS_ROOT/docs/handoffs/demo/$1"; }
 }
 
 @test "new-handoff: the final phase gets the closeout, not a boot prompt" {
-  # 4 is the last phase of the diamond and unblocks nobody.
+  # 4 is the last phase of the diamond and unblocks nobody — 1–3 done first,
+  # so the graph agrees it is the LAST phase (#733).
+  write_handoff demo 1 root complete
+  write_handoff demo 2 left complete
+  write_handoff demo 3 right complete
   pe_newho demo 4 merge complete >/dev/null
   local body; body="$(handoff phase-04-merge.md)"
   assert_contains "$body" "next_phase: none"
@@ -160,6 +186,11 @@ handoff() { cat "$DOCS_ROOT/docs/handoffs/demo/$1"; }
   # every line before it ran green. The closeout used to open with "Set
   # `status: complete`" and only then say "Run §End-to-end verification" —
   # the order a finishing session follows, and the order the board then reads.
+  # 1–3 finish first so 4 is genuinely the plan's LAST phase (#733: the
+  # frontmatter count alone no longer promotes a phase with work still open).
+  write_handoff demo 1 root complete
+  write_handoff demo 2 left complete
+  write_handoff demo 3 right complete
   pe_newho demo 4 merge complete >/dev/null
   local f="$DOCS_ROOT/docs/handoffs/demo/phase-04-merge.md"
   local verify alldone flip

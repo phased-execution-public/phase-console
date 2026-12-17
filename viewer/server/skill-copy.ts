@@ -21,6 +21,7 @@
  * does — `scripts/update-plugin.sh` is the one writer, and it is Pro.
  */
 
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -88,6 +89,8 @@ export type SkillCopyReport = {
   copies: SkillCopy[];
   /** The copies whose commit is not the console's. Empty when either side is unknown. */
   drift: SkillCopy[];
+  /** The config dirs whose copy git could not place, so only the commit names were compared (N-43). */
+  comparedNames?: string[];
   /** How a person moves the skill to the console, in this edition's words — what Settings prints. */
   update: string;
 };
@@ -214,15 +217,63 @@ export function copyCommit(copy: SkillCopy): string | null {
   return normalRev(copy.install?.commit) ?? normalRev(copy.install?.version);
 }
 
-/** Every config dir's copy, against the console's commit. */
-export function skillCopyReport(input: { configDirs: readonly string[]; consoleRev: string | null | undefined }): SkillCopyReport {
+/**
+ * The paths a plugin tree is built from (`scripts/build-plugin-tree.mjs`
+ * `TREE_PATHS`) plus `viewer/shared`, the one console module the scripts reach
+ * for: a superset, so a shared-file change reads as drift, never the reverse.
+ * `plugin-tree.test.ts` holds the list to TREE_PATHS.
+ */
+export const SKILL_TREE_PATHS: readonly string[] = ['SKILL.md', 'references', 'scripts', 'templates', 'hooks/hooks.json', 'LICENSE', 'viewer/shared'];
+
+/**
+ * Do two revisions carry the same skill? `git diff --quiet` over the skill's
+ * paths: true when identical, false when they differ, null when git cannot
+ * answer (a revision the copy does not hold, no git, no repository).
+ */
+export function sameSkillTree(copyRoot: string, a: string, b: string): boolean | null {
+  if (!normalRev(a) || !normalRev(b)) return null;
+  // Two fixed revisions compare the same for ever: one git call per pair, so a
+  // report renewed every few seconds never runs it on the event loop again.
+  const key = `${copyRoot}\0${a}\0${b}`;
+  const known = TREE_VERDICTS.get(key);
+  if (known !== undefined) return known;
+  const run = spawnSync('git', ['-C', copyRoot, 'diff', '--quiet', a, b, '--', ...SKILL_TREE_PATHS], { encoding: 'utf8', timeout: 10_000 });
+  if (run.error || run.status === null) return null;
+  const verdict = run.status === 0 ? true : run.status === 1 ? false : null;
+  if (verdict !== null) {
+    if (TREE_VERDICTS.size >= 64) TREE_VERDICTS.clear();
+    TREE_VERDICTS.set(key, verdict);
+  }
+  return verdict;
+}
+
+/** `sameSkillTree`'s answers, by copy and revision pair — only the ones git gave. */
+const TREE_VERDICTS = new Map<string, boolean>();
+
+/**
+ * Every config dir's copy, against the console's commit. A copy drifts when its
+ * skill TREE differs from the console's (`copyRoot` is the checkout the console
+ * runs from); where git cannot place the copy's revision, the names are
+ * compared instead and `comparedNames` lists those copies' dirs.
+ */
+export function skillCopyReport(input: { configDirs: readonly string[]; consoleRev: string | null | undefined; copyRoot: string | null }): SkillCopyReport {
   const copies = input.configDirs.map(readSkillCopy);
   const consoleRev = normalRev(input.consoleRev);
+  const comparedNames: string[] = [];
+  const drift = consoleRev ? copies.filter((copy) => {
+    if (!copy.install) return false;
+    const at = copyCommit(copy);
+    if (sameCommit(at, consoleRev) !== false) return false;
+    const tree = input.copyRoot && at ? sameSkillTree(input.copyRoot, at, consoleRev) : null;
+    if (tree === null) { comparedNames.push(copy.configDir); return true; }
+    return !tree;
+  }) : [];
   return {
     plugin: SKILL_PLUGIN_ID,
     consoleRev,
     copies,
-    drift: consoleRev ? copies.filter((copy) => copy.install && sameCommit(copyCommit(copy), consoleRev) === false) : [],
+    drift,
+    ...(comparedNames.length ? { comparedNames } : {}),
     update: UPDATE_SKILL_COMMAND,
   };
 }
@@ -260,6 +311,7 @@ export function skillCopyVerdict(report: SkillCopyReport | null): ProbeVerdict {
     return {
       status: 'fail', ok: false, detail, ...withWarnings,
       reason: `the skill sessions read is not the console's commit ${short(report.consoleRev)}: ${named.join('; ')} `
+        + `${report.comparedNames?.length ? '(git could not place a revision here, so this compared names, not the skill\u2019s files) ' : ''}`
         + `— update it: ${UPDATE_SKILL_COMMAND}`,
     };
   }
@@ -268,7 +320,9 @@ export function skillCopyVerdict(report: SkillCopyReport | null): ProbeVerdict {
   return {
     status: 'ok', ok: true, detail, ...withWarnings,
     reason: report.consoleRev
-      ? `${report.plugin} at ${short(at)} in ${dirs} — the console's own commit (${installed[0]!.install!.installPath})`
+      ? (sameCommit(at, report.consoleRev)
+        ? `${report.plugin} at ${short(at)} in ${dirs} — the console's own commit (${installed[0]!.install!.installPath})`
+        : `${report.plugin} at ${short(at)} in ${dirs} — not the console's commit ${short(report.consoleRev)}, but the skill's files are identical (${installed[0]!.install!.installPath})`)
       : `${report.plugin} at ${short(at)} in ${dirs} — the console cannot say its own commit (an unbuilt client), so nothing is compared`,
   };
 }
@@ -290,8 +344,8 @@ export type SkillApiMismatch = { update: 'skill' | 'console'; reason: string };
 
 /**
  * Read `<scriptsDir>/skill-api.env`; null when it is absent, says no numbers, or contradicts itself
- * (a `PE_API_MIN` above its own `PE_API`, or under 1 — the floor). This tree speaks 3 and works with a
- * half at 2 since measured-console phase 3 (the lean skill), so an 8.0 plugin and a 9.0 console meet.
+ * (a `PE_API_MIN` above its own `PE_API`, or under 1 — the floor). This tree speaks 4 (steady-console phase 26: the
+ * gate note and its delegation) and works with a half at 2, so an 8.0 plugin and a 9.1 console meet.
  */
 export function readSkillApi(scriptsDir: string): SkillApi | null {
   const file = join(scriptsDir, SKILL_API_FILE);

@@ -487,9 +487,10 @@ const ROUTES: readonly SurfaceRow[] = [
   route('DELETE', '/api/mcp/:id', at(settings('mcp'), 'api/mcp#mcpApi.mcpDelete'), mcpFlag),
   // A rename is the patch's `label`; a sign-in for a profile account names it (phase 23).
   // `vars` is the row's *Fill it in* and the verb's `mcp fill` (one-pool phase 19, #363).
+  // `notUsed` is the row's *Not used here* switch (steady-console phase 27, N-26).
   route('PATCH', '/api/mcp/:id', at(settings('mcp'), 'api/mcp#mcpApi.mcpPatch'), {
     ...mcpFlag,
-    options: ['label', 'vars'],
+    options: ['label', 'vars', 'notUsed'],
   }),
   route('POST', '/api/mcp/:id/login', at(settings('mcp'), 'api/mcp#mcpApi.mcpLogin'), {
     ...mcpFlag,
@@ -524,7 +525,21 @@ const ROUTES: readonly SurfaceRow[] = [
   route(
     'POST',
     '/api/accounts/:id/probe-entitlement',
-    at(settings('accounts'), 'accounts#probeEntitlement'),
+    at(settings('accounts'), 'accounts#useProbeCheck'),
+    accountsFlag,
+  ),
+  // Sign out (steady-console phases 27 and 28, #548): in the Login fold of a profile signed in here.
+  route(
+    'POST',
+    '/api/accounts/:id/sign-out',
+    at(settings('accounts'), 'api/accounts#accountsApi.accountSignOut'),
+    accountsFlag,
+  ),
+  // *Not used here* (N-26): the Identity fold's switch, the strip's *Use it again* and a Your turn item.
+  route(
+    'POST',
+    '/api/accounts/:id/not-used',
+    at(settings('accounts'), 'api/accounts#accountsApi.accountNotUsed'),
     accountsFlag,
   ),
   route(
@@ -596,6 +611,8 @@ const ROUTES: readonly SurfaceRow[] = [
 
   /* The logs. */
   route('GET', '/api/debug/retention', at(settings('instance'), 'logs#useRetention')),
+  // The Prune press of the Your-turn item that lists the kept run trees (steady-console phase 7, N-61).
+  route('POST', '/api/retention/prune-trees', at(turnPage, BY_INBOX), writesFlag),
   /* The level card rides the explorer since 7.0: the floor, the debug channels, the change's life. */
   route('GET', '/api/debug/level', at(logs('logs'), 'logs#useDebugLevel')),
   route('DELETE', '/api/debug/level', at(logs('logs'), 'logs#useLogLevelWrite.revertLevel')),
@@ -616,7 +633,11 @@ const ROUTES: readonly SurfaceRow[] = [
   /* What the open directory's runs measured (quiet-console phase 25): Insights draws both. */
   route('GET', '/api/sizing', at(insightsPage, 'runs#useSessionSizing')),
   route('GET', '/api/report', at(insightsPage, 'runs#useWeekReport'), { options: ['until', 'replay'] }),
-  route('GET', '/api/plans', at(plansLibrary, 'plans#usePlans')),
+  route('GET', '/api/plans', at(plansLibrary, 'plans#usePlans'), { options: ['hidden'] }),
+  /* Hide a plan from this console, or show it again (steady-console phase 7, N-33, #611): the panel's Hide and the toolbar's Unhide. */
+  route('POST', '/api/plans/:slug/visibility', at(plansLibrary, 'plans#usePlanVisibility'), {
+    options: ['hidden'],
+  }),
   route('GET', '/api/stats', at(insightsPage, 'plans#useStats')),
   route('GET', '/api/search', at(shell('palette'), 'console#useSearch')),
   route('GET', '/api/skills', at(runView, 'machine#useSkills')),
@@ -654,6 +675,19 @@ const ROUTES: readonly SurfaceRow[] = [
     ...writesFlag,
     authority: 'gate-approve',
   }),
+  // Gate delegations (steady-console phase 26, #564): Settings ▸ Permissions lists
+  // every grant, makes one (a person's press, priced high) and ends one (any door).
+  route('GET', '/api/delegations', at(settings('permissions'), 'delegations#useDelegations')),
+  route('POST', '/api/plans/:slug/delegations', at(settings('permissions'), 'delegations#grantDelegation'), {
+    ...writesFlag,
+    authority: 'grant',
+  }),
+  route(
+    'POST',
+    '/api/plans/:slug/delegations/:id/revoke',
+    at(settings('permissions'), 'delegations#revokeDelegation'),
+    { ...writesFlag, authority: 'decline' },
+  ),
   route('GET', '/api/plans/:slug/session-plan', at(sourceTab, 'plans#useSessionPlan')),
   route('GET', '/api/plans/:slug/lint', at(phasesTab, 'plans#usePlanLint')),
   route('GET', '/api/plans/:slug/work', at(phasesTab, 'plans#usePlanWork')),
@@ -680,6 +714,7 @@ const ROUTES: readonly SurfaceRow[] = [
   route('POST', '/api/lane/reserve', at(phasesTab, PRESS_VERB), runFlag),
   route('POST', '/api/lane/unreserve', at(phasesTab, PRESS_VERB), runFlag),
   route('POST', '/api/lane/yield', at(phasesTab, PRESS_VERB), runFlag),
+  route('POST', '/api/lane/unkeep', at(phasesTab, PRESS_VERB), runFlag),
   route(
     'POST',
     '/api/lane/isolate',
@@ -827,6 +862,9 @@ const ROUTES: readonly SurfaceRow[] = [
   route('POST', '/api/run/:slug/isolate', at(runView, 'api/runs#runsApi.runIsolate'), runFlag),
   route('POST', '/api/run/:slug/isolate-phase', at(runView, 'api/runs#runsApi.runIsolatePhase'), runFlag),
   route('POST', '/api/run/:slug/errand-tree', at(runView, 'api/runs#runsApi.runErrandTree'), runFlag),
+  // A phase parked on git configuration its session planted (steady-console phase 22, #460): its Your-turn item presses it.
+  route('POST', '/api/run/:slug/tree-config', at(turnPage, BY_INBOX), runFlag),
+  route('POST', '/api/run/:slug/tree-lock', at(turnPage, BY_INBOX), runFlag),
   route('POST', '/api/run/:slug/verify-waive', at(runView, 'api/runs#runsApi.runVerifyWaive'), {
     ...runFlag,
     authority: 'override',
@@ -860,7 +898,9 @@ const LIVE = 'live#useLiveData';
 
 const EVENTS: readonly SurfaceRow[] = [
   sse('changed', at(plansLibrary, LIVE)),
+  sse('boards', at(plansLibrary, LIVE)),
   sse('warm', at(shell('header'), LIVE)),
+  sse('reset', at(shell('header'), LIVE)),
   sse('health', at(shell('header'), LIVE)),
   sse('approval', at(turnPage, LIVE)),
   sse('approval:resolved', at(turnPage, LIVE)),
@@ -917,6 +957,8 @@ const queueKey = (key: string): SurfaceRow => setting(key, at(automation, QUEUE_
 const PREFS: readonly SurfaceRow[] = [
   setting('recentRoots', at(shell('switcher'), 'machine#useOpenRoot')),
   setting('issueRepos', at(repo('issues'), 'repo#useIssueRepos')),
+  // The plans this console hides: written by the panel's Hide and the toolbar's Unhide, not by a settings control.
+  setting('hiddenPlans', at(plansLibrary, 'plans#usePlanVisibility')),
   setting(
     'lastRoot',
     why(
@@ -977,6 +1019,7 @@ const PREFS: readonly SurfaceRow[] = [
   queueKey('schedulingPolicy'),
   queueKey('schedulingPolicies'),
   queueKey('loadGuardFactor'),
+  queueKey('capacityPause'),
   automationKey('usageForecastLeadHours'),
   automationKey('usageForecastHold'),
   automationKey('unblockAttempts'),
@@ -985,6 +1028,8 @@ const PREFS: readonly SurfaceRow[] = [
   automationKey('policy'),
   automationKey('allowUnverifiedPhases'),
   automationKey('ladderExtendOnProgress'),
+  automationKey('ciVerdicts'),
+  automationKey('ciRouter'),
   automationKey('resumeAtBoot'),
   automationKey('autoAccountSwitch'),
   automationKey('convergeEveryMs'),
@@ -1233,6 +1278,7 @@ const VERBS: readonly SurfaceRow[] = [
   verb('reserve', at(phasesTab, PRESS_VERB), runFlag),
   verb('unreserve', at(phasesTab, PRESS_VERB), runFlag),
   verb('yield', at(phasesTab, PRESS_VERB), runFlag),
+  verb('unkeep', at(phasesTab, PRESS_VERB), runFlag),
   verb('queue-policy', at(settings('automation'), QUEUE_POLICY), runFlag),
   verb('raise-budget', at(runView, 'api/runs#runsApi.runRaiseBudget'), runFlag),
   verb('clear-streak', at(runView, 'api/runs#runsApi.runClearStreak'), runFlag),
@@ -1267,6 +1313,8 @@ const VERBS: readonly SurfaceRow[] = [
   verb('isolate', at(runView, 'api/runs#runsApi.runIsolate'), runFlag),
   verb('isolate-phase', at(runView, 'api/runs#runsApi.runIsolatePhase'), runFlag),
   verb('errand-tree', at(runView, 'api/runs#runsApi.runErrandTree'), runFlag),
+  verb('tree-config', at(turnPage, BY_INBOX), runFlag),
+  verb('tree-lock', at(turnPage, BY_INBOX), runFlag),
   verb('delegate', at(runView, 'api/runs#runsApi.runDelegate'), { ...runFlag, authority: 'trust' }),
   verb('verify-waive', at(runView, 'api/runs#runsApi.runVerifyWaive'), { ...runFlag, authority: 'override' }),
   verb('errand-answered', at(runView, 'api/runs#runsApi.runErrandAnswered'), runFlag),

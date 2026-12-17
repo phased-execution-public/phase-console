@@ -19,6 +19,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 // A console-spawned test run carries its own claim; the fixtures state theirs.
@@ -449,7 +450,7 @@ function conflicts(e: Estate, args: string[], env: Record<string, string> = {}):
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !key.startsWith('PE_') && key !== 'DOCS_ROOT') clean[key] = value;
   }
-  const run = spawnSync('/bin/bash', [join(SKILL_DIR, 'scripts', 'phase-lock.sh'), 'alpha', 'conflicts', ...args], {
+  const run = spawnSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'phase-lock.sh'), 'alpha', 'conflicts', ...args], {
     cwd: e.root, encoding: 'utf8', env: { ...clean, DOCS_ROOT: e.root, ...env },
   });
   return { code: run.status ?? -1, out: `${run.stdout}${run.stderr}` };

@@ -24,12 +24,16 @@
  * file ships in the free tree, where the literal is what the scrub forbids.
  */
 
+// It reaches `../server/` for the vetted bash (#509), so it sandboxes first.
+import './state-sandbox.ts';
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 const read = (rel: string) => readFileSync(join(REPO, rel), 'utf8');
@@ -68,7 +72,7 @@ function refusalPattern(rel: string): string {
 
 /** Ask bash itself whether the pattern matches — never a re-implementation of `case`. */
 function matches(pattern: string, arg: string): boolean {
-  const r = spawnSync('/bin/bash', ['-c', `case "$1" in ${pattern}) exit 0 ;; *) exit 1 ;; esac`, 'case-probe', arg]);
+  const r = spawnSync(vettedBash(), ['-c', `case "$1" in ${pattern}) exit 0 ;; *) exit 1 ;; esac`, 'case-probe', arg]);
   assert.notEqual(r.status, null, `bash could not evaluate the pattern for ${arg}`);
   return r.status === 0;
 }

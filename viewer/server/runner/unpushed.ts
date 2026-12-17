@@ -44,6 +44,19 @@ export type UnpushedTree = {
   ahead: number;
   /** False when `origin/<branch>` does not exist yet — the branch was never pushed. */
   tracked: boolean;
+  /**
+   * The tree's HEAD when it was read (steady-console phase 25, #562): the
+   * sha whose arrival on `origin/<branch>` lands this record, whichever
+   * phase's push carries it there (`landedBy`).
+   */
+  head?: string;
+  /**
+   * A tree the phase's scope does not name (steady-console phase 24, #534):
+   * read because every tree under the run's root is audited, and reported only
+   * when the session moved its HEAD — another plan's tree in a shared checkout
+   * stays silent.
+   */
+  outOfScope?: true;
 };
 
 /** The branches the console ever pushes for a session: a run's or a lane's, never a trunk. */
@@ -75,7 +88,40 @@ export async function unpushedOf(tree: string, root: string = tree): Promise<Unp
     : await git(tree, ['rev-list', '--count', 'HEAD', '--not', '--remotes=origin']);
   const ahead = counted.code === 0 ? Number.parseInt(counted.out, 10) : Number.NaN;
   if (!Number.isFinite(ahead)) return null;
-  return { repo: relative(root, tree) || '.', branch, ahead, tracked };
+  const sha = await headOf(tree).catch(() => null);
+  return { repo: relative(root, tree) || '.', branch, ahead, tracked, ...(sha ? { head: sha } : {}) };
+}
+
+/** How a recorded unpushed tree landed (steady-console phase 25, #562) — the `by` of its `phase.unpushed {landed}` line. */
+export type LandedBy = 'ancestor' | 'worktree-gone' | 'read';
+
+/**
+ * Has a recorded unpushed tree landed (steady-console phase 25, #562)? By one
+ * of two facts, read from the local tracking ref as every read here is (a
+ * fetch before comparing is phase 10's): `ancestor` — its recorded `head` is
+ * an ancestor of `refs/remotes/origin/<branch>`, whichever push carried it;
+ * `worktree-gone` — the run is OVER and the tree no longer exists, so no
+ * checkout holds the work. A record kept before `head` was (`read`) is read
+ * again as its own phase would read it: ahead by nothing. Null while it is
+ * still unpushed — and while git cannot say, which is never an answer.
+ */
+export async function landedBy(dir: string, tree: { branch: string; head?: string }, over: boolean): Promise<LandedBy | null> {
+  if (!existsSync(join(dir, '.git'))) return over ? 'worktree-gone' : null;
+  if (!pushableBranch(tree.branch)) return null;
+  if (tree.head) {
+    if (!/^[0-9a-f]{40,64}$/.test(tree.head)) return null;
+    const ancestor = await git(dir, ['merge-base', '--is-ancestor', tree.head, `refs/remotes/origin/${tree.branch}`]);
+    return ancestor.code === 0 ? 'ancestor' : null;
+  }
+  const now = await unpushedOf(dir, dir);
+  return now && now.branch === tree.branch && now.ahead === 0 ? 'read' : null;
+}
+
+/** A tree's HEAD commit, or null when it has none or git cannot say. */
+export async function headOf(tree: string): Promise<string | null> {
+  if (!existsSync(join(tree, '.git'))) return null;
+  const head = await git(tree, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  return head.code === 0 && /^[0-9a-f]{40,64}$/.test(head.out) ? head.out : null;
 }
 
 /** Every tree of the set whose branch is ahead of its remote, in the set's order. */

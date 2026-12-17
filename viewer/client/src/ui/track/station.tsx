@@ -38,6 +38,14 @@ export interface StationProps extends Omit<LiHTMLAttributes<HTMLLIElement>, 'chi
   settled?: boolean;
   live?: boolean;
   fill?: boolean;
+  /**
+   * A ring rather than a filled mark, keeping the eye on the one filled: in the
+   * station's own hue (`state`), or in the line's, for a station outside the
+   * line's walk (`line`). The words beside it say which it is.
+   */
+  hollow?: 'state' | 'line';
+  /** The one the line goes to next: filled, in a halo of its own tint. */
+  halo?: boolean;
   /** The dot as a control: the person's own tick. */
   tick?: StationTick;
 }
@@ -48,6 +56,8 @@ export function Station({
   settled = false,
   live = false,
   fill = false,
+  hollow,
+  halo = false,
   tick,
   className,
   ...props
@@ -62,6 +72,8 @@ export function Station({
       data-live={pulses ? '' : undefined}
       data-summons={summons ? '' : undefined}
       data-fill={fill ? '' : undefined}
+      data-hollow={hollow}
+      data-halo={halo ? '' : undefined}
       data-ticked={tick ? String(tick.checked) : undefined}
       className={cn('ui-station', `state-${paint}`, className)}
       {...props}

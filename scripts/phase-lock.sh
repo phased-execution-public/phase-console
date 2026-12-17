@@ -38,6 +38,16 @@
 #   phase-lock.sh <slug> list
 #   phase-lock.sh <slug> conflicts [N] [--scope CSV] [--branch NAME] [--worktree DIR] [--here] [--owner ID] [--git]
 #   phase-lock.sh <slug> mirror  <N> [--owner ID]
+#   phase-lock.sh <slug> mirror-file <gate-status.md|gate-delegations.md|landing.md>
+#
+# `mirror-file` is `mirror`'s contract for the other work-state files the
+# console WRITES (steady-console phase 22, N-52): `gate-status.md` (a Gate
+# press — with the gate-notes/ folder beside it, where the press's note is kept
+# whole, steady-console phase 26), `gate-delegations.md` (a delegation granted
+# or revoked) and `landing.md` (a landing record), all under docs/handoffs/<slug>/.
+# The same pathspec-only commit of that one file inside the docs root's
+# critical section, never pulled and never pushed — so a session never meets
+# them untracked and reads them as another session's. Any other path exits 2.
 #
 # Under an AUTOPILOT the console owns the lock's git mirror (control-tower phase
 # 63, #85): it runs `mirror` itself, outside the session's turn, and exports
@@ -74,14 +84,27 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/scope.sh"
 
-slug="${1:?usage: phase-lock.sh <slug> <claim|release|status|list|conflicts|mirror> [N] [opts]}"
-action="${2:?usage: phase-lock.sh <slug> <claim|release|status|list|conflicts|mirror> [N] [opts]}"
+# The header's Usage and Exit blocks, printed from this file so the text has one
+# source (#437: `--help` used to answer with the ${2:?} guard's expansion error).
+usage() {
+  sed -n -e '/^# Usage:$/,/^#$/s/^# \{0,1\}//p' \
+         -e '/^# Exit:/,/usage error\.$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
+}
+case "${1-}:${2-}" in
+  -h:*|--help:*|*:-h|*:--help) usage; exit 0 ;;
+esac
+if [ $# -lt 2 ]; then usage >&2; exit 2; fi
+slug="$1"
+action="$2"
 shift 2
 
 phase=""
 case "$action" in
   claim|release|status|mirror)
-    phase="${1:?usage: phase-lock.sh <slug> $action <N> ...}"; shift
+    if [ $# -eq 0 ]; then
+      echo "usage: phase-lock.sh <slug> $action <N> ..." >&2; usage >&2; exit 2
+    fi
+    phase="$1"; shift
     case "$phase" in ''|*[!0-9]*) echo "phase must be a number, got: $phase" >&2; exit 2 ;; esac
     ;;
   conflicts)
@@ -92,7 +115,22 @@ case "$action" in
     fi
     ;;
   list) : ;;
-  *) echo "unknown action: $action (want claim|release|status|list|conflicts|mirror)" >&2; exit 2 ;;
+  mirror-file)
+    # Three files, by name, and nothing else: this verb commits what the console
+    # wrote, and a path it was not told about is not the console's to commit.
+    if [ $# -eq 0 ]; then
+      echo "usage: phase-lock.sh <slug> mirror-file <gate-status.md|gate-delegations.md|landing.md>" >&2; exit 2
+    fi
+    mfile="$1"; shift
+    case "$mfile" in
+      gate-status.md|gate-delegations.md|landing.md) ;;
+      *) echo "mirror-file commits gate-status.md, gate-delegations.md or landing.md only, got: $mfile" >&2; exit 2 ;;
+    esac
+    case "$slug" in
+      ''|*/*|.*|*..*) echo "mirror-file needs a plan slug, got: $slug" >&2; exit 2 ;;
+    esac
+    ;;
+  *) echo "unknown action: $action (want claim|release|status|list|conflicts|mirror|mirror-file)" >&2; exit 2 ;;
 esac
 # Handoff files are `phase-08-*.md`, so `08` is what gets copied into a command —
 # and to bash it is an invalid octal literal, not the number eight. Normalise
@@ -656,6 +694,43 @@ case "$action" in
     fi
     _root_leave
     printf 'UNMIRRORED: phase %s — the commit failed; the lock is on disk and the next mirror commits it\n' "$phase"
+    exit 0
+    ;;
+  mirror-file)
+    # The console's verb for the work-state files it WRITES (N-52): `mirror`'s
+    # contract for one more path. Never fatal past the door — a commit that
+    # could not land says UNMIRRORED and leaves the file on disk.
+    if ! git -C "$DOCS_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+      printf '%s: nothing to mirror — %s is not a git repository\n' "$mfile" "$DOCS_ROOT"; exit 0
+    fi
+    rel="docs/handoffs/$slug/$mfile"
+    # A gate press's note is kept whole beside its row (gate-notes/phase-NN.md):
+    # the two ride one commit, so no session meets a row naming a note it lacks.
+    notes=""
+    if [ "$mfile" = gate-status.md ] && [ -n "$(git -C "$DOCS_ROOT" status --porcelain -- "docs/handoffs/$slug/gate-notes" 2>/dev/null)" ]; then
+      notes="docs/handoffs/$slug/gate-notes"
+    fi
+    if [ -z "$(git -C "$DOCS_ROOT" status --porcelain -- "$rel" 2>/dev/null)" ] && [ -z "$notes" ]; then
+      printf '%s: nothing to mirror\n' "$rel"; exit 0
+    fi
+    if ! _root_enter; then
+      printf 'UNMIRRORED: %s — the docs root'"'"'s critical section stayed held for %ss; the file is on disk and the next mirror commits it\n' "$rel" "$_root_wait"
+      exit 0
+    fi
+    # The file ALONE (`--only`): a path somebody else staged stays staged.
+    if ( cd "$DOCS_ROOT" || exit 1
+         # shellcheck disable=SC2086 # $notes is one path, or none
+         git add -A -- "$rel" $notes >/dev/null 2>&1 || exit 1
+         # shellcheck disable=SC2086
+         git diff --cached --quiet -- "$rel" $notes && exit 0
+         # shellcheck disable=SC2086
+         git commit -q -m "phase-console: $mfile ($slug), written by the console" --only -- "$rel" $notes >/dev/null 2>&1 ); then
+      _root_leave
+      printf '%s: mirrored at %s\n' "$rel" "$(git -C "$DOCS_ROOT" rev-parse --short HEAD 2>/dev/null || printf '?')"
+      exit 0
+    fi
+    _root_leave
+    printf 'UNMIRRORED: %s — the commit failed; the file is on disk and the next mirror commits it\n' "$rel"
     exit 0
     ;;
   status)

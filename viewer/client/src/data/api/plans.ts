@@ -7,6 +7,10 @@
 import { request, post, q } from '../http';
 import { PLAN_INCLUDES, includeParam } from '../../../../shared/projection.js';
 import type {
+  DelegationGrantBody,
+  DelegationList,
+  DelegationOutcome,
+  DelegationRevokeBody,
   EngineQueue,
   GateApprovalBody,
   GateApprovalOutcome,
@@ -22,6 +26,8 @@ import type {
   PhaseReview,
   PlanDetail,
   PlanList,
+  PlanVisibilityBody,
+  PlanVisibilityOutcome,
   PlanWork,
   QaActivateOutcome,
   QaModeSetOutcome,
@@ -40,6 +46,10 @@ import type {
 } from '@shared/wire/plans.js';
 
 export type {
+  Delegation,
+  DelegationGrantBody,
+  DelegationList,
+  DelegationOutcome,
   BatchGroup,
   BranchState,
   DecisionRowView,
@@ -91,6 +101,8 @@ export type {
   PlanSummary,
   PlanSummaryFull,
   PlanTextBody,
+  PlanVisibilityBody,
+  PlanVisibilityOutcome,
   PlanWork,
   QaActivateOutcome,
   QaModeAnswer,
@@ -120,7 +132,8 @@ export type {
 
 /** The plan surface's fetchers — merged into `api` by `./index`. */
 export const plansApi = {
-  plans: () => request<PlanList>('/api/plans'),
+  /** `withHidden` brings the plans this console hides too, each marked `hidden: true` (steady-console phase 7, N-33). */
+  plans: (withHidden = false) => request<PlanList>(withHidden ? '/api/plans?hidden=1' : '/api/plans'),
   /** The engine's lint, run again now — the plan page reads the cached verdict; this is the fresh one. */
   planLint: (slug: string) => request<LintResult | null>(`/api/plans/${q(slug)}/lint`),
   /** What is left: its weight, its phases, and the sessions it forecasts at this plan's budget. */
@@ -171,6 +184,13 @@ export const plansApi = {
   gate: (slug: string, phase: number | string) => request<GateStatus>(`/api/plans/${q(slug)}/gate/${phase}`),
   approveGate: (slug: string, phase: number, body: GateApprovalBody) =>
     post<GateApprovalOutcome>(`/api/plans/${q(slug)}/gate/${phase}`, body),
+  /* Gate delegations (steady-console phase 26, #564): every plan's grants; a
+     grant — a person's press, priced high — and its end, from any door. */
+  delegations: () => request<DelegationList>('/api/delegations'),
+  grantDelegation: (slug: string, body: DelegationGrantBody) =>
+    post<DelegationOutcome>(`/api/plans/${q(slug)}/delegations`, body),
+  revokeDelegation: (slug: string, id: string, body: DelegationRevokeBody = {}) =>
+    post<DelegationOutcome>(`/api/plans/${q(slug)}/delegations/${q(id)}/revoke`, body),
   /* What earlier phases LEFT for this one — the same block its boot prompt
      carries, from the same engine arm. Unflagged and read-only: it reads a
      handoff, a rulings ledger and a messages ledger, all of which a console
@@ -253,4 +273,7 @@ export const plansApi = {
    */
   qaWaive: (slug: string, phase: number, reason: string) =>
     post<QaWaiveOutcome>(`/api/plans/${q(slug)}/qa-waive`, { phase, reason } satisfies QaWaiveBody),
+  /** Hide a plan from this console, or show it again — a display choice; a plan with a live run is refused 409 (steady-console phase 7, N-33). */
+  planVisibility: (slug: string, hidden: boolean) =>
+    post<PlanVisibilityOutcome>(`/api/plans/${q(slug)}/visibility`, { hidden } satisfies PlanVisibilityBody),
 };

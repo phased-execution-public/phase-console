@@ -384,7 +384,11 @@ EOF
   # The line is quoted as the plan writes it — wrapper and all — so a reader
   # finds it by searching the plan; the repository is the one its own cd names.
   assert_contains "$output" "F39 phase 13: setup-deps-missing — \`bash -c 'cd admin-ui && yarn test'\` runs a yarn script in \`admin-ui\`"
-  assert_contains "$output" '"- **Setup:** yarn --cwd admin-ui install"'
+  # #529: a yarn line's fix is plain `yarn install` under the phase's
+  # Verify in: set to the script's directory — never `yarn --cwd`.
+  assert_contains "$output" '"- **Setup:** yarn install"'
+  assert_contains "$output" "set the phase's \`- **Verify in:**\` to \`admin-ui\`"
+  refute_contains "$output" "yarn --cwd admin-ui install"
 }
 
 @test "F39: Setup runs where Verification does, so its cd into Verify in installs nothing" {

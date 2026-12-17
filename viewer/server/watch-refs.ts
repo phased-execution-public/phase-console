@@ -64,7 +64,8 @@
 import { cmdOfRef } from '../shared/proof-words.js';
 import type { WatchStateWord } from '../shared/run-lifecycle.js';
 import { budgetClause } from '../shared/ci-refusal.js';
-import { waitBudgetEndOf } from './runner/wait-budget.ts';
+import { REF_WAIT_LOOK_AGAIN_MS, waitBudgetEndOf } from './runner/wait-budget.ts';
+import type { PhaseRecord } from './runner/state.ts';
 import { shell } from './shell.ts';
 import { parseUnitRef, UNIT_POLL_MS, type UnitTarget } from './watch-unit.ts';
 import type { CredentialVerdict } from './credentials-probe.ts';
@@ -538,6 +539,60 @@ export function backstopOf(refs: readonly string[]): { backstop: string; live: s
     if (target.kind === 'date' && (!latest || target.at > latest.at)) latest = target;
   }
   return latest && live.length ? { backstop: latest.ref, live } : null;
+}
+
+/** The instant a declaration's backstop names, in milliseconds, or null. */
+function backstopAt(refs: readonly string[]): { ref: string; at: number } | null {
+  const pair = backstopOf(refs);
+  const target = pair ? parseWatchRef(pair.backstop) : null;
+  return pair && target?.kind === 'date' ? { ref: pair.backstop, at: target.at } : null;
+}
+
+/**
+ * A declared `waiting-external` wait that STANDS (steady-console phase 3,
+ * #540): the declaration decides, not the clock that relaunched its run. The
+ * session's own declaration (never the watchdog's inference), nothing landed,
+ * its wait budget unspent, a ref the watch clock can still poll pending, and
+ * its `date:` backstop — when it names one — still ahead.
+ *
+ * Answers the wait's clock: the sooner of the backstop and the budget's end,
+ * else a look-again `REF_WAIT_LOOK_AGAIN_MS` out — never a ref's `nextDueAt`,
+ * which the watch clock keeps on its own and which would relaunch the run at
+ * every probe. Null: the wait does not stand.
+ */
+export function standingWait(
+  record: Pick<PhaseRecord, 'declared' | 'watchState' | 'waitHistory' | 'parkedMs' | 'parkedMsCarried' | 'status'>,
+  now = Date.now(),
+): { until: string; refs: string[]; backstop: string | null } | null {
+  const declared = record.declared;
+  if (declared?.status !== 'waiting-external' || declared.by === 'watchdog' || declared.landed || declared.budgetSpent) return null;
+  const watch = declared.watch ?? [];
+  if ((record.watchState?.refs ?? []).some((row) => row.state === 'landed')) return null;
+  const pending = stillLiveRefs({ watch, watchState: record.watchState }).map((target) => target.ref);
+  if (!pending.length) return null;
+  const budgetEnd = waitBudgetEndOf(record);
+  if (budgetEnd !== null && budgetEnd <= now) return null;
+  const backstop = backstopAt(watch);
+  if (backstop && backstop.at <= now) return null;
+  const ends = [backstop?.at, budgetEnd].filter((at): at is number => typeof at === 'number' && Number.isFinite(at));
+  const at = ends.length ? Math.min(...ends) : now + REF_WAIT_LOOK_AGAIN_MS;
+  return { until: new Date(at).toISOString(), refs: pending, backstop: backstop?.ref ?? null };
+}
+
+/**
+ * The `date:` backstop still AHEAD of a declared wait that has not landed, as
+ * an ISO instant (steady-console phase 3, #540) — the run's clock for a park
+ * with no clock of its own that still holds live refs (its budget spent): the
+ * moment the console brings the phase up whatever its refs say. Null when the
+ * declaration names no backstop, or it has passed.
+ */
+export function declaredBackstop(
+  record: Pick<PhaseRecord, 'declared'>, now = Date.now(),
+): string | null {
+  const declared = record.declared;
+  if (declared?.status !== 'waiting-external' || declared.landed) return null;
+  const backstop = backstopAt(declared.watch ?? []);
+  return backstop && backstop.at > now ? new Date(backstop.at).toISOString() : null;
 }
 
 /**
@@ -1201,6 +1256,61 @@ async function ghApi(path: string, opts: { timeoutMs?: number; env?: NodeJS.Proc
 }
 
 type GhJob = { id?: unknown; conclusion?: unknown; runner_id?: unknown; runner_name?: unknown; steps?: unknown; run_attempt?: unknown };
+
+/** One check run on one commit, as `readCheckRun` reads it (steady-console phase 47, #699). */
+export type CheckRunRead = {
+  name: string; id: number; url: string | null; sha: string;
+  /** GitHub's `status`: `queued`, `in_progress`, `completed` … */
+  status: string;
+  /** Set once `status` is `completed`: `success`, `failure`, `cancelled`, `timed_out`, `neutral`, `skipped` … */
+  conclusion: string | null;
+};
+
+/**
+ * What CI's run of a check says about the commit it ran on (steady-console
+ * phase 47, #699): true for a run that concluded `success`, false for one that
+ * concluded `failure`, and null for anything else — still running, or a
+ * conclusion that judged no code (`cancelled`, `timed_out`, `skipped`,
+ * `neutral`, `action_required`, `stale`, `startup_failure`): the line runs
+ * here instead.
+ */
+export function ciVerdictOf(run: CheckRunRead | null): boolean | null {
+  if (!run || run.status !== 'completed') return null;
+  if (run.conclusion === 'success') return true;
+  if (run.conclusion === 'failure') return false;
+  return null;
+}
+
+/**
+ * CI's verdict on ONE commit (steady-console phase 47, #699): the newest check
+ * run named `check` on exactly `sha` of `repo` (`owner/name`), read with
+ * `gh api repos/<repo>/commits/<sha>/check-runs` — a GET with the JSON accept
+ * header, the one shape the read-only gate admits in this file. Never a
+ * branch's: a verdict on another commit is not this one's, and a run GitHub
+ * reports for another head is dropped. Null when there is no such run, the
+ * commit is not on GitHub (never pushed), or the read failed — the line then
+ * runs as before.
+ */
+export async function readCheckRun(
+  repo: string, sha: string, check: string, opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
+): Promise<CheckRunRead | null> {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[0-9a-f]{40}$/i.test(sha) || !check.trim()) return null;
+  const read = await ghApi(`repos/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(check)}&per_page=100`, opts);
+  if (!read.ok) return null;
+  const runs = (read.json as { check_runs?: unknown } | null)?.check_runs;
+  if (!Array.isArray(runs)) return null;
+  let newest: CheckRunRead | null = null;
+  for (const raw of runs as { id?: unknown; name?: unknown; head_sha?: unknown; status?: unknown; conclusion?: unknown; html_url?: unknown }[]) {
+    const id = Number(raw?.id);
+    if (raw?.name !== check || String(raw?.head_sha ?? '').toLowerCase() !== sha.toLowerCase() || !Number.isInteger(id)) continue;
+    if (newest && newest.id > id) continue;
+    newest = {
+      name: check, id, sha, url: typeof raw.html_url === 'string' ? raw.html_url : null,
+      status: String(raw.status ?? ''), conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : null,
+    };
+  }
+  return newest;
+}
 
 /**
  * Was this completed, failed run never started? Its jobs first — every failed

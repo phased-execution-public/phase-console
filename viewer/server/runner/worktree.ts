@@ -112,8 +112,10 @@
  * written before this still name it — and is no longer produced.
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { copyFile, cp, lstat, mkdir, mkdtemp as mkdtempAsync, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { fileHolders, type FileHolders } from '../pid.ts';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { copyFile, cp, lstat, mkdir, mkdtemp as mkdtempAsync, readdir, readFile, rename, rm, rmdir, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { availableParallelism, loadavg, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -125,6 +127,8 @@ import {
   DEFAULT_RETENTION, retentionOf, retentionTtlHours,
   type RadarState, type IsolationReclaim, type WorktreeRoot,
 } from '../../shared/worktree-model.js';
+import { BOOTED_AT, INSTANCE_STATE_DIR } from '../config.ts';
+import { log } from '../log.ts';
 import { shell, type ShellOptions, type ShellRun } from '../shell.ts';
 
 /** How long any one git invocation may take. A wedged merge must end. */
@@ -182,6 +186,27 @@ async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, timeout
     expectFailure: true,
   });
   return { ok: run.ok, stdout: run.stdout, stderr: run.stderr };
+}
+
+/**
+ * `git`, with its questions on standard input — for the one verb here that
+ * answers many in a single process (`merge-tree --stdin`, #681). The same
+ * seam, environment, ceiling and capture as `git`; `code` rides along because
+ * a caller has to tell "this git has no such option" (129) from a merge that
+ * died.
+ */
+async function gitFed(cwd: string, args: string[], input: string): Promise<GitRun & { code: number | null }> {
+  const run = await shell('git', args, {
+    channel: 'git',
+    intent: 'worktree',
+    cwd,
+    timeout: GIT_TIMEOUT_MS,
+    env: { ...process.env, LC_ALL: 'C', NO_COLOR: '1', TERM: 'dumb', GIT_TERMINAL_PROMPT: '0' },
+    capture: { keep: 8 * 1024 * 1024, mode: 'head' },
+    expectFailure: true,
+    input,
+  });
+  return { ok: run.ok, stdout: run.stdout, stderr: run.stderr, code: run.code };
 }
 
 /**
@@ -1345,8 +1370,10 @@ async function ensureCheckout(
   // trunk it cannot name — where `HEAD` is the honest fallback and the only
   // one there is. Fetching is not done HERE: a mirror fetches before it calls
   // in (`ensureMirror` → `freshTrunk`, measured-console phase 13, #383) and
-  // hands the fetched trunk over as `opts.base`; this fallback is the local
-  // trunk, as it always was.
+  // the Runner before a single-repository fork (`resolveRootBase`, N-7), each
+  // handing the fetched trunk over as `opts.base`; this fallback is
+  // `resolveBase`'s — origin's copy as the last fetch left it, else the local
+  // trunk for a repository with no remote copy.
   //
   // 🔴 …and it is resolved ONCE, to a COMMIT, before the fork. The caller's
   // `base` is already pinned (`resolveBase`); the fallback is pinned here for
@@ -1608,9 +1635,13 @@ export async function defaultBranchOf(repo: string): Promise<string | undefined>
  * `run.base-branch` carries the difference so nobody has to infer it later.
  */
 export type BaseSource =
-  /** `symbolic-ref refs/remotes/origin/HEAD` — the remote's own idea of home. */
+  /**
+   * The remote's copy of the trunk, `refs/remotes/origin/<trunk>` — spelled
+   * `origin/<trunk>` in `ref`, and never the same-named local branch
+   * (steady-console phase 22, N-7).
+   */
   | 'origin-head'
-  /** The local trunk, because there is no remote (or it has no HEAD). */
+  /** The local trunk, because there is no remote copy of it. */
   | 'trunk'
   /** The word `head`: whatever this checkout has out, today's behaviour named. */
   | 'head'
@@ -1629,6 +1660,16 @@ export type BaseResolution = {
    */
   sha: string;
   source: BaseSource;
+  /**
+   * How many commits the LOCAL trunk holds that this base does not (N-7):
+   * left out of a root repository's run branch, which forks at origin's copy
+   * whatever the local trunk carries. Absent when the local trunk holds none.
+   */
+  localAhead?: number;
+  /** How origin's copy was read, when this base came from a fetch (`resolveRootBase`). */
+  fetched?: TrunkFetch;
+  /** Why the fetch failed, when it did. */
+  detail?: string;
 };
 
 export { DEFAULT_BASE_BRANCH, ourWorktreeLock, worktreeLockReason };
@@ -1704,9 +1745,11 @@ export async function unlockTree(root: string, dir: string): Promise<boolean> {
  *
  * The option table's three shapes, in the order a reader meets them:
  *
- *  - **`origin/HEAD`** (the default) — the remote's own default branch, then
- *    the local trunk. This is `defaultBranchOf` with the arms told apart: the
- *    fallback is a perfectly good answer and a materially different one.
+ *  - **`origin/HEAD`** (the default) — the remote's copy of the trunk,
+ *    `refs/remotes/origin/<trunk>` as the caller's last fetch left it (spelled
+ *    `origin/<trunk>`, with `localAhead` when the local trunk holds commits it
+ *    lacks), then the local trunk for a repository with no remote copy. This
+ *    reads no network: `resolveRootBase` is the caller that fetches first.
  *  - **`head`** — this checkout's HEAD, which is exactly what `ensureCheckout`
  *    did before any of this existed. Kept as a WORD so an operator who wants
  *    the old behaviour can ask for it rather than discovering it.
@@ -1731,21 +1774,67 @@ export async function resolveBase(
   if (asked.toLowerCase() === 'head') return at('HEAD', 'head');
 
   if (asked.toLowerCase() === DEFAULT_BASE_BRANCH.toLowerCase()) {
-    const head = await git(repo, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
-    if (head.ok) {
-      const name = head.stdout.trim().replace(/^origin\//, '');
-      if (name && await refExists(repo, name)) return at(name, 'origin-head');
+    // 🔴 THE REMOTE'S COPY, never the same-named LOCAL branch (steady-console
+    // phase 22, N-7). This arm read `refs/remotes/origin/HEAD` for the trunk's
+    // NAME and then answered the local `main` — so the hub's
+    // `pe/fleet-zero-2026-12` was cut from a local `main` 310 commits ahead of
+    // `origin/main`, two of them private, and could never be pushed.
+    const trunk = await defaultBranchOf(repo);
+    if (!trunk) return undefined;
+    const remote = await commitOf(repo, `refs/remotes/origin/${trunk}`);
+    if (remote) {
+      const ahead = await localAheadOf(repo, trunk, remote);
+      return { ref: `origin/${trunk}`, sha: remote, source: 'origin-head', ...(ahead ? { localAhead: ahead } : {}) };
     }
-    // Not `defaultBranchOf` verbatim: it would re-ask the remote arm that just
-    // failed, and — more to the point — its answer cannot say WHICH arm spoke,
-    // which is the one thing this function exists to report.
-    for (const name of ['main', 'master']) {
-      if (await refExists(repo, name)) return at(name, 'trunk');
-    }
-    return undefined;
+    return at(trunk, 'trunk');
   }
 
   return at(asked, 'ref');
+}
+
+/**
+ * How many commits the local `<trunk>` holds that `sha` lacks — 0 when there
+ * is no local trunk, or git cannot count (N-7's `localAhead`).
+ */
+async function localAheadOf(repo: string, trunk: string, sha: string): Promise<number> {
+  const out = await git(repo, ['rev-list', '--count', `${sha}..refs/heads/${trunk}`]);
+  const n = out.ok ? Number(out.stdout.trim()) : 0;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * The base a NEW run branch in a run's ROOT repository is cut from — the
+ * word resolved, FETCHED first for the default (steady-console phase 22, N-7).
+ *
+ * The rule, exactly: under `origin/HEAD` (the default) the branch forks at
+ * `origin/<trunk>` as fetched — or as the last fetch left it when the fetch
+ * fails — whatever the local trunk holds, and `localAhead` names how many
+ * local-only commits that left out; only a repository with no remote copy of
+ * its trunk forks at the local trunk. Under `head` it forks at the checkout's
+ * `HEAD` exactly (a person asked for it, local commits and all). A named ref
+ * forks at that ref, verified, or resolves to nothing as `resolveBase` does.
+ *
+ * The root is where the console's own docs commits land (locks, gate
+ * approvals, the landing ledger — N-52), so a root branch cut from the local
+ * trunk carried them, and any private commit beside them, into a branch meant
+ * to be pushed. A submodule mount keeps #383's rule (`freshTrunk` without
+ * `root`).
+ */
+export async function resolveRootBase(repo: string, word?: string): Promise<BaseResolution | undefined> {
+  const asked = String(word ?? '').trim() || DEFAULT_BASE_BRANCH;
+  if (asked.toLowerCase() !== DEFAULT_BASE_BRANCH.toLowerCase()) return resolveBase(repo, asked);
+  const fresh = await freshTrunk(repo, { root: true }).catch(() => null);
+  return fresh ? baseOfFresh(fresh) : resolveBase(repo, asked);
+}
+
+/** `freshTrunk`'s answer as the base a branch is cut from. */
+function baseOfFresh(fresh: FreshTrunk): BaseResolution {
+  return {
+    ref: fresh.from, sha: fresh.sha, source: fresh.from === fresh.trunk ? 'trunk' : 'origin-head',
+    fetched: fresh.fetched,
+    ...(fresh.detail ? { detail: fresh.detail } : {}),
+    ...(fresh.localAhead ? { localAhead: fresh.localAhead } : {}),
+  };
 }
 
 /**
@@ -2148,7 +2237,14 @@ export type LandResult =
 export const INDEX_LOCK_ORPHAN_MS = 2 * 60_000;
 
 /** An `index.lock` no git command is writing: the tree it blocks, its path and its age. */
-export type OrphanIndexLock = { tree: string; path: string; mtime: string; ageMs: number };
+export type OrphanIndexLock = {
+  tree: string; path: string; mtime: string; ageMs: number;
+  /**
+   * A person may move it aside (steady-console phase 45, #682): nothing holds
+   * it and it is older than this console's boot — `movableIndexLock`.
+   */
+  movable?: boolean;
+};
 
 /**
  * The git directory a working tree's index lives in — `.git` itself, or the
@@ -2192,6 +2288,57 @@ export function orphanIndexLocks(
     out.push({ tree, path, mtime: new Date(mtimeMs).toISOString(), ageMs });
   }
   return out;
+}
+
+/**
+ * May the console remove this orphan `index.lock` itself (N-29)? Only when ALL
+ * hold: it blocks one of the run's OWN trees — under `ownRoots`, the mirror
+ * (`workRoot`) and its mounts or a lane worktree the console made, never the
+ * person's shared checkout — it is 0 bytes, it is older than
+ * `INDEX_LOCK_ORPHAN_MS`, and `fileHolders` answers that nothing holds it
+ * open. A non-empty lock, a held one, one whose holder read failed (Rule 1)
+ * and one outside the run's trees still halt `run-tree-locked`.
+ */
+export async function removableIndexLock(
+  lock: OrphanIndexLock, ownRoots: readonly string[],
+  deps: { holders?: (path: string) => FileHolders | Promise<FileHolders> } = {},
+): Promise<boolean> {
+  const own = ownRoots.some((root) => Boolean(root) && (lock.tree === root || lock.tree.startsWith(root.endsWith('/') ? root : `${root}/`)));
+  if (!own || lock.ageMs < INDEX_LOCK_ORPHAN_MS) return false;
+  let size: number;
+  try { size = statSync(lock.path).size; } catch { return false; }
+  if (size !== 0) return false;
+  const holders = await (deps.holders ?? fileHolders)(lock.path);
+  return Array.isArray(holders) && holders.length === 0;
+}
+
+/**
+ * May a PERSON be offered "move aside" for this orphan `index.lock`
+ * (steady-console phase 45, #682)? Only when nothing holds it open —
+ * `fileHolders` answers an empty list; a read that failed is no answer — AND
+ * it is older than this console's boot: a lock no live process holds that
+ * outlived the process the console was before is debris by both measures,
+ * where one taken minutes ago may belong to a person's git between writes.
+ * The press re-asks this before it moves anything.
+ */
+export async function movableIndexLock(
+  lock: Pick<OrphanIndexLock, 'path' | 'mtime'>,
+  deps: { holders?: (path: string) => FileHolders | Promise<FileHolders>; bootedAt?: number } = {},
+): Promise<boolean> {
+  const mtime = Date.parse(lock.mtime);
+  if (!Number.isFinite(mtime) || mtime >= (deps.bootedAt ?? BOOTED_AT)) return false;
+  const holders = await (deps.holders ?? fileHolders)(lock.path);
+  return Array.isArray(holders) && holders.length === 0;
+}
+
+/**
+ * Move an `index.lock` aside — renamed beside itself, never deleted, so the
+ * bytes stay for whoever asks what it was (#682). Answers where it went.
+ */
+export function moveIndexLockAside(path: string, at: number = Date.now()): string {
+  const to = `${path}.moved-${new Date(at).toISOString().replace(/[:.]/g, '-')}`;
+  renameSync(path, to);
+  return to;
 }
 
 /**
@@ -2542,6 +2689,17 @@ export type MirrorManifest = {
    * existed, and on an adopted mount nobody forked.
    */
   forks?: MirrorFork[];
+  /**
+   * The LINKS the console made in a mirror whose root is not mounted
+   * (steady-console phase 19, #516) — mirror-relative paths, each a symbolic
+   * link to the same path in the shared root: the docs root's `docs/`, a
+   * sibling repository the mirror does not mount, a root file
+   * (`linkMirrorLayout`). Recorded BEFORE they are made, so a crash between
+   * the two leaves a record of a link, never a link nobody recorded; taken
+   * away link by link before anything removes the mirror recursively
+   * (`unlinkMirrorLayout`). Absent on a mirror whose root is mounted.
+   */
+  layout?: string[];
 };
 
 /**
@@ -2559,8 +2717,18 @@ export type MirrorFork = {
   /** The commit. */
   at: string;
   from: string;
-  fetched: TrunkFetch;
+  /**
+   * How the trunk was read. Absent only for a ROOT mount cut where the plan's
+   * `Base branch:` named (`head`, a ref — N-7), where no trunk was read.
+   */
+  fetched?: TrunkFetch;
   detail?: string;
+  /**
+   * Commits the local trunk holds that origin's copy lacks (N-7): left out of
+   * the root mount's fork (`from` = `origin/<trunk>`), kept in a submodule
+   * mount's (`from` = the local trunk, #383).
+   */
+  localAhead?: number;
   /** `fork` — a new run branch cut; `detach` — a detached mount placed; `refresh` — moved at a boundary. */
   by: 'fork' | 'detach' | 'refresh';
   /** ISO-8601 instant. */
@@ -2589,6 +2757,20 @@ export function parseGitmodulesPaths(repoTop: string): string[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * Is `rel` under `top` reached through a symbolic link — any of its steps one
+ * (steady-console phase 19, #516)? A mirror's layout links are, and a walker
+ * that followed one would be reading the shared checkout as the run's own.
+ */
+export async function throughLink(top: string, rel: string): Promise<boolean> {
+  let at = top;
+  for (const step of rel.split(sep).filter(Boolean)) {
+    at = join(at, step);
+    if (await lstat(at).then((stats) => stats.isSymbolicLink(), () => false)) return true;
+  }
+  return false;
 }
 
 /** A declared-but-uninitialized submodule that `rel` is (or is under), if any. */
@@ -2738,6 +2920,9 @@ export async function resolveMounts(
     for (const sub of parseGitmodulesPaths(mount.source)) {
       const childDir = join(mount.source, sub);
       const childRel = join(mount.rel, sub);
+      // A mirror's layout LINK is the shared checkout's repository, never one
+      // of the run's (steady-console phase 19, #516): not descended into.
+      if (await throughLink(mount.source, sub)) continue;
       if (!existsSync(join(childDir, '.git'))) {
         skipped.push(childRel);
         continue;
@@ -3002,6 +3187,12 @@ export async function ensureMirror(opts: {
    * all-or-nothing discipline every other step of this function keeps.
    */
   detach?: boolean;
+  /**
+   * The base the run's own word resolved to for the ROOT mount (`''`) — the
+   * Runner's `baseFor`, i.e. `resolveRootBase` (N-7). Used only to cut a NEW
+   * run branch there; absent, the root asks `freshTrunk` with `root: true`.
+   */
+  rootBase?: BaseResolution;
 }): Promise<{
   ok: boolean;
   created: string[];
@@ -3037,6 +3228,7 @@ export async function ensureMirror(opts: {
       await discardFreshDir(mount.source, join(names.integration, mount.rel));
     }
     if (!adopted.length && madeDir) {
+      await unlinkMirrorLayout(names.integration);
       await rm(names.integration, { recursive: true, force: true });
       await rm(mirrorManifestPath(names.integration), { force: true });
     }
@@ -3107,31 +3299,42 @@ export async function ensureMirror(opts: {
   // never for a mount whose run branch already exists — a resumed run's branch
   // is its work, and fetching for it would be a round trip spent on nothing.
   // Where each one forked is written to the manifest (`forks`).
+  //
+  // 🔴 THE ROOT (`''`) forks at origin's copy of its trunk whatever the local
+  // trunk holds (steady-console phase 22, N-7) — `freshTrunk` with `root`, or
+  // the base the run's word named (`opts.rootBase`); a submodule mount keeps
+  // #383's rule, the local trunk when it holds commits origin lacks.
   const trunkOf = trunkMemo();
   const forks: MirrorFork[] = [];
   for (const mount of mounts) {
     const dir = join(names.integration, mount.rel);
+    const root = mount.rel === '';
     let at: CheckoutAt = { dir, branch: names.runBranch };
     let base: BaseResolution | undefined;
     let fresh: FreshTrunk | null = null;
     if (opts.detach) {
-      fresh = await trunkOf(mount.source);
+      fresh = await trunkOf(mount.source, { root });
       if (!fresh) {
         return fail('worktree-failed',
           `${mount.rel}: the repository names no default branch to detach at`);
       }
       at = { dir, detachAt: fresh.sha };
     } else if (!(await refExists(mount.source, `refs/heads/${names.runBranch}`))) {
-      fresh = await trunkOf(mount.source);
-      // No trunk at all: `ensureCheckout`'s own fallback (`resolveBase`, then
-      // HEAD) decides, exactly as it did before the fetch existed.
-      if (fresh) base = { ref: fresh.from, sha: fresh.sha, source: fresh.from === fresh.trunk ? 'trunk' : 'origin-head' };
+      if (root && opts.rootBase) {
+        base = opts.rootBase;
+      } else {
+        fresh = await trunkOf(mount.source, { root });
+        // No trunk at all: `ensureCheckout`'s own fallback (`resolveBase`, then
+        // HEAD) decides, exactly as it did before the fetch existed.
+        if (fresh) base = baseOfFresh(fresh);
+      }
     }
     const made = await ensureCheckout(mount.source, at, base ? { base } : undefined);
     if (made.ok) {
       if (made.created) created.push(mount); else adopted.push(mount.rel);
       if (made.reseated) reseated.push({ ...made.reseated, mount: mount.rel });
       if (fresh && (made.created || opts.detach)) forks.push(forkOf(mount.rel, fresh, opts.detach ? 'detach' : 'fork'));
+      else if (!fresh && base && made.created) forks.push(forkAtBase(mount.rel, base));
       continue;
     }
     const detail = `${mount.rel}: ${made.detail ?? 'git worktree add failed'}`;
@@ -3244,6 +3447,133 @@ export async function readMirror(integration: string): Promise<MirrorManifest | 
   } catch {
     return null;
   }
+}
+
+/**
+ * The LAYOUT around a mirror's mounts (steady-console phase 19, #516).
+ *
+ * A mirror whose root is not mounted is a plain directory holding the mounts
+ * at their root-relative paths — and nothing else. A line written for the
+ * shared checkout climbs out of its repository as the plan's author saw it
+ * climb there: `Verify in: apps/backend` and `test -s
+ * ../../docs/handoffs/<plan>/x.md`, a parity check reading `../frontend`,
+ * a `task` reading the root's `Taskfile.yml`. In the mirror each of those
+ * resolved to nothing (#516: nine `../../docs` lines and `CI_REQUIRE_SIBLING`
+ * read red in ai-studio-acceptance-fixes phase 5, and the session linked them
+ * by hand) — and the boot words already send a session to the shared root for
+ * exactly what the mirror does not mount.
+ *
+ * So the console links them, from `root` (`state.root`): along each mount's
+ * path, every entry of the shared root the mirror lacks is linked at the same
+ * place in the mirror. Never `.git`, never `.claude` (a session that boards
+ * here reads the console's settings, never the shared checkout's local ones —
+ * an allow rule there would answer what the run's profile asks), never the
+ * manifest, never an entry the mirror itself lives under (`.worktrees/`,
+ * whose link would be a cycle),
+ * never a step of any mount's path (a repair would `worktree add` through the
+ * link into the shared checkout), and never over anything — a mount, a
+ * session's file, an earlier link. Idempotent: a boundary calls it again and
+ * links only what is new. A mirror whose root IS mounted holds the root's own
+ * tree on the run branch and gets nothing (`docs/…` readers go to the docs
+ * root by `verifyDirOf` instead, #515).
+ *
+ * Every link is recorded in the manifest's `layout` before it is made, and
+ * `unlinkMirrorLayout` takes each one away before any recursive removal. No
+ * walker of a mirror descends a link: `detectMirror`, `foreignReposUnder` and
+ * `dependencyDirs` read `Dirent.isDirectory()` (false for a link), the
+ * expansion in `resolveMounts` and `configTreesOf` (`git-guard.ts`) skip a
+ * path reached through one, and the scope-drift read asks the shared root.
+ */
+export async function linkMirrorLayout(
+  integration: string, root: string, mounts: readonly string[],
+): Promise<{ linked: string[]; layout: string[] }> {
+  const manifest = await readMirror(integration);
+  // No manifest is no mirror this code made; the root mounted is the root's own tree.
+  if (!manifest || !mounts.length || mounts.some((rel) => !rel || rel === '.')) {
+    return { linked: [], layout: manifest?.layout ?? [] };
+  }
+  const steps = new Set<string>();
+  const mounted = new Set(mounts.map((rel) => rel.split(sep).filter(Boolean).join(sep)));
+  for (const rel of mounts) {
+    const parts = rel.split(sep).filter(Boolean);
+    for (let at = 1; at <= parts.length; at += 1) steps.add(parts.slice(0, at).join(sep));
+  }
+  const home = realish(integration);
+  const holdsMirror = (path: string): boolean => {
+    const real = realish(path);
+    return real === home || home.startsWith(`${real}${sep}`);
+  };
+  const planned: { rel: string; source: string; link: string }[] = [];
+  for (const rel of [...mounts].sort()) {
+    let from = root;
+    let to = integration;
+    let prefix = '';
+    for (const step of rel.split(sep).filter(Boolean)) {
+      // A level that is itself a mount is that repository's own checkout:
+      // nothing is linked into it (nested mounts, `apps` and `apps/backend`).
+      if (prefix && mounted.has(prefix)) break;
+      let entries: string[];
+      try { entries = await readdir(from); } catch { break; }
+      for (const entry of entries) {
+        const at = prefix ? join(prefix, entry) : entry;
+        if (entry === '.git' || entry === '.claude' || entry === MIRROR_MANIFEST || steps.has(at)) continue;
+        if (planned.some((one) => one.rel === at)) continue;
+        const source = join(from, entry);
+        if (holdsMirror(source)) continue;
+        const link = join(to, entry);
+        if (await lstat(link).then(() => true, () => false)) continue;
+        planned.push({ rel: at, source, link });
+      }
+      prefix = prefix ? join(prefix, step) : step;
+      from = join(from, step);
+      to = join(to, step);
+      if (!existsSync(to)) break;
+    }
+  }
+  const recorded = manifest.layout ?? [];
+  if (!planned.length) return { linked: [], layout: recorded };
+  // Recorded first: a crash after this write leaves a record of a link that may
+  // not exist (`unlinkMirrorLayout` tolerates that), never an unrecorded link.
+  const intent = [...new Set([...recorded, ...planned.map((one) => one.rel)])].sort();
+  await writeFile(mirrorManifestPath(integration), JSON.stringify({ ...manifest, layout: intent }, null, 2));
+  const linked: string[] = [];
+  for (const one of planned) {
+    try {
+      await symlink(one.source, one.link);
+      linked.push(one.rel);
+    } catch { /* taken meanwhile, or not linkable: the mirror reads without it */ }
+  }
+  const layout: string[] = [];
+  for (const rel of intent) {
+    if (await lstat(join(integration, rel)).then((stats) => stats.isSymbolicLink(), () => false)) layout.push(rel);
+  }
+  await writeFile(mirrorManifestPath(integration), JSON.stringify({ ...manifest, layout }, null, 2));
+  return { linked, layout };
+}
+
+/**
+ * Take a mirror's layout links away — each one alone, and only while it is
+ * still a symbolic link (a session's own file at that path is never touched)
+ * — and clear the manifest's record. Before ANY recursive removal of a
+ * mirror (#516): nothing may walk from a run's tree into the shared checkout.
+ */
+export async function unlinkMirrorLayout(integration: string): Promise<string[]> {
+  const manifest = await readMirror(integration);
+  const recorded = manifest?.layout ?? [];
+  const removed: string[] = [];
+  for (const rel of [...recorded].sort().reverse()) {
+    const link = join(integration, rel);
+    if (!(await lstat(link).then((stats) => stats.isSymbolicLink(), () => false))) continue;
+    try {
+      await rm(link, { force: true });
+      removed.push(rel);
+    } catch { /* gone meanwhile */ }
+  }
+  if (manifest && recorded.length) {
+    const { layout: _gone, ...rest } = manifest;
+    await writeFile(mirrorManifestPath(integration), JSON.stringify(rest, null, 2)).catch(() => {});
+  }
+  return removed;
 }
 
 /**
@@ -3641,12 +3971,21 @@ export type LandingProof = {
   at?: string;
   /** Whether `origin/<trunk>` was fetched before the proof (#370); absent for a repository with no remote copy. */
   fetched?: 'fetched' | 'failed';
+  /**
+   * Which copy of the branch `tip` is (steady-console phase 10, N-9): its
+   * pushed tip when the local ref is behind it, else the local one
+   * (`remoteLandingOf`). Absent on a proof made before it existed.
+   */
+  from?: LandingFrom;
   /** The paths behind an `ahead` or `conflicted` verdict, capped at `LANDING_FILE_CAP`. */
   files: string[];
   /** The tree `merge-tree --write-tree` wrote, when the merge was clean. */
   tree?: string;
   detail?: string;
 };
+
+/** Where the tip a landing proof judged came from — `remoteLandingOf`'s freshest-tip rule. */
+export type LandingFrom = 'local' | 'origin';
 
 /** How many paths a landing proof names — a card that lists 400 files lists none. */
 const LANDING_FILE_CAP = 20;
@@ -3661,11 +4000,12 @@ const LANDING_FILE_CAP = 20;
  * FETCHED first (one-pool phase 21, #370): a run mirror nobody had fetched
  * since its start held `origin/main` two days old, and called a branch the
  * supervisor had squash-merged that morning unlanded. `fetchTrunk` moves the
- * remote-tracking ref of the trunk alone and nothing else; a fetch that fails
+ * remote-tracking ref of the trunk — and, given one, of the branch being
+ * proved (steady-console phase 10, N-9) — and nothing else; a fetch that fails
  * (offline, a remote that refuses) leaves the proof as fresh as the last fetch
  * and says so (`fetched`).
  */
-async function landingTarget(repo: string, opts: { fetch?: boolean } = {}): Promise<{
+async function landingTarget(repo: string, opts: { fetch?: boolean; branch?: string } = {}): Promise<{
   ref: string; into: string; fetched?: 'fetched' | 'failed'; fetchDetail?: string;
 } | null> {
   const trunk = await defaultBranchOf(repo);
@@ -3673,22 +4013,35 @@ async function landingTarget(repo: string, opts: { fetch?: boolean } = {}): Prom
   if (!(await refExists(repo, `refs/remotes/origin/${trunk}`))) return { ref: `refs/heads/${trunk}`, into: trunk };
   const target = { ref: `refs/remotes/origin/${trunk}`, into: `origin/${trunk}` };
   if (opts.fetch === false) return target;
-  const fetched = await fetchTrunk(repo, trunk);
+  const fetched = await fetchTrunk(repo, trunk, opts.branch);
   return { ...target, fetched: fetched.ok ? 'fetched' : 'failed', ...(fetched.ok ? {} : { fetchDetail: fetched.detail }) };
 }
 
 /** How long the landing proof's fetch may take before the proof goes on with what it has. */
 const FETCH_TIMEOUT_MS = 30_000;
 
+/** A branch name the one fetch will spell into a refspec: no option, no range, no glob. */
+function fetchableBranch(name: string): boolean {
+  return /^[A-Za-z0-9._/-]+$/.test(name) && !name.startsWith('-') && !name.includes('..');
+}
+
 /**
  * The ONE fetch this console runs (one-pool phase 21, #370): `origin`'s
- * `refs/heads/<trunk>` into `refs/remotes/origin/<trunk>`, and nothing else —
- * no tags, no FETCH_HEAD, no submodules, no other ref. The literal opens with
- * `PROOF_FETCH_ARGV`, and `never-push.test.ts` holds it to that shape and to
- * this file.
+ * `refs/heads/<trunk>` into `refs/remotes/origin/<trunk>` — plus, at most, the
+ * one branch being judged, `refs/heads/<branch>` into
+ * `refs/remotes/origin/<branch>` (steady-console phase 10, N-9: a local ref
+ * behind its own pushed tip was judged stale) — and nothing else: no tags, no
+ * FETCH_HEAD, no submodules, no other ref, a remote-tracking ref and never a
+ * local branch. The literal opens with `PROOF_FETCH_ARGV`, and
+ * `never-push.test.ts` holds it to that shape, the branch refspec's template
+ * and this file.
+ *
+ * A branch never pushed has no remote ref, and git refuses the WHOLE call for
+ * one refspec it cannot find; the trunk is then fetched alone, once — the same
+ * argv, one refspec shorter.
  */
-async function fetchTrunk(repo: string, trunk: string): Promise<{ ok: boolean; detail?: string }> {
-  if (!/^[A-Za-z0-9._/-]+$/.test(trunk) || trunk.startsWith('-') || trunk.includes('..')) {
+async function fetchTrunk(repo: string, trunk: string, branch?: string): Promise<{ ok: boolean; detail?: string }> {
+  if (!fetchableBranch(trunk)) {
     return { ok: false, detail: `${JSON.stringify(trunk)} is not a branch name the proof fetches` };
   }
   const refspec = `+refs/heads/${trunk}:refs/remotes/origin/${trunk}`;
@@ -3697,7 +4050,15 @@ async function fetchTrunk(repo: string, trunk: string): Promise<{ ok: boolean; d
   if (argv.slice(0, PROOF_FETCH_ARGV.length).join('\u0000') !== PROOF_FETCH_ARGV.join('\u0000')) {
     throw new Error('fetchTrunk: the fetch argv drifted from PROOF_FETCH_ARGV (shared/landing-model.js)');
   }
-  const run = await git(repo, argv, undefined, FETCH_TIMEOUT_MS);
+  const branchRefspec = branch && branch !== trunk && fetchableBranch(branch)
+    ? `+refs/heads/${branch}:refs/remotes/origin/${branch}`
+    : '';
+  if (branchRefspec) argv.push(branchRefspec);
+  let run = await git(repo, argv, undefined, FETCH_TIMEOUT_MS);
+  if (!run.ok && branchRefspec && /couldn't find remote ref/i.test(run.stderr)) {
+    argv.pop();
+    run = await git(repo, argv, undefined, FETCH_TIMEOUT_MS);
+  }
   return run.ok ? { ok: true } : { ok: false, detail: firstLine(run.stderr) || 'git fetch failed' };
 }
 
@@ -3713,6 +4074,12 @@ export type FreshTrunk = {
   sha: string;
   fetched: TrunkFetch;
   detail?: string;
+  /**
+   * How many commits the local trunk holds that origin's copy lacks (N-7):
+   * left OUT of the answer for the root repository (`root: true`), kept IN it
+   * for any other — said either way, so the record shows what the fork chose.
+   */
+  localAhead?: number;
 };
 
 /**
@@ -3736,10 +4103,17 @@ export type FreshTrunk = {
  *    the answer (`fetched: 'failed'`, `detail`) for the caller to say.
  * `null` only for a repository that names no trunk at all.
  *
+ * 🔴 `root: true` — the run's ROOT repository (steady-console phase 22, N-7)
+ * — answers `origin/<trunk>` whenever a remote copy exists: fetched, or as the
+ * last fetch left it when the fetch fails, and never the local trunk because
+ * it is ahead. The hub's root `main` was 310 commits ahead of `origin/main`,
+ * two of them private and the rest the console's own docs commits, and a run
+ * branch cut from it could never be pushed. What it left out is `localAhead`.
+ *
  * The local trunk itself is never moved: the shared checkout is the
  * operator's, and `fetchTrunk` writes the remote-tracking ref alone.
  */
-async function freshTrunk(repo: string): Promise<FreshTrunk | null> {
+async function freshTrunk(repo: string, opts: { root?: boolean } = {}): Promise<FreshTrunk | null> {
   const trunk = await defaultBranchOf(repo);
   if (!trunk) return null;
   const local = await commitOf(repo, `refs/heads/${trunk}`);
@@ -3749,17 +4123,26 @@ async function freshTrunk(repo: string): Promise<FreshTrunk | null> {
   }
   const run = await fetchTrunk(repo, trunk);
   const remote = await commitOf(repo, remoteRef);
+  const ahead = async (): Promise<{ localAhead?: number }> => {
+    const n = remote && local ? await localAheadOf(repo, trunk, remote) : 0;
+    return n ? { localAhead: n } : {};
+  };
   if (!run.ok || !remote) {
     const detail = run.detail ?? 'origin names no trunk after the fetch';
+    if (opts.root && remote) {
+      return { trunk, from: `origin/${trunk}`, sha: remote, fetched: 'failed', detail, ...(await ahead()) };
+    }
     if (local) return { trunk, from: trunk, sha: local, fetched: 'failed', detail };
     return remote ? { trunk, from: `origin/${trunk}`, sha: remote, fetched: 'failed', detail } : null;
   }
   if (!local || local === remote) return { trunk, from: `origin/${trunk}`, sha: remote, fetched: 'fetched' };
-  const localOnly = await git(repo, ['rev-list', '--count', `${remote}..${local}`]);
-  if (localOnly.ok && localOnly.stdout.trim() === '0') {
-    return { trunk, from: `origin/${trunk}`, sha: remote, fetched: 'fetched' };
-  }
-  return { trunk, from: trunk, sha: local, fetched: 'fetched' };
+  const counted = await git(repo, ['rev-list', '--count', `${remote}..${local}`]);
+  const n = counted.ok ? Number(counted.stdout.trim()) : NaN;
+  const localOnly = Number.isFinite(n) && n > 0 ? { localAhead: n } : {};
+  if (opts.root || n === 0) return { trunk, from: `origin/${trunk}`, sha: remote, fetched: 'fetched', ...localOnly };
+  // Ahead, diverged, or a count git could not make: the local trunk, as #383
+  // rules for a submodule — forking at origin would drop unpushed work.
+  return { trunk, from: trunk, sha: local, fetched: 'fetched', ...localOnly };
 }
 
 /**
@@ -3767,13 +4150,13 @@ async function freshTrunk(repo: string): Promise<FreshTrunk | null> {
  * refresh. A mirror's mounts are distinct repositories, but a repository
  * reached twice (two tokens, a resumed build) must not pay two fetches.
  */
-function trunkMemo(): (repo: string) => Promise<FreshTrunk | null> {
+function trunkMemo(): (repo: string, opts?: { root?: boolean }) => Promise<FreshTrunk | null> {
   const seen = new Map<string, Promise<FreshTrunk | null>>();
-  return (repo) => {
-    const key = realish(repo);
+  return (repo, opts = {}) => {
+    const key = `${opts.root ? 'root:' : ''}${realish(repo)}`;
     let answer = seen.get(key);
     if (!answer) {
-      answer = freshTrunk(repo).catch(() => null);
+      answer = freshTrunk(repo, opts).catch(() => null);
       seen.set(key, answer);
     }
     return answer;
@@ -3785,7 +4168,19 @@ function forkOf(mount: string, fresh: FreshTrunk, by: MirrorFork['by'], at = fre
   return {
     mount, at, from: fresh.from, fetched: fresh.fetched,
     ...(fresh.detail ? { detail: fresh.detail } : {}),
+    ...(fresh.localAhead ? { localAhead: fresh.localAhead } : {}),
     by, when: new Date().toISOString(),
+  };
+}
+
+/** A fork record for the ROOT mount cut at the base the run's word named (`head`, a ref — N-7). */
+function forkAtBase(mount: string, base: BaseResolution): MirrorFork {
+  return {
+    mount, at: base.sha, from: base.ref,
+    ...(base.fetched ? { fetched: base.fetched } : {}),
+    ...(base.detail ? { detail: base.detail } : {}),
+    ...(base.localAhead ? { localAhead: base.localAhead } : {}),
+    by: 'fork', when: new Date().toISOString(),
   };
 }
 
@@ -3863,7 +4258,9 @@ export async function refreshMirrorMounts(opts: {
   // Every candidate's fetch at once: a hub mounts a dozen repositories nobody
   // scopes, and a boundary that waited on them one by one would wait minutes.
   const trunkOf = trunkMemo();
-  const trunks = await Promise.all(candidates.map((mount) => trunkOf(mount.source)));
+  // The root mount follows origin's copy alone (N-7): a fast-forward to a local
+  // trunk ahead of it would carry local-only commits onto the run branch.
+  const trunks = await Promise.all(candidates.map((mount) => trunkOf(mount.source, { root: mount.rel === '' })));
   const refreshed: MirrorFork[] = [];
   for (const [i, mount] of candidates.entries()) {
     const fresh = trunks[i];
@@ -3952,18 +4349,82 @@ async function proveLanding(
  * holds rather than of its head.
  */
 async function mergeCommitHolding(repo: string, tip: string, ref: string): Promise<{ at: string; tree: string } | null> {
-  // The trunk's commits the branch does not reach: everything since the fork.
-  const listed = await git(repo, ['rev-list', '--first-parent', `--max-count=${MERGE_COMMIT_SCAN}`, ref, `^${tip}`]);
+  // The trunk's commits the branch does not reach — everything since the fork —
+  // each with its own tree, from ONE process (#681: a `rev-parse <commit>^{tree}`
+  // per commit was a hundred spawns here, and the merges a hundred more).
+  const listed = await git(repo, ['rev-list', '--first-parent', `--max-count=${MERGE_COMMIT_SCAN}`, '--format=%H %T', ref, `^${tip}`]);
   if (!listed.ok) return null;
-  for (const commit of listed.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
-    const [merged, own] = await Promise.all([
-      git(repo, ['merge-tree', '--write-tree', '--name-only', commit, tip]),
-      git(repo, ['rev-parse', '--verify', '--quiet', `${commit}^{tree}`]),
-    ]);
+  const commits: { commit: string; tree: string }[] = [];
+  for (const raw of listed.stdout.split('\n')) {
+    const line = raw.trim();
+    // `rev-list --format` heads each entry with a `commit <oid>` line.
+    if (!line || line.startsWith('commit ')) continue;
+    const [commit, tree] = line.split(' ');
+    if (commit && tree) commits.push({ commit, tree });
+  }
+  if (!commits.length) return null;
+
+  if (mergeTreeBatch !== false && commits.length > 1) {
+    // Every merge of the scan in one process, in the trunk's own order.
+    const batch = await gitFed(
+      repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', '--stdin'],
+      commits.map((entry) => `${entry.commit} ${tip}\n`).join(''),
+    );
+    const merges = batch.ok ? readMergeBatch(batch.stdout) : null;
+    if (merges && merges.length === commits.length) {
+      mergeTreeBatch = true;
+      for (let i = 0; i < commits.length; i += 1) {
+        if (merges[i]!.clean && merges[i]!.tree === commits[i]!.tree) return { at: commits[i]!.commit, tree: commits[i]!.tree };
+      }
+      return null;
+    }
+    // Not an answer for every commit: a git before 2.40 has no `--stdin`
+    // (a usage error, exit 129 — remembered, so it is asked once), or one
+    // merge died and took the rest with it. One at a time, then, as before.
+    if (mergeTreeBatch === undefined && batch.code === 129) mergeTreeBatch = false;
+  }
+  for (const entry of commits) {
+    const merged = await git(repo, ['merge-tree', '--write-tree', '--name-only', entry.commit, tip]);
     const tree = (merged.stdout.split('\n')[0] ?? '').trim();
-    if (merged.ok && own.ok && tree && tree === own.stdout.trim()) return { at: commit, tree };
+    if (merged.ok && tree && tree === entry.tree) return { at: entry.commit, tree };
   }
   return null;
+}
+
+/** `false` once this machine's git refused `merge-tree --stdin`; `true` once it answered a whole batch. */
+let mergeTreeBatch: boolean | undefined;
+
+/** Test seam: forget what was learned about `merge-tree --stdin`, or pin it (`false` is a git before 2.40). */
+export function setMergeTreeBatch(value: boolean | undefined): boolean | undefined {
+  const previous = mergeTreeBatch;
+  mergeTreeBatch = value;
+  return previous;
+}
+
+/**
+ * `git merge-tree --write-tree --name-only --no-messages --stdin`, read: per
+ * merge, NUL-separated, `1` (clean) or `0` (conflicted), the tree it wrote,
+ * the conflicted paths if any, and an empty field that closes the record.
+ * Null when the stream is anything else — a caller then asks one merge a
+ * process, which is the answer it trusts.
+ */
+export function readMergeBatch(stdout: string): { clean: boolean; tree: string }[] | null {
+  const fields = stdout.split('\u0000');
+  const out: { clean: boolean; tree: string }[] = [];
+  let i = 0;
+  while (i < fields.length) {
+    const status = fields[i];
+    if (status === '' && i === fields.length - 1) break;
+    if (status !== '0' && status !== '1') return null;
+    const tree = fields[i + 1] ?? '';
+    if (!/^[0-9a-f]{40,64}$/.test(tree)) return null;
+    i += 2;
+    while (i < fields.length && fields[i] !== '') i += 1;
+    if (i >= fields.length) return null;
+    i += 1;
+    out.push({ clean: status === '1', tree });
+  }
+  return out;
 }
 
 /** The ancestry and content halves of `proveLanding`, against the target's head. */
@@ -4004,8 +4465,50 @@ async function proveContent(
 }
 
 /**
+ * Is this branch landed — judged on the REMOTE's word (steady-console phase 10,
+ * N-9)? The ONE comparison a landing makes, and the one phase 22 re-proves an
+ * unlanded run with:
+ *  1. fetch first — the trunk and this branch's own remote ref, in one call of
+ *     the one fetch shape (`fetchTrunk`); a fetch that fails compares the refs
+ *     as they stand and says `fetched: 'failed'`, never a clean word from a ref
+ *     it could not refresh;
+ *  2. the FRESHEST tip — `origin/<branch>` when the local tip is its ancestor
+ *     (a branch finished and pushed from another clone, the local ref left
+ *     behind), else the local tip (`from`);
+ *  3. judged against `origin/<trunk>` — never a local trunk while the remote
+ *     copy exists — by ancestry, content and the merge-commit scan
+ *     (`proveLanding`), so a squash reads as landed.
+ * `tip` proves a given commit as the local copy (a mount settled detached).
+ * Null when there is nothing to prove: no tip, local or pushed.
+ */
+export async function remoteLandingOf(repo: string, branch: string, opts: {
+  /** `false` compares the refs as they stand, fetching nothing. */
+  fetch?: boolean;
+  /** The local copy's commit, when it is not `refs/heads/<branch>`. */
+  tip?: string;
+} = {}): Promise<(Omit<LandingProof, 'mount'> & { from: LandingFrom }) | null> {
+  const target = await landingTarget(repo, { fetch: opts.fetch !== false, branch });
+  const local = opts.tip ?? await commitOf(repo, `refs/heads/${branch}`);
+  const pushed = target?.ref.startsWith('refs/remotes/') && fetchableBranch(branch)
+    ? await commitOf(repo, `refs/remotes/origin/${branch}`)
+    : null;
+  // The local tip is behind (or at) the pushed one when it has nothing the
+  // pushed tip lacks; a local tip with work of its own is the fresher copy.
+  const behind = Boolean(pushed && local && pushed !== local)
+    && (await git(repo, ['rev-list', '--count', `${pushed}..${local}`])).stdout.trim() === '0';
+  const from: LandingFrom = pushed && (!local || behind) ? 'origin' : 'local';
+  const tip = from === 'origin' ? pushed : local;
+  if (!tip) return null;
+  if (!target) {
+    return { branch, tip, into: '', state: 'unknown', files: [], detail: 'the repository names no trunk to land on', from };
+  }
+  return { branch, ...(await proveLanding(repo, tip, target)), from };
+}
+
+/**
  * The landing proof for every repository a run owns a branch in: each mount
- * of its mirror, the root's included, or the run's one repository.
+ * of its mirror, the root's included, or the run's one repository — each one
+ * proved by `remoteLandingOf`.
  *
  * A repository where the branch does not exist holds nothing of the run's and
  * is skipped — except a mount `settleIdleMirrorBranches` settled before the
@@ -4033,12 +4536,45 @@ export async function landingProofs(opts: {
       if (existsSync(dir)) tip = await commitOf(dir, 'HEAD');
     }
     if (!tip) continue;
-    const target = await landingTarget(source, { fetch: opts.fetch !== false });
-    out.push(target
-      ? { mount: rel, branch: opts.runBranch, ...(await proveLanding(source, tip, target)) }
-      : { mount: rel, branch: opts.runBranch, tip, into: '', state: 'unknown', files: [], detail: 'the repository names no trunk to land on' });
+    const proof = await remoteLandingOf(source, opts.runBranch, { fetch: opts.fetch !== false, tip });
+    if (proof) out.push({ mount: rel, ...proof });
   }
   return out;
+}
+
+/**
+ * What `landingProofs` is asked about one RUN (steady-console phase 22, #519):
+ * its run branch in each repository it mounts (or its one repository), the
+ * mirror a settled mount's commit is read from, and the mounts the idle settle
+ * detached. The park that writes `unlanded` (`parkUnlanded`) and Recover's
+ * re-proof (`recoverPlan`) both build their question here, so the fetch-first,
+ * squash-aware comparison answers the same for the press as for the park.
+ */
+export function landingProofInputs(
+  state: { root: string; mountedRepos?: readonly string[]; workRoot?: string; mirrorSettled?: { mounts: readonly string[] } },
+  names: { runBranch: string },
+): Parameters<typeof landingProofs>[0] {
+  const mounts = state.mountedRepos?.length ? state.mountedRepos : undefined;
+  return {
+    root: state.root, runBranch: names.runBranch,
+    ...(mounts ? { mounts } : {}),
+    ...(mounts && state.workRoot ? { integration: state.workRoot } : {}),
+    ...(state.mirrorSettled?.mounts.length ? { settled: state.mirrorSettled.mounts } : {}),
+  };
+}
+
+/**
+ * Unset ONE git configuration entry — `key` at exactly `value` — in the file
+ * that holds it (steady-console phase 22, #460): the console's one config
+ * WRITE, for a person's *Remove it and retry* on configuration a session
+ * planted in its run tree, and so here, in the module every repository write
+ * of the console lives in (`never-push.test.ts` names this one form beside the
+ * `--list` read). `--fixed-value` matches the value as written, never as a
+ * pattern; `--file` touches that file and no other scope. The caller reads the
+ * file back for its verdict (`git-guard.ts` `unsetPlanted`).
+ */
+export async function unsetConfigEntry(tree: string, file: string, key: string, value: string): Promise<GitRun> {
+  return git(tree, ['config', '--file', file, '--fixed-value', '--unset-all', key, value]);
 }
 
 /** What re-seating one repository's run branch on what landed did. */
@@ -4177,6 +4713,7 @@ export async function discardFreshMounts(
     }
   }
   if (ok && opts?.integration) {
+    await unlinkMirrorLayout(names.integration);
     await rm(names.integration, { recursive: true, force: true });
     await rm(mirrorManifestPath(names.integration), { force: true });
   }
@@ -4336,6 +4873,8 @@ export async function pruneMirror(opts: {
   }
   if (!kept.length && (await foreignIn(opts.integration)).length) kept.push(opts.integration);
   if (!kept.length) {
+    // The layout's links first, one by one (#516): never a recursive walk into the shared root.
+    await unlinkMirrorLayout(opts.integration);
     await rm(opts.integration, { recursive: true, force: true });
     // The manifest sits BESIDE the mirror (`mirrorManifestPath`), so removing
     // the directory no longer takes it with it — and a manifest outlasting its
@@ -4549,6 +5088,7 @@ export async function pruneRun(
     const runHome = join(laneHome(opts), opts.runId);
     if (holdsQuarantine(runHome)) kept.push(join(runHome, STALE_MOUNTS_DIR));
     else if (!kept.length && !(await registeredLanes(root, opts)).length) {
+      await unlinkMirrorLayout(names.integration);
       await rm(runHome, { recursive: true, force: true });
     }
   }
@@ -4768,11 +5308,17 @@ export async function sweepStale(root: string, opts: ({ homes: readonly string[]
   resumable?: (runId: string) => boolean;
   /** Injected clock, for `ttl:<h>`. */
   now?: number;
+  /**
+   * Sweep ONLY these runs and pass over every other (steady-console phase 7, N-61). The retention
+   * word cannot do this alone: a superproject mirror's mounts are taken whatever the word says.
+   */
+  only?: Iterable<string>;
 }): Promise<SweepResult> {
   // BOTH homes, whatever the setting says today: a tree made under the other
   // one is still this console's to sweep.
   const homes = 'homes' in opts ? [...new Set(opts.homes)] : [join(opts.stateDir, 'worktrees')];
   const live = new Set(opts.liveRunIds);
+  const only = opts.only ? new Set(opts.only) : null;
   const childrenOfRun = opts.children ?? (() => []);
   const probe = opts.probe ?? (() => false);
   const removed: string[] = [];
@@ -4809,6 +5355,7 @@ export async function sweepStale(root: string, opts: ({ homes: readonly string[]
 
     for (const runId of entries) {
       if (live.has(runId)) continue;
+      if (only && !only.has(runId)) continue;
       if (resumable(runId)) { spared.push(runId); continue; }
       const pids = childrenOfRun(runId).filter((pid): pid is number => typeof pid === 'number' && pid > 0);
       if (pids.some((pid) => probe(pid))) continue;
@@ -4862,6 +5409,7 @@ export async function sweepStale(root: string, opts: ({ homes: readonly string[]
       if (holdsQuarantine(dir)) keptHere.push(join(dir, STALE_MOUNTS_DIR));
       kept.push(...keptHere);
       if (!keptHere.length) {
+        await unlinkMirrorLayout(laneNames({ home: base, runId, slug: opts.slug, phase: 0 }).integration);
         await rm(dir, { recursive: true, force: true });
         runs.push(runId);
       }
@@ -4873,6 +5421,35 @@ export async function sweepStale(root: string, opts: ({ homes: readonly string[]
   if (removed.length || runs.length) await git(root, ['worktree', 'prune']);
   return { removed, kept, runs, lockedForeign, spared };
 }
+
+/**
+ * Prune the kept trees the inbox lists (steady-console phase 7, N-61, #639).
+ *
+ * `sweepStale` with the retention word for removal, restricted (`only`) to the LISTED runs so one
+ * press never reaches past its list. It never forces: a tree
+ * holding uncommitted work or commits its run branch lacks is held exactly as the sweep always
+ * holds it, and is named here with the reason.
+ */
+export async function pruneKeptRuns(
+  root: string,
+  opts: Parameters<typeof sweepStale>[1] & { runIds: readonly string[] },
+): Promise<{ removed: string[]; held: { dir: string; slug: string; runId: string; why: string }[] }> {
+  const listed = new Set(opts.runIds);
+  const out = await sweepStale(root, { ...opts, retention: REMOVE_WORD, only: listed });
+  const ofListed = (dir: string): string | undefined => [...listed].find((id) => dir.split(sep).includes(id));
+  const held = out.kept.flatMap((dir) => {
+    const runId = ofListed(dir);
+    if (!runId) return [];
+    const lock = out.lockedForeign.find((one) => one.dir === dir);
+    const why = lock
+      ? `locked by someone else: ${lock.reason}`
+      : 'holds uncommitted work, or commits its run branch lacks, or a quarantine — a sweep never forces it';
+    return [{ dir, slug: opts.slug, runId, why }];
+  });
+  return { removed: out.removed.filter((dir) => ofListed(dir) !== undefined), held };
+}
+/** The retention word that removes every clean tree; a constant so no array literal carries it. */
+const REMOVE_WORD = 'prune';
 
 /** What a registration sweep found: what it dropped, and what it will not touch. */
 export type UnmanagedSweep = {
@@ -5180,13 +5757,28 @@ export type RadarPair = {
   state: RadarState;
   /** The files the verdict is about: the overlap, or the conflicted subset. */
   files: string[];
+  /**
+   * On a `conflicted` pair: which of `files` each side changed itself since it
+   * left the radar's base (steady-console phase 10, #574). A side that changed
+   * none of them INHERITED the conflict from the trunk — it goes away when the
+   * other side lands — so serializing it would move a run for nothing. Absent
+   * when the probe had no base to measure from.
+   */
+  own?: { a: string[]; b: string[] };
+  /** The ref `own` was measured from — the radar's base (`origin/<trunk>` while it exists). */
+  base?: string;
 };
 
 /** One run's git situation, as the console can observe it from outside. */
 export type RunGitView = {
   /** When this was probed — the whole point of a cached view. */
   at: string;
-  /** The branch everything here is measured against: the root checkout's own. */
+  /**
+   * The ref everything here is measured against: the root checkout's own
+   * branch — its REMOTE copy, `origin/<branch>`, whenever that exists
+   * (steady-console phase 10, N-9: a local trunk 164 commits ahead of origin
+   * made every run branch conflict with work nobody had pushed).
+   */
   base?: string;
   /** The run branch, when the run has one. */
   branch?: string;
@@ -5303,8 +5895,13 @@ export async function uncoveredCommits(
  * same way, which makes the intersection below symmetric.
  */
 async function changedFiles(root: string, a: string, b: string, cap: number): Promise<string[]> {
+  return (await changedFilesRead(root, a, b, cap)) ?? [];
+}
+
+/** `changedFiles`, with a diff git could not run told apart from one that found nothing (null) — a memo keeps only answers. */
+async function changedFilesRead(root: string, a: string, b: string, cap: number): Promise<string[] | null> {
   const out = await git(root, ['diff', '--name-only', `${a}...${b}`]);
-  if (!out.ok) return [];
+  if (!out.ok) return null;
   return out.stdout.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, cap);
 }
 
@@ -5531,6 +6128,7 @@ export async function treeDisk(dir: string, opts: {
   if (opts.live || !existsSync(dir)) return undefined;
   if (treeDiskBusy) return undefined;
   const now = (opts.now ?? Date.now)();
+  loadTreeDiskMemory();
   const failedAt = treeDiskTooLarge.get(dir);
   if (failedAt !== undefined && now - failedAt < TREE_DISK_RETRY_MS) return undefined;
   const { one, cpus } = (opts.load ?? machineLoad)();
@@ -5550,9 +6148,10 @@ export async function treeDisk(dir: string, opts: {
     });
     if (out.timedOut) {
       treeDiskTooLarge.set(dir, now);
+      saveTreeDiskMemory();
       return undefined;
     }
-    treeDiskTooLarge.delete(dir);
+    if (treeDiskTooLarge.delete(dir)) saveTreeDiskMemory();
     if (!out.ok) return undefined;
     const kb = Number(out.stdout.trim().split(/\s+/)[0]);
     return Number.isFinite(kb) ? kb * 1024 : undefined;
@@ -5571,6 +6170,54 @@ export const TREE_DISK_LOAD_FACTOR = 2;
 let treeDiskBusy = false;
 /** Trees whose last scan hit the ceiling, and when. */
 const treeDiskTooLarge = new Map<string, number>();
+
+/**
+ * The back-off survives a restart (steady-console phase 7, N-61, #639).
+ *
+ * The map was process memory, so every restart paid the 30 s ceiling again for each tree it had
+ * already learned was too large — on a console that restarts for updates that is most of the
+ * point of having a back-off. It is written to `<instance state>/tree-disk.json` on every change
+ * and read at the first use; an unreadable file is an empty memory, never an error.
+ */
+const TREE_DISK_FILE = (): string => join(INSTANCE_STATE_DIR, 'tree-disk.json');
+let treeDiskLoaded = false;
+
+function loadTreeDiskMemory(): void {
+  if (treeDiskLoaded) return;
+  treeDiskLoaded = true;
+  try {
+    const rows = JSON.parse(readFileSync(TREE_DISK_FILE(), 'utf8')) as { tooLarge?: Record<string, unknown> };
+    for (const [dir, at] of Object.entries(rows.tooLarge ?? {})) {
+      if (typeof at === 'number' && Number.isFinite(at) && !treeDiskTooLarge.has(dir)) treeDiskTooLarge.set(dir, at);
+    }
+  } catch {
+    // No file yet, or one nobody can read: nothing is remembered, which is the old behaviour.
+  }
+}
+
+function saveTreeDiskMemory(): void {
+  try {
+    mkdirSync(INSTANCE_STATE_DIR, { recursive: true });
+    const file = TREE_DISK_FILE();
+    writeFileSync(`${file}.tmp`, JSON.stringify({ tooLarge: Object.fromEntries(treeDiskTooLarge) }));
+    renameSync(`${file}.tmp`, file);
+  } catch {
+    // The back-off is an optimisation; a disk that refuses it costs one more scan, not a failure.
+  }
+}
+
+/** Whether this tree's last scan hit the ceiling and is being left alone. */
+export function treeDiskIsTooLarge(dir: string, now: number = Date.now()): boolean {
+  loadTreeDiskMemory();
+  const at = treeDiskTooLarge.get(dir);
+  return at !== undefined && now - at < TREE_DISK_RETRY_MS;
+}
+
+/** What a restart does to the memory: drop it, so the file is all that is left. For the tests. */
+export function forgetTreeDiskMemory(): void {
+  treeDiskTooLarge.clear();
+  treeDiskLoaded = false;
+}
 
 function machineLoad(): { one: number; cpus: number } {
   return { one: loadavg()[0] ?? 0, cpus: availableParallelism() };
@@ -5595,21 +6242,163 @@ function machineLoad(): { one: number; cpus: number } {
  * which is the only reason a radar is worth having — a `conflicted`
  * verdict arrives when the damage is already done.
  */
-export async function radarPair(root: string, a: string, b: string): Promise<RadarPair> {
-  const [fromA, fromB] = await Promise.all([
-    changedFiles(root, b, a, FILE_CAP),
-    changedFiles(root, a, b, FILE_CAP),
-  ]);
+export async function radarPair(root: string, a: string, b: string, context?: RadarContext): Promise<RadarPair> {
+  const ctx = context ?? await radarContextOf(root);
+  // Each side is measured on its FRESHEST tip (N-9), and named as asked: a
+  // pair is traced back to a run by the branch name, never by a remote ref.
+  const [refA, refB] = await Promise.all([radarRef(root, a, ctx), radarRef(root, b, ctx)]);
+  const [tipA, tipB] = await Promise.all([radarTip(root, refA, ctx), radarTip(root, refB, ctx)]);
   // A branch that answered nothing at all is not the same as a branch that
   // changed nothing, and only one of the two is safe to call `clean`.
-  const ok = await refExists(root, a) && await refExists(root, b);
-  if (!ok) return { a, b, state: 'unknown', files: [] };
+  if (!tipA || !tipB) return { a, b, state: 'unknown', files: [] };
+  const hasBase = Boolean(ctx.base);
+  const baseTip = ctx.base ? await radarTip(root, ctx.base, ctx) : '';
+  const { verdict } = await pairVerdict(root, {
+    tipA, tipB, baseTip, hasBase, aIsBase: hasBase && refA === ctx.base, bIsBase: hasBase && refB === ctx.base,
+  });
+  // The verdict is the commits'; the names are this ask's. Copied, because a
+  // kept verdict is every later reader's too.
+  return {
+    a, b, state: verdict.state, files: [...verdict.files],
+    ...(verdict.own ? { own: { a: [...verdict.own.a], b: [...verdict.own.b] }, ...(ctx.base ? { base: ctx.base } : {}) } : {}),
+  };
+}
 
-  const inB = new Set(fromB);
-  const overlap = fromA.filter((file) => inB.has(file));
-  if (!overlap.length) return { a, b, state: 'clean', files: [] };
+/**
+ * What a pair was measured ON: the two commits, the base's commit, and whether
+ * either side IS the base (the base is never "held by the base", whatever
+ * other branch happens to point at the same commit).
+ */
+type PairSides = { tipA: string; tipB: string; baseTip: string; hasBase: boolean; aIsBase: boolean; bIsBase: boolean };
 
-  const merged = await git(root, ['merge-tree', '--write-tree', '--name-only', a, b]);
+/** A pair's verdict without its names — what the memo keeps. */
+type PairVerdict = { state: RadarState; files: string[]; own?: { a: string[]; b: string[] } };
+
+/** A verdict, and whether every git answer under it was an answer — only those are kept. */
+type PairMeasured = { verdict: PairVerdict; sure: boolean };
+
+/**
+ * The radar's memos (#681).
+ *
+ * A pair's verdict is a fact about three COMMITS — the two tips and the base —
+ * and commits do not change. It was measured again on every probe all the
+ * same: by each run every five minutes, and by the repository radar on every
+ * `run:git`, every pair, though one branch moving can change at most the pairs
+ * it is in. Sixteen branches are a hundred and twenty pairs; the hub's console
+ * spent 69 % of its one thread starting git, and every session's hook waited
+ * on it. So the verdict is kept by what it was measured on, for the life of
+ * the process, shared by every run's probe and the repository radar: a pair
+ * whose commits did not move starts no process at all.
+ *
+ * Promises, so two probes asking at once share one measurement. Bounded,
+ * oldest out first. A measurement git could not finish is never kept.
+ *
+ * Keyed by the commits ALONE, never by the directory they were asked in: an
+ * object id names the same content in every checkout, so a run's own tree,
+ * its repository's root and a mirror's mount of it — three paths to one
+ * object database — hold one verdict, not three.
+ */
+const RADAR_MEMO_CAP = 4096;
+const radarMerges = new Map<string, Promise<PairMerge>>();
+const radarVerdicts = new Map<string, Promise<PairMeasured>>();
+const radarHeld = new Map<string, Promise<{ held: boolean; sure: boolean }>>();
+const radarAncestry = new Map<string, Promise<boolean | null>>();
+const radarOddTips = new Map<string, Promise<string>>();
+const radarMemoCounts = { hits: 0, misses: 0 };
+
+function memoGet<T>(memo: Map<string, T>, key: string): T | undefined {
+  const hit = memo.get(key);
+  if (hit === undefined) return undefined;
+  // Read is use: the entry moves to the young end.
+  memo.delete(key);
+  memo.set(key, hit);
+  return hit;
+}
+
+function memoSet<T>(memo: Map<string, T>, key: string, value: T): void {
+  memo.delete(key);
+  memo.set(key, value);
+  while (memo.size > RADAR_MEMO_CAP) {
+    const oldest = memo.keys().next().value;
+    if (oldest === undefined) break;
+    memo.delete(oldest);
+  }
+}
+
+/** Keep `asked` under `key` — and drop it again if it turns out not to be an answer. */
+function memoKeep<T>(memo: Map<string, Promise<T>>, key: string, asked: Promise<T>, answered: (value: T) => boolean): Promise<T> {
+  memoSet(memo, key, asked);
+  const drop = (): void => { if (memo.get(key) === asked) memo.delete(key); };
+  void asked.then((value) => { if (!answered(value)) drop(); }, drop);
+  return asked;
+}
+
+/** How many verdicts the radar holds and how often one was reused — the health series' and the tests' reading. */
+export function radarMemoStats(): { verdicts: number; conflicts: number; held: number; hits: number; misses: number } {
+  return {
+    verdicts: radarMerges.size, conflicts: radarVerdicts.size, held: radarHeld.size,
+    hits: radarMemoCounts.hits, misses: radarMemoCounts.misses,
+  };
+}
+
+/** What a restart does to the radar's memos: drop them. For the tests. */
+export function forgetRadarMemo(): void {
+  radarMerges.clear();
+  radarVerdicts.clear();
+  radarHeld.clear();
+  radarAncestry.clear();
+  radarOddTips.clear();
+  radarMemoCounts.hits = 0;
+  radarMemoCounts.misses = 0;
+}
+
+/**
+ * A pair's verdict, from memory where the commits did not move.
+ *
+ * Two memos, because a verdict has two halves and only one of them reads the
+ * base. Whether two tips touch the same files, and whether their merge
+ * conflicts, is a fact about the TWO commits; what a conflict means — is one
+ * side already the trunk's, which side changed the files itself — also reads
+ * the base. So a trunk that moves re-asks only the conflicted pairs, and the
+ * hundred clean ones beside them stay answered.
+ */
+async function pairVerdict(root: string, sides: PairSides): Promise<PairMeasured> {
+  const mergeKey = `${sides.tipA}\u0000${sides.tipB}`;
+  let merging = memoGet(radarMerges, mergeKey);
+  if (merging) radarMemoCounts.hits += 1;
+  else {
+    radarMemoCounts.misses += 1;
+    merging = memoKeep(radarMerges, mergeKey, measureMerge(root, sides.tipA, sides.tipB), (measured) => measured.sure);
+  }
+  const merged = await merging;
+  if (!merged.conflicted) return { verdict: merged.verdict, sure: merged.sure };
+
+  const key = [
+    mergeKey, sides.hasBase ? sides.baseTip || '?' : '-', sides.aIsBase ? 'a' : '', sides.bIsBase ? 'b' : '',
+  ].join('\u0000');
+  const kept = memoGet(radarVerdicts, key);
+  if (kept) return kept;
+  return memoKeep(radarVerdicts, key, (async () => {
+    const conflicted = await conflictedVerdict(root, sides, merged.conflicted!);
+    return { verdict: conflicted.verdict, sure: merged.sure && conflicted.sure };
+  })(), (measured) => measured.sure);
+}
+
+/** The two-commit half of a pair: `clean`, `overlap`, `unknown` — or the files its merge conflicts in. */
+type PairMerge = { verdict: PairVerdict; conflicted?: string[]; sure: boolean };
+
+/** The measurement itself, on two commits — `radarPair`'s two rungs. */
+async function measureMerge(root: string, tipA: string, tipB: string): Promise<PairMerge> {
+  const [fromA, fromB] = await Promise.all([
+    changedFilesRead(root, tipB, tipA, FILE_CAP),
+    changedFilesRead(root, tipA, tipB, FILE_CAP),
+  ]);
+  const sure = fromA !== null && fromB !== null;
+  const inB = new Set(fromB ?? []);
+  const overlap = (fromA ?? []).filter((file) => inB.has(file));
+  if (!overlap.length) return { verdict: { state: 'clean', files: [] }, sure };
+
+  const merged = await git(root, ['merge-tree', '--write-tree', '--name-only', tipA, tipB]);
   // Exit 1 IS the conflict answer, so a non-ok run is not a failed probe —
   // it is the interesting result. A probe that could not run at all prints
   // nothing on stdout, and that is the case that stays `unknown`.
@@ -5623,10 +6412,235 @@ export async function radarPair(root: string, a: string, b: string): Promise<Rad
       if (!line) break;
       files.push(line);
     }
-    if (files.length) return { a, b, state: 'conflicted', files: files.slice(0, RADAR_FILE_CAP) };
+    if (files.length) {
+      const named = files.slice(0, RADAR_FILE_CAP);
+      return { verdict: { state: 'conflicted', files: named }, conflicted: named, sure };
+    }
   }
-  if (!merged.ok) return { a, b, state: 'unknown', files: overlap.slice(0, RADAR_FILE_CAP) };
-  return { a, b, state: 'overlap', files: overlap.slice(0, RADAR_FILE_CAP) };
+  if (!merged.ok) return { verdict: { state: 'unknown', files: overlap.slice(0, RADAR_FILE_CAP) }, sure: false };
+  return { verdict: { state: 'overlap', files: overlap.slice(0, RADAR_FILE_CAP) }, sure };
+}
+
+/**
+ * What one probe knows about a repository's radar, asked once and shared by
+ * every pair (steady-console phase 10, N-9): the base the pairs are measured
+ * from, every branch's tip, and each participant's freshest ref. The memos are
+ * promises, so two pairs asking at once share one git call.
+ */
+export type RadarContext = {
+  /** The root checkout's branch, by its local name. */
+  baseName?: string;
+  /** The ref measured as the base: `origin/<baseName>` while it exists, else `baseName`. */
+  base?: string;
+  /**
+   * Every local and remote-tracking branch's commit as ONE `for-each-ref`
+   * listed them (#681), by full ref name. Absent when git could not list
+   * them; each tip is then asked for by name, as it used to be.
+   */
+  tips?: Map<string, string>;
+  /** That listing's digest: what a ref the listing cannot hold was resolved against. */
+  digest?: string;
+  refs: Map<string, Promise<string>>;
+  /** Tips asked of git by name within this probe — the refs no listing holds. */
+  asked?: Map<string, Promise<string>>;
+};
+
+/** How often the radar may fetch one repository's trunk and one run branch (Rule 3): ten minutes. */
+export const RADAR_FETCH_MS = 10 * 60_000;
+
+/** When the radar last fetched each (repository, branch) — the cadence `radarFetch` keeps. */
+const radarFetchedAt = new Map<string, number>();
+
+/**
+ * The radar's fetch (N-9): the base and the probing run's branch, through the
+ * one fetch shape, at most once per `RADAR_FETCH_MS` per repository and branch
+ * — keyed by the branch too, or two runs of one repository would take turns
+ * starving each other's branch of its fetch. Only a repository that already
+ * has the base's remote copy is fetched, `landingTarget`'s rule. A failed
+ * fetch leaves the refs as they stand; the next window tries again.
+ *
+ * The cadence is read FIRST (#681): inside its window nothing is asked of git
+ * at all — the remote-copy check was one process per repository per probe.
+ */
+async function radarFetch(root: string, baseName: string | undefined, branch: string | undefined, fetch: boolean | undefined): Promise<void> {
+  if (fetch === false || !baseName) return;
+  const key = `${root}\u0000${branch ?? ''}`;
+  const now = Date.now();
+  const last = radarFetchedAt.get(key);
+  if (last !== undefined && now - last < RADAR_FETCH_MS) return;
+  if (!(await refExists(root, `refs/remotes/origin/${baseName}`))) return;
+  radarFetchedAt.set(key, now);
+  await fetchTrunk(root, baseName, branch);
+}
+
+/**
+ * The base a repository's radar measures from, every branch's tip, and fresh
+ * memos for one probe — from ONE process (#681). `%(HEAD)` marks the branch
+ * the root checkout stands on, so the listing answers `baseBranch` too, and
+ * every "does this ref exist" and "which commit is it" a pair used to ask one
+ * process each is a lookup in it.
+ */
+export async function radarContextOf(root: string): Promise<RadarContext> {
+  const listed = await git(root, ['for-each-ref', '--format=%(HEAD)%00%(refname)%00%(objectname)', 'refs/heads', 'refs/remotes']);
+  if (!listed.ok) {
+    // A git that could not list: the base as it was always read, and every
+    // tip asked for by name.
+    const named = await baseBranch(root);
+    const remoteOf = named && fetchableBranch(named) && await refExists(root, `refs/remotes/origin/${named}`)
+      ? `origin/${named}` : undefined;
+    const measured = remoteOf ?? named;
+    return { ...(named ? { baseName: named } : {}), ...(measured ? { base: measured } : {}), refs: new Map(), asked: new Map() };
+  }
+  const tips = new Map<string, string>();
+  let baseName: string | undefined;
+  for (const line of listed.stdout.split('\n')) {
+    const [head, ref, oid] = line.split('\u0000');
+    if (!ref || !oid) continue;
+    tips.set(ref, oid);
+    if (head === '*' && ref.startsWith('refs/heads/')) baseName = ref.slice('refs/heads/'.length);
+  }
+  const remote = baseName && fetchableBranch(baseName) && tips.has(`refs/remotes/origin/${baseName}`)
+    ? `origin/${baseName}` : undefined;
+  const base = remote ?? baseName;
+  return {
+    ...(baseName ? { baseName } : {}), ...(base ? { base } : {}),
+    tips, digest: createHash('sha1').update(listed.stdout).digest('hex'),
+    refs: new Map(), asked: new Map(),
+  };
+}
+
+/**
+ * A ref spelled as something a listing of branches cannot hold — a full ref
+ * name, `HEAD`, a commit id, a revision expression. Only these are still asked
+ * of git by name; a plain branch name the listing does not hold is a branch
+ * that is not there.
+ */
+const ODD_REF = /^refs\/|^HEAD$|^[0-9a-f]{7,64}$|[\^~@{:]/;
+
+/**
+ * The commit a ref names, or `''`. From the probe's one listing — a local
+ * branch first, then a remote-tracking one, git's own order for a short name.
+ * A ref the listing cannot hold is asked of git once per listing: its answer
+ * can only have moved if some ref did, and then the listing's digest moved.
+ */
+function radarTip(root: string, ref: string, ctx: RadarContext): Promise<string> {
+  if (ctx.tips) {
+    const listed = ctx.tips.get(`refs/heads/${ref}`) ?? ctx.tips.get(`refs/remotes/${ref}`);
+    if (listed) return Promise.resolve(listed);
+    if (!ODD_REF.test(ref)) return Promise.resolve('');
+  }
+  const asked = (ctx.asked ??= new Map());
+  let memo = asked.get(ref);
+  if (!memo) {
+    const key = `${root}\u0000${ctx.digest ?? ''}\u0000${ref}`;
+    memo = ctx.digest ? memoGet(radarOddTips, key) : undefined;
+    if (!memo) {
+      memo = commitOf(root, `${ref}^{commit}`);
+      if (ctx.digest) memoSet(radarOddTips, key, memo);
+    }
+    asked.set(ref, memo);
+  }
+  return memo;
+}
+
+/**
+ * Is `local` wholly inside `pushed` — the branch's pushed tip already holds
+ * its local one? A fact about two commits, so it is asked once (#681).
+ */
+async function pushedHolds(root: string, pushed: string, local: string): Promise<boolean> {
+  if (pushed === local) return true;
+  const key = `${pushed}\u0000${local}`;
+  const kept = memoGet(radarAncestry, key);
+  if (kept) return (await kept) === true;
+  const asked = memoKeep(radarAncestry, key, (async () => {
+    const ahead = await git(root, ['rev-list', '--count', `${pushed}..${local}`]);
+    return ahead.ok ? ahead.stdout.trim() === '0' : null;
+  })(), (value) => value !== null);
+  return (await asked) === true;
+}
+
+/**
+ * The ref a participant is measured on: the base's local name is the base
+ * (a local trunk is never measured while its remote copy exists — N-9), and a
+ * branch whose local tip is behind its pushed one is measured on the pushed
+ * one, `remoteLandingOf`'s freshest-tip rule. Anything else is itself.
+ */
+function radarRef(root: string, name: string, ctx: RadarContext): Promise<string> {
+  let memo = ctx.refs.get(name);
+  if (!memo) {
+    memo = (async () => {
+      if (ctx.base && name === ctx.baseName) return ctx.base;
+      if (name === ctx.base || name.startsWith('origin/') || !fetchableBranch(name)) return name;
+      const pushed = ctx.tips ? ctx.tips.get(`refs/remotes/origin/${name}`) ?? '' : await commitOf(root, `refs/remotes/origin/${name}`);
+      if (!pushed) return name;
+      const local = ctx.tips ? ctx.tips.get(`refs/heads/${name}`) ?? '' : await commitOf(root, `refs/heads/${name}`);
+      if (!local) return `origin/${name}`;
+      return await pushedHolds(root, pushed, local) ? `origin/${name}` : name;
+    })();
+    ctx.refs.set(name, memo);
+  }
+  return memo;
+}
+
+/**
+ * Does the base's commit already hold this tip's every change — ancestry,
+ * content or its squash (`proveLanding`)? A fact about two commits: asked once
+ * and kept (#681), where it used to be asked per probe, per run, and — by the
+ * repository radar — per conflicted pair, each ask a scan of up to a hundred
+ * of the trunk's commits.
+ */
+function heldByBase(root: string, tip: string, baseTip: string): Promise<{ held: boolean; sure: boolean }> {
+  const key = `${tip}\u0000${baseTip}`;
+  const kept = memoGet(radarHeld, key);
+  if (kept) return kept;
+  return memoKeep(radarHeld, key, (async () => {
+    const proof = await proveLanding(root, tip, { ref: baseTip, into: baseTip });
+    return { held: proof.state === 'contained', sure: proof.state !== 'unknown' };
+  })(), (answer) => answer.sure);
+}
+
+/** The base is never held by itself. */
+const NOT_HELD = Object.freeze({ held: false, sure: true });
+
+/**
+ * A pair whose merge conflicts — unless the base already holds one side
+ * (N-9): that branch's work is the trunk's now, its pair is no conflict of its
+ * own (the trunk's pair with the other side says whatever remains), so it
+ * reads `clean`. Otherwise `own` records which conflicting files each side
+ * changed since it left the base (#574).
+ */
+async function conflictedVerdict(root: string, sides: PairSides, files: string[]): Promise<PairMeasured> {
+  const { tipA, tipB, baseTip } = sides;
+  if (!sides.hasBase) return { verdict: { state: 'conflicted', files }, sure: true };
+  // A base git could not name measures nothing: the conflict stands without
+  // its record, and is asked again.
+  if (!baseTip) return { verdict: { state: 'conflicted', files }, sure: false };
+  const heldA = sides.aIsBase ? NOT_HELD : await heldByBase(root, tipA, baseTip);
+  if (heldA.held) return { verdict: { state: 'clean', files: [] }, sure: true };
+  const heldB = sides.bIsBase ? NOT_HELD : await heldByBase(root, tipB, baseTip);
+  if (heldB.held) return { verdict: { state: 'clean', files: [] }, sure: true };
+  const [ownA, ownB] = await Promise.all([
+    changedAmong(root, baseTip, tipA, files),
+    changedAmong(root, baseTip, tipB, files),
+  ]);
+  // A side git could not answer for leaves the record out: "unknown" and
+  // "changed none" lead to different recommendations.
+  if (!ownA || !ownB) return { verdict: { state: 'conflicted', files }, sure: false };
+  return { verdict: { state: 'conflicted', files, own: { a: ownA, b: ownB } }, sure: heldA.sure && heldB.sure };
+}
+
+/**
+ * Which of `files` `ref` changed since it left `base` — the three-dot diff,
+ * asked of those paths alone (each a literal pathspec), so a branch that
+ * changed thousands of files is not cut off by a cap before the one asked
+ * about. Null when git could not answer.
+ */
+async function changedAmong(root: string, base: string, ref: string, files: readonly string[]): Promise<string[] | null> {
+  if (!files.length) return [];
+  const out = await git(root, ['diff', '--name-only', `${base}...${ref}`, '--', ...files.map((file) => `:(literal)${file}`)]);
+  if (!out.ok) return null;
+  const changed = new Set(out.stdout.split('\n').map((line) => line.trim()).filter(Boolean));
+  return files.filter((file) => changed.has(file));
 }
 
 /**
@@ -5716,11 +6730,18 @@ export async function probeRunGit(opts: {
   stateRoot?: string | readonly string[];
   /** The run is being driven: its trees keep no fresh `du` (#171) — `disk` is then unknown. */
   live?: boolean;
+  /** `false` measures the remote-tracking refs as they stand; else `radarFetch`'s cadence (N-9). */
+  fetch?: boolean;
 }): Promise<RunGitView> {
   const { root, branch, workRoot } = opts;
   const runLive = opts.live ?? false;
   const at = new Date().toISOString();
-  const base = await baseBranch(root);
+  // The remote's word first (steady-console phase 10, N-9): the base and this
+  // run's branch, fetched at most once per `RADAR_FETCH_MS`, then the base is
+  // the remote copy of the root's branch whenever it exists.
+  await radarFetch(root, await baseBranch(root), branch, opts.fetch);
+  const ctx = await radarContextOf(root);
+  const base = ctx.base;
   const registry = await checkouts(root, opts.stateRoot);
 
   for (const entry of registry) {
@@ -5739,8 +6760,9 @@ export async function probeRunGit(opts: {
   };
 
   if (branch && base && await refExists(root, branch)) {
-    view.divergence = await divergence(root, branch, base);
-    const changed = await changedSince(root, base, branch);
+    const measured = await radarRef(root, branch, ctx);
+    view.divergence = await divergence(root, measured, base);
+    const changed = await changedSince(root, base, measured);
     view.files = changed.files;
     view.filesTruncated = changed.truncated;
   }
@@ -5751,17 +6773,19 @@ export async function probeRunGit(opts: {
 
   // The participants: every branch that has a checkout right now, plus the
   // base. A `Set` because the base usually IS the root checkout's branch,
-  // and asking a branch about itself is not a question.
+  // and asking a branch about itself is not a question — which is also why
+  // the root's branch is spelled as the base: its local copy is never a
+  // participant while the remote one is the base (N-9).
   const live = new Set<string>();
   for (const entry of registry) {
-    if (entry.branch && !entry.prunable) live.add(entry.branch);
+    if (entry.branch && !entry.prunable) live.add(entry.branch === ctx.baseName && base ? base : entry.branch);
   }
   if (base) live.add(base);
   const participants = [...live].sort();
 
   for (let i = 0; i < participants.length; i += 1) {
     for (let j = i + 1; j < participants.length; j += 1) {
-      view.radar.push(await radarPair(root, participants[i], participants[j]));
+      view.radar.push(await radarPair(root, participants[i], participants[j], ctx));
     }
   }
   view.radar.sort((x, y) => RADAR_RANK[x.state] - RADAR_RANK[y.state]
@@ -5788,6 +6812,8 @@ export async function probeMirrorGit(opts: {
   stateRoot?: string | readonly string[];
   /** See `probeRunGit`. */
   live?: boolean;
+  /** See `probeRunGit`. */
+  fetch?: boolean;
 }): Promise<RunGitView> {
   const runLive = opts.live ?? false;
   const view: RunGitView = {
@@ -5803,14 +6829,17 @@ export async function probeMirrorGit(opts: {
 
   for (const rel of opts.mounts) {
     const source = join(opts.root, rel);
-    const base = await baseBranch(source);
+    // Per repository, the remote's word first (N-9) — `probeRunGit`'s rule.
+    await radarFetch(source, await baseBranch(source), opts.branch, opts.fetch);
+    const ctx = await radarContextOf(source);
+    const base = ctx.base;
     const registry = await checkouts(source, opts.stateRoot);
     for (const entry of registry) {
       if (entry.managed && !entry.prunable) entry.disk = await treeDisk(entry.dir, { live: runLive });
       view.checkouts.push({ ...entry, repo: rel });
     }
     if (base && await refExists(source, opts.branch)) {
-      const changed = await changedSince(source, base, opts.branch);
+      const changed = await changedSince(source, base, await radarRef(source, opts.branch, ctx));
       view.files.push(...changed.files.map((file) => join(rel, file)));
       if (changed.truncated) view.filesTruncated = true;
     }
@@ -5819,18 +6848,20 @@ export async function probeMirrorGit(opts: {
     // two refs in unrelated object databases have no merge-base to measure.
     const live = new Set<string>();
     for (const entry of registry) {
-      if (entry.branch && !entry.prunable) live.add(entry.branch);
+      if (entry.branch && !entry.prunable) live.add(entry.branch === ctx.baseName && base ? base : entry.branch);
     }
     if (base) live.add(base);
     const participants = [...live].sort();
     for (let i = 0; i < participants.length; i += 1) {
       for (let j = i + 1; j < participants.length; j += 1) {
-        const pair = await radarPair(source, participants[i], participants[j]);
+        const pair = await radarPair(source, participants[i], participants[j], ctx);
         view.radar.push({
           ...pair,
           a: qualifiedRef(rel, pair.a),
           b: qualifiedRef(rel, pair.b),
           files: pair.files.map((file) => join(rel, file)),
+          ...(pair.own ? { own: { a: pair.own.a.map((file) => join(rel, file)), b: pair.own.b.map((file) => join(rel, file)) } } : {}),
+          ...(pair.base ? { base: qualifiedRef(rel, pair.base) } : {}),
         });
       }
     }
@@ -6083,9 +7114,84 @@ export type ExportCheckout = {
   head: string;
   /** The dependency directories borrowed from the working tree, repository-relative. */
   borrowed: string[];
+  /**
+   * The `node_modules` directories CLONED into the checkout rather than linked
+   * per entry (steady-console phase 19, #491) — each one whose repository's
+   * `package.json` declares a package of `REAL_DEPS_FOR`. Also in `borrowed`.
+   */
+  cloned?: string[];
+  /**
+   * Every repository the export checked out, and the commit each stands at
+   * (steady-console phase 19, #524) — keyed by its path relative to the
+   * exported repository: `''` the repository itself, `<rel>` a submodule a
+   * superproject export entered. Given for a SUPERPROJECT export only (one
+   * made with `opts.superproject`), its submodules entered or none. What
+   * `VerifyBaseline.heads` records.
+   */
+  heads?: Record<string, string>;
+  /** The submodules a superproject export LINKED to their working trees instead of checking out (#524). */
+  linked?: string[];
   /** Take it away again — the linked worktree's registration and the directory. */
   remove: () => Promise<void>;
 };
+
+/** A repository a superproject's export checks out inside it (steady-console phase 19, #524). */
+export type ExportMount = {
+  /** Its path in the superproject. */
+  rel: string;
+  /**
+   * A working tree of it — the mirror's mount, or the shared checkout's
+   * submodule: where `worktree add` runs, and whose dependencies are borrowed.
+   */
+  source: string;
+  /** The commit it is checked out at: the MOUNT's head, what a line reads in place — never the superproject's recorded gitlink. */
+  head: string;
+};
+
+/** Where an export stands and what it holds (steady-console phase 19) — see `exportCheckout`. */
+export type ExportOptions = {
+  /**
+   * The repository is a MIRROR's mount (#516): `outer` the mirror's root,
+   * `rel` the mount's path. Replaces `superprojectLayout`, which asks git — and
+   * `--show-superproject-working-tree` answers nothing for a mirror's worktree.
+   */
+  layout?: { outer: string; rel: string };
+  /**
+   * The repository is a SUPERPROJECT (#524), and these are the mounts the
+   * phase's lines enter (`linesEnter`): each is checked out inside the export
+   * at its own head; every other initialized submodule of the working tree is
+   * linked to its working tree. Absent, a superproject is refused as before.
+   */
+  superproject?: { mounts: readonly ExportMount[] };
+};
+
+/**
+ * The packages that make a repository's `node_modules` REAL in an export
+ * (steady-console phase 19, #491): a repository whose `package.json` declares
+ * one has its `node_modules` cloned into the export, copy-on-write where the
+ * filesystem can, instead of linked per entry. Next's Turbopack resolves
+ * `next/package.json` from its filesystem root and refuses a link that leaves
+ * it — `Could not find the Next.js package` in every export run of
+ * a frontend's `next build` and `next dev`. A clone costs every export
+ * seconds, and links serve every other bundler today, so this is the list to
+ * extend when another bundler is measured refusing them.
+ */
+export const REAL_DEPS_FOR: ReadonlySet<string> = new Set(['next']);
+
+/** The most one `node_modules` clone may take before the export falls back to links (#491). */
+export const EXPORT_DEPS_CLONE_MS = 300_000;
+
+/**
+ * The `cp` that clones a directory (#491): `cp -cR` on darwin (clonefile, APFS
+ * copy-on-write), `cp -R --reflink=auto` on linux (a reflink where the
+ * filesystem has them, else a copy), `cp -R` elsewhere. Symbolic links inside
+ * are copied as links, so a pnpm tree's relative links stay inside the clone.
+ */
+export function cloneArgv(from: string, to: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform === 'darwin') return ['-cR', from, to];
+  if (platform === 'linux') return ['-R', '--reflink=auto', from, to];
+  return ['-R', from, to];
+}
 
 /**
  * A clean checkout of the repository holding `repo`, at `head`, in a temporary
@@ -6106,32 +7212,45 @@ export type ExportCheckout = {
  * the working tree's — never a link to the directory itself, because `npm ci`
  * empties the directory it is handed, and through a link that would be the
  * working tree's — and a virtualenv is linked whole. The phase's own
- * `- **Setup:**` still runs in the checkout.
+ * `- **Setup:**` still runs in the checkout. Since steady-console phase 19
+ * (#491) the `node_modules` of a repository whose `package.json` declares a
+ * package of `REAL_DEPS_FOR` (Next) is CLONED instead (`cloneArgv`, through the
+ * console's bounded `shell`, at most `EXPORT_DEPS_CLONE_MS`): Turbopack refuses
+ * a link that leaves its root. A clone that fails falls back to the links,
+ * logged `verify.export-deps`. Never hardlinks — a build writing in place
+ * would change the working tree's files — and never a network install.
  *
- * Refused, with the reason, for a superproject (`.gitmodules`: a linked
- * worktree of one has EMPTY submodule directories, so a verification there
- * would read less than the commit) and when git cannot make one.
+ * A SUPERPROJECT (`.gitmodules`) is refused unless the caller says which of
+ * its submodules the lines enter (`opts.superproject`, steady-console phase
+ * 19, #524): a linked worktree of one has EMPTY submodule directories, so a
+ * verification there would read less than the commit. With them, each entered
+ * mount is checked out — a detached worktree at its own head — in its empty
+ * directory, every other initialized submodule of the working tree is linked
+ * to it, and each checked-out repository borrows its own dependencies.
  *
  * A repository that is itself a SUBMODULE — every repository a superproject
  * mirror mounts — is exported where it stands in its superproject's layout
  * (control-tower phase 106, #191): at `<base>/<its path>`, with every other
  * entry of the superproject's working tree along that path LINKED around it —
- * the sibling repositories, the root's own files — and never its `.git`.
- * ai-builder-v7's app-backend `verify:local` reads `../app-frontend`; in an
- * export holding app-backend alone it was red by construction. The links are
- * links, never copies, and the export alone is the commit: what a line reads
- * of a sibling it reads as it stands in the working tree, exactly as in place.
- * `remove` takes the links away one by one BEFORE anything is removed
- * recursively, so nothing ever walks into a linked repository.
+ * the sibling repositories, the root's own files — and never its `.git`. For
+ * a mirror's mount the layout is the MIRROR's (`opts.layout`, #516), so the
+ * export reads what the line reads in place, the mirror's own layout links
+ * included. The links are links, never copies, and the export alone is the
+ * commit. `remove` takes the links away one by one, then each submodule's
+ * worktree, then the repository's own, BEFORE anything is removed
+ * recursively, so nothing ever walks into a linked repository and no
+ * registration outlives the export.
  */
-export async function exportCheckout(repo: string, head: string): Promise<ExportCheckout | { refused: string }> {
+export async function exportCheckout(
+  repo: string, head: string, opts: ExportOptions = {},
+): Promise<ExportCheckout | { refused: string }> {
   const top = await git(repo, ['rev-parse', '--show-toplevel']);
   const root = top.ok ? top.stdout.trim() : '';
   if (!root) return { refused: 'not a git repository' };
-  if (existsSync(join(root, '.gitmodules'))) {
+  if (existsSync(join(root, '.gitmodules')) && !opts.superproject) {
     return { refused: 'the repository has submodules, and a clean checkout of it would hold none of their files' };
   }
-  const layout = await superprojectLayout(root);
+  const layout = opts.layout ?? await superprojectLayout(root);
   const base = await mkdtempAsync(join(tmpdir(), 'pc-verify-export-'));
   const dir = layout ? join(base, layout.rel) : join(base, 'tree');
   const env = {
@@ -6140,10 +7259,22 @@ export async function exportCheckout(repo: string, head: string): Promise<Export
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
   };
   const links: string[] = [];
+  /** Each submodule checked out inside the export, in the order it was placed. */
+  const inner: { source: string; dir: string }[] = [];
   const remove = async (): Promise<void> => {
     // The links first, each on its own and never recursively: a link to a
     // sibling repository is removed, never what it points at.
     for (const link of links.splice(0).reverse()) await rm(link, { force: true }).catch(() => {});
+    // Each submodule's worktree, deepest first, BEFORE the superproject's: its
+    // `worktree remove --force` would delete them as plain files and leave
+    // their registrations standing in their repositories.
+    for (const one of inner.splice(0).reverse()) {
+      const gone = await git(one.source, ['worktree', 'remove', '--force', one.dir]);
+      if (!gone.ok) {
+        await rm(one.dir, { recursive: true, force: true }).catch(() => {});
+        await git(one.source, ['worktree', 'prune']);
+      }
+    }
     const gone = await git(root, ['worktree', 'remove', '--force', dir]);
     await rm(base, { recursive: true, force: true });
     if (!gone.ok) await git(root, ['worktree', 'prune']);
@@ -6158,26 +7289,110 @@ export async function exportCheckout(repo: string, head: string): Promise<Export
     await remove();
     return { refused: firstLine(made.stderr) || `git could not check out ${head.slice(0, 12)}` };
   }
-  const borrowed: string[] = [];
-  try {
-    for (const rel of await dependencyDirs(root)) {
-      const from = join(root, rel);
-      const to = join(dir, rel);
-      if (existsSync(to)) continue;
-      await mkdir(dirname(to), { recursive: true });
-      if (basename(rel) === 'node_modules') {
-        await mkdir(to);
-        for (const entry of await readdir(from)) await symlink(join(from, entry), join(to, entry));
-      } else {
-        await symlink(from, to);
-      }
-      borrowed.push(rel);
+  const heads: Record<string, string> = { '': head };
+  const linked: string[] = [];
+  /** Every submodule path of the export: each repository borrows its own dependencies, never another's. */
+  let nested: string[] = [];
+  if (opts.superproject) {
+    const placed = await placeSubmodules({ root, dir, mounts: opts.superproject.mounts, env, inner, links, heads, linked });
+    if ('refused' in placed) {
+      await remove();
+      return placed;
     }
-  } catch {
-    // A dependency that could not be borrowed is installed by the phase's
-    // Setup, or its line says what it lacked; the checkout still stands.
+    nested = placed.paths;
   }
-  return { dir, head, borrowed, remove };
+  const borrowed: string[] = [];
+  const cloned: string[] = [];
+  const under = (rel: string): Set<string> => new Set(nested
+    .filter((path) => !rel || path.startsWith(`${rel}${sep}`))
+    .map((path) => (rel ? path.slice(rel.length + 1) : path)));
+  await borrowDependencies({ from: root, to: dir, prefix: '', skip: under(''), borrowed, cloned });
+  for (const mount of opts.superproject?.mounts ?? []) {
+    if (!heads[mount.rel]) continue;
+    await borrowDependencies({ from: mount.source, to: join(dir, mount.rel), prefix: mount.rel, skip: under(mount.rel), borrowed, cloned });
+  }
+  return {
+    dir, head, borrowed, remove, ...(opts.superproject ? { heads } : {}),
+    ...(cloned.length ? { cloned } : {}), ...(linked.length ? { linked } : {}),
+  };
+}
+
+/**
+ * The initialized submodules of a working tree, root-relative, parents first —
+ * `.gitmodules` read recursively the way `resolveMounts` expands a mounted
+ * superproject, never through a link (#516) and never past `MOUNT_DEPTH_CAP`.
+ */
+export async function initializedSubmodules(root: string): Promise<string[]> {
+  const out: string[] = [];
+  const queue = [''];
+  while (queue.length) {
+    const rel = queue.shift()!;
+    if (rel && rel.split(sep).length >= MOUNT_DEPTH_CAP) continue;
+    for (const sub of parseGitmodulesPaths(rel ? join(root, rel) : root)) {
+      const child = rel ? join(rel, sub) : sub;
+      if (await throughLink(root, child)) continue;
+      if (!existsSync(join(root, child, '.git'))) continue;
+      out.push(child);
+      queue.push(child);
+    }
+  }
+  return out;
+}
+
+/** Is `path` an empty directory, or nothing at all? */
+async function emptyOrAbsent(path: string): Promise<boolean> {
+  const stats = await lstat(path).catch(() => null);
+  if (!stats) return true;
+  return stats.isDirectory() && (await readdir(path)).length === 0;
+}
+
+/**
+ * Put a superproject export's submodules in place (#524): parents first, each
+ * entered mount checked out — a detached worktree at its own head — in the
+ * empty directory git left for it; every other initialized submodule linked to
+ * its working tree, and nothing under a linked one placed again (the link
+ * carries it). Never over anything. Refused, by name, when an entered mount
+ * cannot be checked out.
+ */
+async function placeSubmodules(args: {
+  root: string; dir: string; mounts: readonly ExportMount[]; env: NodeJS.ProcessEnv;
+  inner: { source: string; dir: string }[]; links: string[];
+  heads: Record<string, string>; linked: string[];
+}): Promise<{ paths: string[] } | { refused: string }> {
+  const { root, dir, mounts, env, inner, links, heads, linked } = args;
+  const entered = new Map(mounts.map((mount) => [mount.rel, mount]));
+  const paths = [...new Set([...await initializedSubmodules(root), ...entered.keys()])]
+    .sort((a, b) => a.split(sep).length - b.split(sep).length || a.localeCompare(b));
+  const linkedRels: string[] = [];
+  for (const rel of paths) {
+    if (linkedRels.some((one) => rel.startsWith(`${one}${sep}`))) continue;
+    const at = join(dir, rel);
+    const mount = entered.get(rel);
+    if (mount) {
+      if (!(await emptyOrAbsent(at))) {
+        return { refused: `\`${rel}\`: the superproject's checkout holds files where the submodule goes` };
+      }
+      await mkdir(dirname(at), { recursive: true });
+      const made = await git(mount.source, ['worktree', 'add', '--detach', at, mount.head], env);
+      if (!made.ok) {
+        return { refused: `\`${rel}\`: ${firstLine(made.stderr) || `git could not check out ${mount.head.slice(0, 12)}`}` };
+      }
+      inner.push({ source: mount.source, dir: at });
+      heads[rel] = mount.head;
+      continue;
+    }
+    // Not entered: what a line that does not enter it reads in place.
+    if (!(await emptyOrAbsent(at))) continue;
+    try {
+      if (existsSync(at)) await rmdir(at);
+      await mkdir(dirname(at), { recursive: true });
+      await symlink(join(root, rel), at);
+      links.push(at);
+      linkedRels.push(rel);
+      linked.push(rel);
+    } catch { /* left empty: a line that reads it is red in the export, as it is unprovided */ }
+  }
+  return { paths };
 }
 
 /**
@@ -6186,6 +7401,7 @@ export async function exportCheckout(repo: string, head: string): Promise<Export
  * nobody's submodule (control-tower phase 106, #191). Walked outward the way
  * the scripts' `pe_docs_root` walks, one `--show-superproject-working-tree` per
  * level, so a nested submodule stands in the whole layout, not the middle one.
+ * A mirror's mount answers nothing here — its layout is given (`opts.layout`).
  */
 async function superprojectLayout(root: string): Promise<{ outer: string; rel: string } | null> {
   let outer = '';
@@ -6207,9 +7423,10 @@ async function superprojectLayout(root: string): Promise<{ outer: string; rel: s
  * Link the superproject's layout around a repository's export: at each level of
  * `rel`, every entry of the superproject's working tree except the next step of
  * the path — the sibling repositories, the root's own files — is linked into
- * `base` at the same place. Never the superproject's `.git`. Every link made is
- * pushed onto `links` as it is made, so `remove` can take each away before it
- * removes anything recursively — even after a failure halfway.
+ * `base` at the same place. Never the superproject's `.git`, never a mirror's
+ * manifest. Every link made is pushed onto `links` as it is made, so `remove`
+ * can take each away before it removes anything recursively — even after a
+ * failure halfway.
  */
 async function overlaySiblings(outer: string, rel: string, base: string, links: string[]): Promise<void> {
   let from = outer;
@@ -6217,7 +7434,7 @@ async function overlaySiblings(outer: string, rel: string, base: string, links: 
   for (const step of rel.split(sep).filter(Boolean)) {
     await mkdir(to, { recursive: true });
     for (const entry of await readdir(from)) {
-      if (entry === step || entry === '.git') continue;
+      if (entry === step || entry === '.git' || entry === MIRROR_MANIFEST) continue;
       const link = join(to, entry);
       await symlink(join(from, entry), link);
       links.push(link);
@@ -6227,8 +7444,70 @@ async function overlaySiblings(outer: string, rel: string, base: string, links: 
   }
 }
 
-/** The working tree's dependency directories, repository-relative — never one inside another. */
-async function dependencyDirs(root: string): Promise<string[]> {
+/** Does the `package.json` in `dir` declare a package of `REAL_DEPS_FOR`? Its name, or null. */
+function realDepsOf(dir: string): string | null {
+  try {
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+    for (const key of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+      const map = manifest[key];
+      if (!map || typeof map !== 'object') continue;
+      for (const name of REAL_DEPS_FOR) if (Object.hasOwn(map, name)) return name;
+    }
+  } catch { /* none here, or unreadable */ }
+  return null;
+}
+
+/**
+ * Borrow one repository's dependency directories into its checkout: a
+ * `node_modules` as a directory of per-entry links — cloned instead for a
+ * repository that declares a package of `REAL_DEPS_FOR` (#491), and back to the
+ * links when the clone fails — a virtualenv linked whole. Never over anything,
+ * never into another repository's path (`skip`).
+ */
+async function borrowDependencies(args: {
+  from: string; to: string; prefix: string; skip: ReadonlySet<string>; borrowed: string[]; cloned: string[];
+}): Promise<void> {
+  const { from, to, prefix, skip, borrowed, cloned } = args;
+  try {
+    for (const rel of await dependencyDirs(from, skip)) {
+      const source = join(from, rel);
+      const target = join(to, rel);
+      if (existsSync(target)) continue;
+      await mkdir(dirname(target), { recursive: true });
+      const shown = prefix ? join(prefix, rel) : rel;
+      if (basename(rel) === 'node_modules') {
+        const needs = realDepsOf(dirname(source));
+        if (needs) {
+          const copy = await shell('cp', cloneArgv(source, target), {
+            channel: 'shell', intent: 'export-deps', timeout: EXPORT_DEPS_CLONE_MS, expectFailure: true,
+          });
+          if (copy.ok) {
+            borrowed.push(shown);
+            cloned.push(shown);
+            continue;
+          }
+          log.warn('verify.export-deps', {
+            dir: shown, from: source, needs, platform: process.platform, code: copy.code, timedOut: copy.timedOut,
+            detail: (copy.stderr.trim() || copy.error?.message || '').slice(0, 300),
+            fallback: 'links',
+          });
+          await rm(target, { recursive: true, force: true }).catch(() => {});
+        }
+        await mkdir(target);
+        for (const entry of await readdir(source)) await symlink(join(source, entry), join(target, entry));
+      } else {
+        await symlink(source, target);
+      }
+      borrowed.push(shown);
+    }
+  } catch {
+    // A dependency that could not be borrowed is installed by the phase's
+    // Setup, or its line says what it lacked; the checkout still stands.
+  }
+}
+
+/** The working tree's dependency directories, repository-relative — never one inside another, never under `skip`. */
+async function dependencyDirs(root: string, skip: ReadonlySet<string> = new Set()): Promise<string[]> {
   const out: string[] = [];
   let seen = 0;
   const walk = async (rel: string, depth: number): Promise<void> => {
@@ -6239,6 +7518,7 @@ async function dependencyDirs(root: string): Promise<string[]> {
       if (!entry.isDirectory() || entry.name === '.git') continue;
       seen += 1;
       const path = rel ? join(rel, entry.name) : entry.name;
+      if (skip.has(path)) continue;
       if (BORROWED_DEPS.has(entry.name)) { out.push(path); continue; }
       if (entry.name.startsWith('.')) continue;
       await walk(path, depth + 1);

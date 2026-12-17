@@ -144,7 +144,7 @@ test('WR-3: one rule puts the wall read now in a situation\'s first line — `/a
   assert.equal(withWallWhy(null, wallReading(record, reset)), null);
 });
 
-test('WR-3: GET /api/runs re-derives a wall situation\'s first line at every read — the stored text is never what a reader sees', async () => {
+test('WR-3: GET /api/runs?view=full re-derives a wall situation\'s first line at every read — the stored text is never what a reader sees', async () => {
   const state = newRun({ slug: 'demo', root: '/nowhere' });
   state.status = 'running';
   const past = new Date(Date.now() - 2 * 60 * MIN).toISOString();
@@ -157,7 +157,8 @@ test('WR-3: GET /api/runs re-derives a wall situation\'s first line at every rea
   const out = { status: 0, body: null as any };
   const req = { method: 'GET', headers: { 'x-phase-console': '1' }, on() { return this; }, [Symbol.asyncIterator]: async function* () { /* none */ } };
   const res = { req, writeHead(status: number) { out.status = status; return this; }, end(chunk: unknown) { out.body = JSON.parse(String(chunk)); }, on() { return this; } };
-  await handleApi({ service } as never, req as never, res as never, new URL('http://127.0.0.1/api/runs'));
+  // The wall's sentence is a whole-record reading: one plan's, since steady-console phase 7 (N-15).
+  await handleApi({ service } as never, req as never, res as never, new URL('http://127.0.0.1/api/runs?view=full&slug=demo'));
   assert.equal(out.status, 200, JSON.stringify(out.body).slice(0, 300));
   const why = out.body[0].phases['19'].situation.why as string[];
   assert.match(why[0], /reset at .*Z — waiting for demo P20 \(grant\)/, 'the live sentence');

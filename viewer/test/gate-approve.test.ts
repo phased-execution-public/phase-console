@@ -124,6 +124,55 @@ test('approving a manual gate flips the live verdict to clear, revoking restores
   assert.equal(revoked.gate?.kind, 'manual');
 });
 
+/* ------------------------------------------------------------------ *
+ * N-52 (steady-console phase 22): the console commits what it writes.
+ * zarekar.com's P3–P11 sessions met `gate-status.md` and `landing.md`
+ * untracked in the handoff folder and read them, six handoffs running, as
+ * "another session's". A Gate press and a landing record now each start one
+ * `phase-lock.sh mirror-file` commit of that file ALONE.
+ * ------------------------------------------------------------------ */
+
+test('N-52: after a console Gate press and a landing record, git status of the docs root lists neither file — each committed alone, a stranger\'s staged file left staged', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  const { runWrite, mirrorsSettled } = await import('../server/writes.ts') as typeof import('../server/writes.ts') & { mirrorsSettled?: () => Promise<void> };
+  assert.equal(typeof mirrorsSettled, 'function', 'writes.ts exports mirrorsSettled (N-52)');
+  const lib = library('kept');
+  t.after(lib.cleanup);
+  const git = (...args: string[]): string => String(execFileSync('git', args, {
+    cwd: lib.root, encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C', GIT_AUTHOR_NAME: 'p22', GIT_AUTHOR_EMAIL: 'p22@example.invalid', GIT_COMMITTER_NAME: 'p22', GIT_COMMITTER_EMAIL: 'p22@example.invalid' },
+  })).trim();
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.email', 'p22@example.invalid');
+  git('config', 'user.name', 'p22');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'init');
+  writeFileSync(join(lib.root, 'notes.md'), 'a person is mid-commit\n');
+  git('add', 'notes.md');
+  const svc = service(t, lib.root);
+
+  const approved = await svc.approveGate('kept', 1, { approve: true, by: 'operator', note: 'keys minted', door: 'local' });
+  assert.equal(approved.ok, true, approved.detail);
+  await mirrorsSettled!();
+  // The approval's note rides with its row (steady-console phase 26, #568): the
+  // note's own file is committed beside gate-status.md, and nothing else is.
+  assert.equal(git('show', '--name-only', '--format=', 'HEAD'),
+    'docs/handoffs/kept/gate-notes/phase-01.md\ndocs/handoffs/kept/gate-status.md', 'the gate file and its note, committed alone');
+  assert.match(git('log', '-1', '--format=%s'), /^phase-console: gate-status\.md \(kept\)/);
+
+  const landed = await runWrite(
+    planWrite({ action: 'landing-record', slug: 'kept', phase: 3, state: 'landed', sha: 'abc1234', by: 'console' }, { root: lib.root }),
+    { scriptsDir: SCRIPTS, root: lib.root },
+  );
+  assert.equal(landed.ok, true, landed.stderr);
+  await mirrorsSettled!();
+  assert.equal(git('show', '--name-only', '--format=', 'HEAD'), 'docs/handoffs/kept/landing.md', 'the ledger, committed alone');
+
+  const porcelain = git('status', '--porcelain');
+  assert.ok(!/gate-status\.md|gate-notes|landing\.md/.test(porcelain), `neither file is left for a session to find: ${porcelain}`);
+  assert.match(porcelain, /^A {2}notes\.md$/m, 'a file somebody else staged stays staged');
+});
+
 test('an ai gate is approvable too — both categories share the one door', async (t) => {
   const lib = library('aigate');
   t.after(lib.cleanup);

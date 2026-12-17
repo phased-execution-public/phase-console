@@ -34,24 +34,26 @@ const REPO = fileURLToPath(new URL('../../', import.meta.url));
 const SCRIPTS = join(REPO, 'scripts');
 
 /** The `PE_API` the digests below were recorded at. */
-const RECORDED_API = 3;
+const RECORDED_API = 4;
 
-/** The `PE_API` the last release shipped (8.0.0). A release that ships a higher one moves this. */
-const RELEASED_API = 2;
+/** The `PE_API` the last release shipped (9.0.0). A release that ships a higher one moves this. */
+const RELEASED_API = 3;
 
 /** Each script's interface digest over the FREE view (every `!pro:` region dropped). */
 const RECORDED_FREE: Record<string, string> = {
-  'amend-plan.sh': '46e04f011c07',
-  'close-plan.sh': 'b02f22ffc181',
+  'amend-plan.sh': 'af6e29f1c327',
+  'close-plan.sh': '19ff0646f34b',
   'cmd-ref.sh': '0d47fe7cac7c',
   'decisions.sh': '16935e79d4ff',
-  'gate-approve.sh': '5c94755a8ce5',
+  'gate-approve.sh': 'b3135c7d8622',
+  'guard-hook.sh': '0d47fe7cac7c',
   'handoff-status.sh': '0d47fe7cac7c',
   'instance.sh': '0d47fe7cac7c',
   'new-handoff.sh': 'f0c0d4028de1',
-  'new-plan.sh': '0d47fe7cac7c',
+  'new-plan.sh': '242684530935',
   'next-phase-prompt.sh': '92d6e303d3fe',
-  'phase-graph.sh': '4b841e57d891',
+  'phase-graph.sh': '8489e6204a52',
+  'phase-job.sh': '9a1a1f7aa77a',
   'phase-landing.sh': '792a29963c22',
   'phase-lane.sh': '1d0013638c8f',
   'phase-lock.sh': '8a9a32d73c76',
@@ -62,8 +64,7 @@ const RECORDED_FREE: Record<string, string> = {
   'repair-artefacts.sh': '22b33b6a2b7d',
   'scope.sh': '0d47fe7cac7c',
   'session-hook.sh': '0d47fe7cac7c',
-  'guard-hook.sh': '0d47fe7cac7c',
-  'validate.sh': '0d47fe7cac7c',
+  'validate.sh': '8e4fac0c878c',
   'wait-budget.sh': '4ac159e24bd3',
 };
 
@@ -155,10 +156,10 @@ const proOnly = (script: string): boolean => {
   return proPaths.includes(`scripts/${script}`);
 };
 
-test('scripts/skill-api.env speaks interface 3 and still works with a half at 2', () => {
+test('scripts/skill-api.env speaks interface 4 and still works with a half at 2', () => {
   const stamp = readSkillApi(SCRIPTS);
   assert.ok(stamp, 'scripts/skill-api.env ships and reads as numbers');
-  assert.deepEqual([stamp.api, stamp.min], [3, 2]);
+  assert.deepEqual([stamp.api, stamp.min], [4, 2]);
 });
 
 test('every session-facing script\'s interface is the one recorded at this PE_API', () => {

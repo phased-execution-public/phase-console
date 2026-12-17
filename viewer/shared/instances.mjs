@@ -3,7 +3,7 @@
  *
  * This file replaces `viewer/shared/instances.mjs` when
  * `scripts/build-free-tree.mjs` materializes the public repository. It is not
- * a smaller module: it exports the SAME 65 names, with the same signatures and
+ * a smaller module: it exports the SAME 68 names, with the same signatures and
  * the same return shapes, because eleven other modules import from here and a
  * missing export is a crash at load rather than a feature that is absent.
  * `viewer/test/free-tree-shape.test.ts` diffs the two export sets and fails on
@@ -55,6 +55,7 @@ import { homedir, totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import { HEARTBEAT_STALE_MS } from './fleet-model.js';
+import { CAPABILITY_FLAG_NAMES } from './capability-model.js';
 
 /** The port a single-console machine has always used. The default keeps it. */
 export const DEFAULT_PORT = 4123;
@@ -557,6 +558,69 @@ export function nodeArgsFor(profile, opts = {}) {
 /** Where a heap snapshot lands for this instance. */
 export function diagnosticDir(id, isDefault, env = process.env) {
   return join(instanceStateDir(id, isDefault, env), 'diag');
+}
+
+/* ------------------------------------------------------------------ *
+ * The flags a console runs with, as a restart hands them back
+ * (steady-console phase 12, N-46) — the identity half, verbatim
+ * ------------------------------------------------------------------ */
+
+/**
+ * The console parser's flags that take a value — `server/config.ts`'s argv loop,
+ * which `cli-verb-flags.test.ts` holds this list and `CONSOLE_SWITCHES` to.
+ * @type {readonly string[]}
+ */
+export const CONSOLE_VALUE_ARGS = Object.freeze([
+  '--root',
+  '-r',
+  '--port',
+  '-p',
+  '--instance',
+  '--host',
+  '--remote',
+  '--remote-user',
+  '--scripts',
+  '--max-sessions',
+  '--default-skills',
+  '--log-level',
+  '--debug',
+  '--log-file',
+]);
+
+/** …and the ones that take none: the capability flags among them, each edition's own. @type {readonly string[]} */
+export const CONSOLE_SWITCHES = Object.freeze([
+  '--open',
+  '--no-open',
+  '--no-converge',
+  '--no-log-file',
+  ...CAPABILITY_FLAG_NAMES,
+]);
+
+/** What a start works out for itself — the project, its port, a browser, the instance — and so is never replayed. */
+const DERIVED_ARGS = new Set(['--root', '-r', '--port', '-p', '--open', '--no-open', '--instance']);
+
+/**
+ * The words of a console's command line that a restart must hand back to it:
+ * every flag the parser takes, a value kept with its flag, less what a start
+ * derives (`DERIVED_ARGS`). A word the parser never took changed nothing, so it
+ * is not replayed.
+ * @param {readonly unknown[] | null | undefined} argv
+ * @returns {string[]}
+ */
+export function replayableArgs(argv) {
+  const words = Array.isArray(argv) ? argv : [];
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (typeof word !== 'string') continue;
+    if (CONSOLE_VALUE_ARGS.includes(word)) {
+      const value = words[++i];
+      if (typeof value === 'string' && !DERIVED_ARGS.has(word)) out.push(word, value);
+    } else if (CONSOLE_SWITCHES.includes(word) && !DERIVED_ARGS.has(word)) {
+      out.push(word);
+    }
+  }
+  return out;
 }
 
 /**

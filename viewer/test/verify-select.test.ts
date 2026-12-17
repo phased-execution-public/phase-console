@@ -24,6 +24,7 @@ import {
 import { appendLedger, readLedger, resolveVerifyLimit, reusableRun, type LedgerRow } from '../server/runner/verify-ledger.ts';
 import { parsePlan, verificationTierFor } from '../server/parse/plan.ts';
 import { repo as gitRepo } from './fixtures/repo.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
@@ -129,7 +130,7 @@ test('VS-5: the heavy lines this plan writes are the ones the table selects', ()
 
 test('VS-DRIFT: the TS reader reads verify-select.env exactly as bash sources it', () => {
   const file = selectTableFile(ROOT);
-  const bash = spawnSync('bash', ['-c', `. '${file}'; printf '%s\\n--\\n%s\\n--\\n%s' "$VERIFY_SELECT_SAMPLE" "$VERIFY_SELECT_INVARIANTS" "$VERIFY_SELECT_ROWS"`], { encoding: 'utf8' });
+  const bash = spawnSync(vettedBash(), ['-c', `. '${file}'; printf '%s\\n--\\n%s\\n--\\n%s' "$VERIFY_SELECT_SAMPLE" "$VERIFY_SELECT_INVARIANTS" "$VERIFY_SELECT_ROWS"`], { encoding: 'utf8' });
   assert.equal(bash.status, 0, bash.stderr);
   const [sample, invariants, rows] = bash.stdout.split('\n--\n');
   const table = parseSelectTable(readFileSync(file, 'utf8'));
@@ -147,7 +148,7 @@ test('VS-TIER: --verification-tier and verificationTierFor answer alike over the
   copyFileSync(fixture, join(docs, 'docs', 'plans', 'verification-tier.md'));
   for (const phase of [undefined, 1, 2, 3, 4]) {
     const args = [join(ROOT, 'scripts', 'phase-graph.sh'), 'verification-tier', '--verification-tier', ...(phase ? [String(phase)] : [])];
-    const out = spawnSync('bash', args, { encoding: 'utf8', env: { ...process.env, DOCS_ROOT: docs } });
+    const out = spawnSync(vettedBash(), args, { encoding: 'utf8', env: { ...process.env, DOCS_ROOT: docs } });
     const js = verificationTierFor(plan, phase);
     assert.equal(out.stdout.trim(), js ? `${js.tier}\t${js.source}` : '', `phase ${phase}`);
   }

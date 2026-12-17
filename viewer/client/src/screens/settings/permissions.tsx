@@ -6,6 +6,7 @@
  *
  * ```
  * Grants                          every grant a person gave, what it changed, revoke
+ * Delegations                     who may approve which plan's manual gates, until when, revoke (phase 26)
  * Owner keys                      the passkeys that tell the owner's press from any other door's
  * What a session may run unasked  the deny wall, the ask list, the allow list, and a rule builder
  * ```
@@ -16,6 +17,7 @@
  */
 
 import { useConsoleState } from '@/data/console';
+import { DelegationsGroup } from './delegations';
 import { GrantsGroup } from './grants';
 import { OwnerKeysGroup } from './owner-keys';
 import { RulesGroup } from './rules';
@@ -25,6 +27,7 @@ export function PermissionSettingsSection() {
   return (
     <div className="flex min-w-0 flex-col gap-8" data-testid="permissions-settings">
       <GrantsGroup />
+      <DelegationsGroup allowWrites={state?.allowWrites === true} />
       <OwnerKeysGroup />
       <RulesGroup allowWrites={state?.allowWrites === true} />
     </div>

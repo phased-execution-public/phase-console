@@ -71,6 +71,31 @@ EOF
   done
   run pg --explain F51
   assert_contains "${lines[0]}" "F51 path-no-dir (advisory)"
+  run pg --explain F53
+  [ "$status" -eq 0 ]
+  assert_contains "${lines[0]}" "F53 repos-root-path (advisory)"
+  # steady-console phase 23, #511.
+  run pg --explain F54
+  [ "$status" -eq 0 ]
+  assert_contains "${lines[0]}" "F54 errand-due-missing (advisory)"
+  assert_contains "$output" 'due: phase:<slug>/N'
+  # steady-console phase 31, #529 and #527.
+  run pg --explain F55
+  [ "$status" -eq 0 ]
+  assert_contains "${lines[0]}" "F55 yarn-cwd-global (advisory)"
+  assert_contains "$output" 'yarn@2'
+  run pg --explain F56
+  [ "$status" -eq 0 ]
+  assert_contains "${lines[0]}" "F56 shared-phase-too-wide (advisory)"
+  assert_contains "$output" 'WIDE_PHASE_REPOS_MAX'
+  run pg --explain F57
+  [ "$status" -eq 0 ]
+  assert_contains "${lines[0]}" "F57 amended-orphan (advisory)"
+  assert_contains "$output" '--blocks'
+  run pg --explain F58
+  [ "$status" -eq 0 ]
+  assert_contains "${lines[0]}" "F58 mirror-in-build-phase (advisory)"
+  assert_contains "$output" 'verify:local'
 }
 
 @test "--explain: an unknown code is refused, naming the codes there are" {
@@ -95,4 +120,10 @@ EOF
   [ -z "$(awk '/^F[0-9]+ / { print $1 }' "$PE_SCRIPTS/lints.env" | sort | uniq -d)" ]
   # every record says gate or advisory
   [ -z "$(awk '/^F[0-9]+ / && $3 != "gate" && $3 != "advisory"' "$PE_SCRIPTS/lints.env")" ]
+}
+
+@test "--help: phase-job.sh answers it with no plan and names every flag" {
+  run "$SYS_BASH" "$PE_SCRIPTS/phase-job.sh" --help
+  [ "$status" -eq 0 ]
+  for flag in run --heavy --sentinel --log --help; do assert_contains "$output" "$flag"; done
 }

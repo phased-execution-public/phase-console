@@ -25,7 +25,7 @@ import { RESUME_AT_BOOT_MODES } from './automation-model.js';
 import { ISSUE_MODES } from './issue-modes.js';
 import { CONFLICT_POLICIES, LAND_POLICIES } from './landing-model.js';
 import { MESSAGING_WORDS } from './message-model.js';
-import { SCHEDULING_POLICIES } from './orchestration-model.js';
+import { CAPACITY_PAUSES, SCHEDULING_POLICIES } from './orchestration-model.js';
 import { GIT_MODES, MCP_POLICIES, REVIEWER_POLICIES } from './run-lifecycle.js';
 import { EFFORT_LEVELS } from './run-settings.js';
 import {
@@ -175,6 +175,11 @@ export const PREF_META = Object.freeze({
     'list',
     'Repositories outside this console the Issues desk also reads, each as owner/name.',
   ),
+  hiddenPlans: row(
+    'essentials',
+    'list',
+    'The plans this console leaves out of its lists, each by slug — a display choice of this console, never a change to the plan.',
+  ),
   theme: word(THEMES, 'appearance', 'The colour scheme: follow the device, or always light or always dark.'),
   density: word(DENSITIES, 'appearance', 'How much room a row takes.'),
   palette: word(
@@ -311,6 +316,15 @@ export const PREF_META = Object.freeze({
       cli: `${QUEUE_POLICY} --load-factor <n>`,
     },
   ),
+  capacityPause: word(
+    CAPACITY_PAUSES,
+    'automation',
+    "What the supervisor does about load this console did not make: suggest holding (once an episode), or never. The load guard on this console's own work is not affected.",
+    {
+      writable: false,
+      cli: `${QUEUE_POLICY} --capacity-pause <word>`,
+    },
+  ),
   usageForecastLeadHours: number(
     'hours',
     'How long before an account is projected to run out the console warns.',
@@ -330,6 +344,14 @@ export const PREF_META = Object.freeze({
   ),
   allowUnverifiedPhases: toggle('Let a phase whose plan states no verification pass on its handoff alone.'),
   ladderExtendOnProgress: toggle('Grant one more repair attempt when the last one landed commits.'),
+  ciVerdicts: toggle(
+    "Let a check the plan marks “# ci:” take CI's verdict on the phase's exact head commit.",
+  ),
+  ciRouter: row(
+    'automation',
+    'string',
+    "A read-only command that decides, per marked check, whether CI's verdict is taken (exit 0).",
+  ),
   resumeAtBoot: word(
     RESUME_AT_BOOT_MODES,
     'automation',

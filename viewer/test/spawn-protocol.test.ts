@@ -1420,10 +1420,12 @@ test('a denial the CLI announced is ONE event with its reason — the result\'s 
     });
     const denied = events.filter((event) => event.kind === 'permission-denied') as DeniedEvent[];
     assert.equal(denied.length, 1, 'one denial, one event');
-    assert.deepEqual(denied[0], {
+    const { at, ...announced } = denied[0]!;
+    assert.deepEqual(announced, {
       kind: 'permission-denied', tool: 'Bash', toolUseId: 'toolu_deny', target: 'touch spike-s2-marker.txt',
       reason: 'spike listener: deny', reasonType: 'hook', source: 'stream',
     });
+    assert.ok(Number.isFinite(Date.parse(String(at))), 'the announcement carries its own time (N-33)');
     const refused = events.filter((event) => event.kind === 'tool-result' && event.refused) as ToolResultEvent[];
     assert.equal(refused.length, 1, 'the words the session read are marked as a refusal');
     assert.equal(refused[0].tool, 'Bash');

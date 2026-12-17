@@ -79,14 +79,20 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  accessSync, constants as fsConstants, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, statSync, unlinkSync,
+  accessSync, constants as fsConstants, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  realpathSync, statSync, unlinkSync, type Dirent,
 } from 'node:fs';
-import { constants as osConstants, tmpdir } from 'node:os';
+import { request as httpRequest } from 'node:http';
+import { homedir, constants as osConstants, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { VIEWER_DIR } from '../config.ts';
 import { log } from '../log.ts';
-import { groupMembers } from '../pid.ts';
+import { shell } from '../shell.ts';
+import { vettedBash, withVettedShell } from '../vetted-bash.ts';
+import { groupMembers, listeners, processTable, type ProcessRow } from '../pid.ts';
+import { descendantsOf } from './reap.ts';
+import { holderOf, noteSurvivor, portHeldWords, portsInUse, type PortHolder } from './ports.ts';
 // `signals.ts` and not a local kill: verification children are the one
 // child-spawning path in `server/` the ladder did not cover, and the ladder is
 // the ONLY place that signals a process (test/invariants.test.ts greps for it).
@@ -94,7 +100,7 @@ import { groupMembers } from '../pid.ts';
 // uses, and importing the constant from `runner-core.ts` would be a cycle
 // (it imports this file).
 import { killLadder, type LadderEnding } from './signals.ts';
-import type { VerifyNotRun, VerifyRun, VerifySkip, VerifySummary } from './state.ts';
+import type { VerifyNotRun, VerifyRun, VerifySkip, VerifySummary, VerifySurvivor } from './state.ts';
 import { PHASE_TIER_ENV, type VerifySelection, type VerifyUnselected } from './verify-select.ts';
 
 /**
@@ -1347,7 +1353,7 @@ function quoteJoin(tokens: string[]): string {
     .join(' ');
 }
 
-function condense(text: string): string {
+export function condense(text: string): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, 240);
 }
 
@@ -1387,13 +1393,26 @@ export const FAILURE_CAP = 200;
  * The failing tests a test runner's output names, each once, in order
  * (control-tower phase 83, #103) — what a verification baseline is compared by.
  *
- * Three shapes, the ones this codebase's §Verification lines print: node's
- * `spec` reporter (`✖ name (1.2ms)` — node 24 prints it even into a pipe, and
- * repeats every failure under `✖ failing tests:`), TAP from `node --test
- * --test-reporter=tap` (`not ok 3 - name`, indented when nested), and TAP from
- * bats (`not ok 3 name`). A `# TODO` failure is not a failure. Output that
- * names no test — a crash, a compiler error — answers nothing, and the caller
- * compares the whole command instead.
+ * The shapes the runners print (steady-console phase 17, #566 — pytest, vitest,
+ * jest and Playwright joined node and bats, each recorded from a real run under
+ * `test/fixtures/verify-outputs/`):
+ *  - node's `spec` reporter: `✖ name (1.2ms)` — node 24 prints it even into a
+ *    pipe, and repeats every failure under `✖ failing tests:`;
+ *  - TAP from `node --test --test-reporter=tap` (`not ok 3 - name`, indented
+ *    when nested) and from bats (`not ok 3 name`); a `# TODO` is no failure;
+ *  - pytest's short summary: `FAILED tests/x.py::test_y - AssertionError…` and
+ *    `ERROR tests/x.py::test_z - …` — the id is the node id, the text before
+ *    the first ` - ` outside its parameter brackets (`test_y[eu-west - 1]`);
+ *  - vitest's failure headers: `FAIL  cart.test.ts > cart > adds two items`,
+ *    and a file that failed to load, `FAIL  broken.test.ts [ broken.test.ts ]`;
+ *  - jest's `● invoice › rounds the tax`, one per failing test — and a suite
+ *    that failed to run is named by the `FAIL ./broken.test.js` line before it;
+ *  - Playwright's summary, the entries under `N failed` (and `N interrupted`):
+ *    `[chromium] › tests/x.spec.ts:2:5 › shows the total ───`, named without
+ *    its `:line:col` (an edit above the test moves it), never a `flaky` one.
+ * Every id is read with its colour codes stripped and carries no duration, so
+ * two runs of one failure give one id. Output that names no test — a crash, a
+ * compiler error — answers nothing, and the caller compares the whole red.
  */
 export function failureIds(output: string): string[] {
   const scanner = new FailureScanner();
@@ -1401,13 +1420,50 @@ export function failureIds(output: string): string[] {
   return scanner.end();
 }
 
+/** A terminal colour or cursor sequence — what a runner prints into a pipe when `FORCE_COLOR` is set. */
+const ANSI_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+/** Text with its terminal colour and cursor codes removed. */
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_SEQUENCE, '');
+}
+
+/** The longest id a failure is recorded under — a parameter list can be long. */
+const FAILURE_ID_MAX = 300;
+
 const SPEC_FAILURE = /^\s*✖ (.+?) \(\d+(?:\.\d+)?m?s\)\s*$/;
 const TAP_FAILURE = /^\s*not ok \d+(?: -)? (.+?)\s*$/;
+const PYTEST_SUMMARY = /^(?:FAILED|ERROR) (\S.*)$/;
+/** A pytest node id: a test file, or one of its items. */
+const PYTEST_NODE = /\.py(?:$|::)|::/;
+const VITEST_FAIL = /^\s*FAIL\s+(\S.*?\s>\s.+?)\s*$/;
+const VITEST_FILE_FAIL = /^\s*FAIL\s+(\S+)\s+\[\s*\S+\s*\]\s*$/;
+const JEST_FILE = /^\s*FAIL\s+(\S+?)(?:\s+\(\d+(?:\.\d+)?\s*m?s\))?\s*$/;
+const JEST_FAILURE = /^\s*● (.+?)\s*$/;
+const JEST_SUITE_FAILED = 'Test suite failed to run';
+const PLAYWRIGHT_COUNT = /^\s*\d+ (failed|flaky|passed|skipped|did not run|interrupted)\b/;
+const PLAYWRIGHT_ENTRY = /^\s*((?:\[[^\]]+\] › )?\S+?:\d+:\d+ › .+?)\s*─*\s*$/;
+
+/** pytest's node id: the summary line's text before its first ` - ` outside brackets. */
+function pytestNodeId(rest: string): string {
+  let depth = 0;
+  for (let i = 0; i < rest.length; i += 1) {
+    const char = rest[i];
+    if (char === '[') depth += 1;
+    else if (char === ']') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && rest.startsWith(' - ', i)) return rest.slice(0, i);
+  }
+  return rest;
+}
 
 /** `failureIds` over a stream — one command's output arrives in chunks that split lines anywhere. */
 export class FailureScanner {
   private partial = '';
   private readonly seen = new Set<string>();
+  /** Inside Playwright's summary: under `N failed` (`fail`), or under a count that is not a failure. */
+  private playwright: 'fail' | 'other' | null = null;
+  /** The file jest's last `FAIL` line named — what a suite that failed to run is called by. */
+  private jestFile: string | null = null;
 
   push(chunk: string): void {
     const text = this.partial + chunk;
@@ -1422,15 +1478,48 @@ export class FailureScanner {
     return [...this.seen];
   }
 
+  private add(id: string): void {
+    const clean = id.replace(/\s+/g, ' ').trim().slice(0, FAILURE_ID_MAX);
+    if (clean) this.seen.add(clean);
+  }
+
   private line(raw: string): void {
     if (this.seen.size >= FAILURE_CAP) return;
-    const line = raw.replace(/\r$/, '');
+    const line = stripAnsi(raw.replace(/\r$/, ''));
     const spec = SPEC_FAILURE.exec(line);
-    if (spec) { this.seen.add(spec[1]); return; }
+    if (spec) { this.add(spec[1]); return; }
     const tap = TAP_FAILURE.exec(line);
-    if (!tap) return;
-    if (/\s#\s*(?:TODO|SKIP)\b/i.test(tap[1])) return;
-    this.seen.add(tap[1].replace(/\s+#\s.*$/, ''));
+    if (tap) {
+      if (!/\s#\s*(?:TODO|SKIP)\b/i.test(tap[1])) this.add(tap[1].replace(/\s+#\s.*$/, ''));
+      return;
+    }
+    const pytest = PYTEST_SUMMARY.exec(line);
+    if (pytest) {
+      const id = pytestNodeId(pytest[1]).trim();
+      if (PYTEST_NODE.test(id)) this.add(id);
+      return;
+    }
+    const vitest = VITEST_FAIL.exec(line) ?? VITEST_FILE_FAIL.exec(line);
+    if (vitest) { this.add(vitest[1]); return; }
+    const jestFile = JEST_FILE.exec(line);
+    if (jestFile) { this.jestFile = jestFile[1].replace(/^\.\//, ''); return; }
+    const jest = JEST_FAILURE.exec(line);
+    if (jest) {
+      const name = jest[1];
+      if (name === JEST_SUITE_FAILED) { this.add(this.jestFile ? `${this.jestFile} › ${name}` : name); return; }
+      if (name !== 'Console' && !name.endsWith(':')) this.add(name);
+      return;
+    }
+    const count = PLAYWRIGHT_COUNT.exec(line);
+    if (count) {
+      this.playwright = count[1] === 'failed' || count[1] === 'interrupted' ? 'fail' : 'other';
+      return;
+    }
+    if (this.playwright) {
+      const entry = PLAYWRIGHT_ENTRY.exec(line);
+      if (!entry) { if (line.trim()) this.playwright = null; return; }
+      if (this.playwright === 'fail') this.add(entry[1].replace(/:\d+:\d+ › /, ' › '));
+    }
   }
 }
 
@@ -1457,6 +1546,31 @@ export type VerificationVerdict = {
 };
 
 /**
+ * Is `row` a retry its clock cut after a red (#688)? A cut proves only
+ * "longer than the limit": it neither confirms nor clears the red before it,
+ * so that red stays the command's verdict and the cut stays on the record.
+ */
+function cutAfterRed(row: VerifyRun, before: VerifyRun | undefined): boolean {
+  return Boolean(row.retry && row.timedOut && before && !before.retry && before.command === row.command
+    && !before.ok && !before.timedOut && !before.environment);
+}
+
+/**
+ * Each command's VERDICT row, in the order the commands ran: its last
+ * attempt — or, when that is a retry its clock cut after a red, the red
+ * (#688). What the ledger files and the gates judge, so they agree with
+ * `verificationVerdict`.
+ */
+export function verdictRows(ran: readonly VerifyRun[]): VerifyRun[] {
+  const last = new Map<string, VerifyRun>();
+  ran.forEach((row, index) => {
+    if (cutAfterRed(row, ran[index - 1])) return;
+    last.set(row.command, row);
+  });
+  return [...last.values()];
+}
+
+/**
  * The ONE verdict over a verification's rows (control-tower phase 45, #45).
  *
  * A red command is retried once and BOTH attempts stay on the record, the
@@ -1472,6 +1586,11 @@ export type VerificationVerdict = {
  * control-tower phase 83 (#95): `timedOut`, never `broke`. Killed at 2043 s, a
  * suite that ran green in 850 s on the same head was a red — a streak charge
  * and a re-opened phase for a machine that was merely busy.
+ *
+ * …but a RETRY the clock cut after a red is no verdict at all (#688): a cut
+ * proves only "longer than the limit", so it neither confirms nor clears the
+ * red before it, and the red stands — `broke`, never `timedOut`. A red whose
+ * retry was cut used to read "timed out, twice — not a red" and park.
  */
 export function verificationVerdict(ran: readonly VerifyRun[]): VerificationVerdict {
   const broke: VerifyRun[] = [];
@@ -1480,8 +1599,10 @@ export function verificationVerdict(ran: readonly VerifyRun[]): VerificationVerd
   const unproven: VerifyRun[] = [];
   ran.forEach((row, index) => {
     const next = ran[index + 1];
+    // A retry its clock cut after a red: the red before it is the verdict (#688).
+    if (cutAfterRed(row, ran[index - 1])) return;
     // Superseded by its own retry: the retry is the command's verdict.
-    if (!row.retry && next?.retry && next.command === row.command) {
+    if (!row.retry && next?.retry && next.command === row.command && !cutAfterRed(next, row)) {
       if (!row.ok && next.ok) rescued.push(row);
       return;
     }
@@ -1524,29 +1645,47 @@ const REFUSED_PORT = /(?:(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0):|\bport )
  * A command its clock cut is never one — that is `verify-timeout`'s.
  *
  * And since control-tower phase 106 (#185) a fourth, asked first: a line that
- * failed within `MISSING_DEPS_FAST_MS` naming a package that is not installed
- * (or a binary from one), in a directory whose `node_modules` — or the
- * `.venv` it runs from — really is absent (`missingDependency`; `cwd` is
- * where the line ran). A superproject mirror mounts every repository fresh,
- * with nothing installed, and ai-builder-v7 P15's `cd hetzner && npm run
- * verify:local` read red in 1.7 s as an ordinary pre-existing red.
+ * names a package that is not installed (or a binary from one), in a tree
+ * where that package — or the `.venv` it runs from — really is absent
+ * (`missingDependency`; `cwd` is where the line ran). A superproject mirror
+ * mounts every repository fresh, with nothing installed, and ai-builder-v7
+ * P15's `cd hetzner && npm run verify:local` read red in 1.7 s as an ordinary
+ * pre-existing red. Since steady-console phase 17 (#560) it is judged by the
+ * error and the tree alone, never by how fast the line failed: the hub's gate
+ * that needed `hetzner/node_modules` ran its other checks first and was read
+ * as the work's red because it took longer than five seconds.
+ *
+ * And a fifth (steady-console phase 17, #479): the Docker engine down — the
+ * client's own words (`DOCKER_DOWN_ERRORS`), in a red that names no failing
+ * test, is `DOCKER_DOWN`, even when the clock cut the line.
  */
 export function environmentOf(
-  row: Pick<VerifyRun, 'ok' | 'code' | 'output' | 'timedOut'> & Partial<Pick<VerifyRun, 'command' | 'ms'>>,
+  row: Pick<VerifyRun, 'ok' | 'code' | 'output' | 'timedOut'> & Partial<Pick<VerifyRun, 'command' | 'ms' | 'failures'>>,
   ownPorts: readonly number[] = [],
   cwd?: string,
+  /** The holder of a port the output names as in use, read by `holderOf` before this is asked (N-33). */
+  held?: PortHolder | null,
+  /** `missingIgnored`'s sentence, read before this is asked: a gitignored file the shared checkout holds (#515). */
+  ignored?: string | null,
 ): string | null {
-  if (row.ok || row.timedOut) return null;
-  if (cwd && row.command && typeof row.ms === 'number' && row.ms < MISSING_DEPS_FAST_MS) {
+  if (row.ok) return null;
+  if (dockerDownError(row)) return DOCKER_DOWN;
+  if (row.timedOut) return null;
+  if (cwd && row.command) {
     const absent = missingDependency(row.command, row.output ?? '', cwd);
     if (absent) {
-      return `the dependencies are not installed here — ${absent}, and it failed in ${limitWords(row.ms)}: `
+      return `the dependencies are not installed here — ${absent}: `
         + 'install the dependencies (a `- **Setup:**` line such as `npm ci` or `python3 -m venv .venv`) — the machine, not the work';
     }
   }
+  if (ignored) return ignored;
   if (row.code === 127) return 'exit 127: the shell could not find a command it was given — a fact about this machine, not the work';
   const precondition = PRECONDITION_LINE.exec(row.output ?? '');
   if (precondition) return `a precondition failed: ${precondition[0].trim().slice(0, 200)}`;
+  // A port somebody else holds (steady-console phase 18, N-33): the output
+  // says a port was in use, nothing it names as failing, and a live listener
+  // on that port started before the line did — never one the line started.
+  if (held && !row.failures?.length && portsInUse(row.output ?? '').includes(held.port)) return portHeldWords(held);
   if (ownPorts.length && REFUSED.test(row.output ?? '')) {
     for (const match of (row.output ?? '').matchAll(REFUSED_PORT)) {
       const port = Number(match[1]);
@@ -1558,31 +1697,178 @@ export function environmentOf(
   return null;
 }
 
+/* ------------------------------------------------------------------ *
+ * The Docker engine (steady-console phase 17, #479 #470)
+ * ------------------------------------------------------------------ */
+
 /**
- * How fast a missing dependency fails (control-tower phase 106, #185): a line
- * whose `node_modules` or `.venv` is absent dies in its first second or two
- * (1.7 s on ai-builder-v7 P15). Past this the same words are a suite's own red
- * — one that ran for minutes and then named a module is reporting on the work.
+ * The ONE sentence a line carries (`environment`) when it could not run because
+ * the Docker engine does not answer — found by the client's own words in its
+ * output (`environmentOf`), by the probe before it starts (`dockerPing`), or by
+ * a docker client sitting below it while the probe fails (`runOne`). The ledger
+ * is read by it too: a line once recorded with it is Docker-backed for every
+ * later pass (`isDockerDown`).
  */
-export const MISSING_DEPS_FAST_MS = 5_000;
+export const DOCKER_DOWN = 'the Docker engine does not answer — start it and run the line again; the machine, not the work';
+
+/** Is this `environment` sentence `DOCKER_DOWN` — today's, or an earlier wording of its first clause? */
+export function isDockerDown(environment: string | undefined | null): boolean {
+  return typeof environment === 'string' && environment.startsWith('the Docker engine does not answer');
+}
+
+/**
+ * What a Docker or Podman client prints when its engine is down — the classic
+ * `Cannot connect to the Docker daemon at unix://…/docker.sock. Is the docker
+ * daemon running?`, the newer CLI's `failed to connect to the docker API at …`,
+ * `error during connect`, a refused or missing `docker.sock`, and the two
+ * libraries a suite reaches the engine through (testcontainers, docker-py).
+ * Recorded from this machine's CLI and #479's thread
+ * (`test/fixtures/verify-outputs/docker-down-*.txt`).
+ */
+const DOCKER_DOWN_ERRORS: readonly RegExp[] = [
+  /Cannot connect to the Docker daemon\b/i,
+  /failed to connect to the docker API at\b/i,
+  /\berror during connect\b[^\n]*(?:docker|daemon)/i,
+  /docker\.sock\b[^\n]*(?:connection refused|no such file or directory)/i,
+  /Cannot connect to Podman\b/,
+  /Could not find a valid Docker environment\b/,
+  /DockerException: Error while fetching server API version\b/,
+];
+
+/** A red whose output says the engine is down, and that names no failing test — a suite that ran its tests is reporting on the work. */
+function dockerDownError(row: Pick<VerifyRun, 'output'> & Partial<Pick<VerifyRun, 'failures'>>): boolean {
+  if (row.failures?.length) return false;
+  const output = stripAnsi(row.output ?? '');
+  return DOCKER_DOWN_ERRORS.some((pattern) => pattern.test(output));
+}
+
+/** The clients whose process makes a line Docker-backed: as a statement's lead, or alive below a running line. */
+const DOCKER_CLIENTS: ReadonlySet<string> = new Set(['docker', 'docker-compose', 'podman']);
+
+/**
+ * Does a §Verification line or a `Setup:` command lead one of its statements
+ * with a Docker client (#470) — `docker compose up -d`, `cd tb && docker …`,
+ * `podman run …`? What is probed for before it runs. A line that hides its
+ * call (`task verify:local`) is found while it runs instead (`runOne`), and the
+ * ledger remembers it (`VerifyOptions.dockerBacked`).
+ */
+export function dockerLed(command: string): boolean {
+  return command.split(/&&|\|\||[;|\n]/).some((statement) => {
+    const lead = resolveLead(statement.replace(/^[\s(]+/, ''));
+    return lead !== null && DOCKER_CLIENTS.has(lead);
+  });
+}
+
+/** What the probe answered (`dockerPing`): `ok` when the engine said `OK` to `GET /_ping`. */
+export type DockerProbe = { ok: boolean; ms: number; socket: string | null; detail?: string };
+
+/** How long the probe waits for the engine to answer. */
+export const DOCKER_PING_MS = 5_000;
+
+/** How often `runOne` looks for a docker client below a running line. */
+export const DOCKER_SAMPLE_MS = 30_000;
+
+/**
+ * The engine's socket, as the client would find it: `DOCKER_HOST` when it is a
+ * unix socket; the current context's socket (`DOCKER_CONTEXT`, else the
+ * config's `currentContext` — colima's and Rancher's live there); else
+ * `/var/run/docker.sock` when it exists; else the user's
+ * `.docker/run/docker.sock` (Docker Desktop's), present or not. `remote` when
+ * the engine is not a local socket at all (a `tcp://` or `ssh://` host): the
+ * probe cannot ask it, and says so rather than calling it down.
+ */
+export function dockerSocket(env: NodeJS.ProcessEnv = process.env): string | 'remote' {
+  const unix = (host: string): string | 'remote' => (host.startsWith('unix://') ? host.slice('unix://'.length) : 'remote');
+  const host = env.DOCKER_HOST?.trim();
+  if (host) return unix(host);
+  const home = env.HOME || homedir();
+  try {
+    const config = JSON.parse(readFileSync(join(home, '.docker', 'config.json'), 'utf8')) as { currentContext?: unknown };
+    const name = env.DOCKER_CONTEXT?.trim() || (typeof config.currentContext === 'string' ? config.currentContext : '');
+    if (name && name !== 'default') {
+      const id = createHash('sha256').update(name).digest('hex');
+      const meta = JSON.parse(readFileSync(join(home, '.docker', 'contexts', 'meta', id, 'meta.json'), 'utf8')) as {
+        Endpoints?: { docker?: { Host?: unknown } };
+      };
+      const endpoint = meta.Endpoints?.docker?.Host;
+      if (typeof endpoint === 'string' && endpoint) return unix(endpoint);
+    }
+  } catch { /* no config, or no such context: the defaults below */ }
+  if (existsSync('/var/run/docker.sock')) return '/var/run/docker.sock';
+  return join(home, '.docker', 'run', 'docker.sock');
+}
+
+/**
+ * Ask the Docker engine `GET /_ping` on its socket (#470): node's own HTTP over
+ * the unix socket, no shell, `DOCKER_PING_MS` at most. A socket that is missing,
+ * refuses, or does not answer `OK` in time is an engine that does not answer.
+ * One probe answers a whole pass: `verifyPhase` asks it once.
+ */
+export function dockerPing(opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<DockerProbe> {
+  const started = Date.now();
+  const socket = dockerSocket(opts.env ?? process.env);
+  if (socket === 'remote') return Promise.resolve({ ok: true, ms: 0, socket: null, detail: 'the engine is not a local socket — not probed' });
+  const limit = opts.timeoutMs ?? DOCKER_PING_MS;
+  return new Promise((resolveProbe) => {
+    let done = false;
+    const answer = (ok: boolean, detail?: string): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolveProbe({ ok, ms: Date.now() - started, socket, ...(detail ? { detail } : {}) });
+    };
+    const request = httpRequest({ socketPath: socket, path: '/_ping', method: 'GET', headers: { host: 'docker' } }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk: string) => { body += chunk.slice(0, 64); });
+      response.on('end', () => answer(response.statusCode === 200 && body.trim() === 'OK', response.statusCode === 200 ? undefined : `answered ${response.statusCode}`));
+      response.on('error', (error) => answer(false, error.message));
+    });
+    const timer = setTimeout(() => { request.destroy(); answer(false, `no answer in ${limitWords(limit)}`); }, limit);
+    timer.unref?.();
+    request.on('error', (error) => answer(false, error.message));
+    request.end();
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * A dependency that is not installed (control-tower phase 106, #185;
+ * steady-console phase 17, #560 — by the error and the tree, no clock)
+ * ------------------------------------------------------------------ */
 
 /**
  * What a package that is not installed prints: node's CommonJS and ESM
- * spellings of a BARE specifier — never a relative one, which is the work's
- * own broken import whatever is installed — and a shell's missing binary (a
- * package script's `vitest` with no `node_modules/.bin`).
+ * spellings of a BARE specifier — never a relative or absolute one, which is
+ * the work's own broken import whatever is installed — anywhere in the output
+ * (`ERR_MODULE_NOT_FOUND` says `Cannot find package 'x' imported from …`); and
+ * a shell's missing binary (a package script's `vitest` with no
+ * `node_modules/.bin`).
  */
 const BARE_MODULE = /Cannot find (?:module|package) '([^'./][^']*)'/;
+/** Where the failing import was: ESM's `imported from <path>`, CommonJS's first `Require stack:` entry. */
+const IMPORTED_FROM = /Cannot find (?:module|package) '[^']*'(?: imported from (\S+)|[^\n]*\nRequire stack:\n- (\S+))/;
 const NOT_FOUND = /(?:command not found|: not found)\s*$/m;
+/** python's spelling: `ModuleNotFoundError: No module named 'yaml'`. */
+const PY_MODULE = /No module named '([^'.][^']*)'/;
+/** What tells a python project: the files its dependencies are declared in. */
+const PY_PROJECT = ['pyproject.toml', 'setup.py', 'setup.cfg', 'Pipfile', 'requirements.txt', 'uv.lock', 'poetry.lock'];
+/**
+ * node's package resolver, failing before it could say what it could not find
+ * — the hub gate printed only `node:internal/modules/package_json_reader:301`
+ * (#560's thread, `test/fixtures/verify-outputs/node-package-json-reader.txt`).
+ */
+const PACKAGE_JSON_READER = /node:internal\/modules\/package_json_reader\b/;
 /** A virtualenv binary a line runs: `.venv/bin/pytest`, `tb/.venv/bin/python`. */
 const VENV_BIN = /(?:^|[\s;&|(])((?:[^\s;&|()'"`]*\/)?\.venv)\/bin\/\S/;
 
 /**
  * The directory a line's dependencies would have to be installed in: its cwd,
  * moved by a leading `cd <dir> &&` and then by a package manager's own
- * directory flag (`npm --prefix`, `-C`, `--dir`, `--cwd`).
+ * directory flag (`npm --prefix`, `-C`, `--dir`, `--cwd`). Exported for the
+ * `verify:` watch (steady-console phase 18, #492): the repository a red line
+ * runs in is the one whose head keys it.
  */
-function lineDir(command: string, cwd: string): { dir: string; rest: string } {
+export function lineDir(command: string, cwd: string): { dir: string; rest: string } {
   let dir = cwd;
   let rest = command.trim();
   const cd = /^cd\s+(?:'([^']+)'|"([^"]+)"|(\S+))\s*(?:&&|;)\s*/.exec(rest);
@@ -1747,8 +2033,14 @@ export function vacuousNegations(command: string, cwd: string): string[] {
  * a mirror it runs with cwd = DOCS_ROOT: a mirror holds no `docs/`, or only
  * the run branch's copy, while the handoffs, the plans and the PR bodies a
  * session writes live in the docs root.
+ *
+ * `at` is the line's own directory relative to the mirror's root (steady-console
+ * phase 19, #515 #516): each operand is resolved from there, so a climbing
+ * `../../docs/…` from a mounted `Verify in:` that lands under the ROOT's
+ * `docs/` qualifies, and a mount's own `docs/…` (`phased-execution/docs/…`,
+ * the run branch's code) does not. A path that leaves the root never does.
  */
-export function docsOnlyLine(command: string): boolean {
+export function docsOnlyLine(command: string, at = '.'): boolean {
   // The line moves from the run's isolated tree to the docs root, which is the
   // operator's SHARED checkout, so only a line that can do nothing but read
   // rides the move: no `$` or backtick anywhere, no redirection, and
@@ -1767,11 +2059,225 @@ export function docsOnlyLine(command: string): boolean {
   const parts = readParts(command);
   if (!parts?.length || parts.some((part) => part.at !== '.')) return false;
   const paths = parts.flatMap((part) => readerOperands(part.lead, part.args));
-  return paths.length > 0 && paths.every((path) => /^(?:\.\/)?docs\//.test(path));
+  return paths.length > 0 && paths.every((path) => !isAbsolute(path) && join(at, path).startsWith(`docs${sep}`));
+}
+
+/**
+ * Where a docs-only line runs (#357; steady-console phase 19, #515 #516): the
+ * docs root's counterpart of the directory the line stands in —
+ * `join(docsRoot, relative(mirrorRoot, <in place>))` — when the verification
+ * runs in a mirror whose root is not the docs root, that directory exists
+ * there, and the line is a docs-only one from where it stands. Null: the line
+ * runs where the verification does.
+ */
+export function docsLineDir(command: string, opts: Pick<VerifyOptions, 'cwd' | 'docsRoot' | 'mirrorRoot' | 'inPlace'>): string | null {
+  if (!opts.docsRoot) return null;
+  const from = resolve(opts.inPlace ?? opts.cwd);
+  const rel = relative(resolve(opts.mirrorRoot ?? from), from);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  if (!docsOnlyLine(command, rel || '.')) return null;
+  const dir = join(opts.docsRoot, rel);
+  if (resolve(dir) === resolve(opts.cwd) || !existsSync(dir)) return null;
+  return dir;
+}
+
+/**
+ * The paths a red's output names as missing (steady-console phase 19, #515):
+ * `missing <path>`, `<path>: No such file or directory`, `No such file or
+ * directory: '<path>'`, `ENOENT … '<path>'` and `FileNotFoundError … '<path>'`.
+ */
+const MISSING_NAMED: readonly RegExp[] = [
+  /\bmissing:?\s+['"`]?([^\s'"`,;]+)/gi,
+  /([^\s'"`:]+):\s*No such file or directory/g,
+  /No such file or directory[:,]?\s*['"`]([^'"`\n]+)['"`]/g,
+  /ENOENT[^'"`\n]*['"`]([^'"`\n]+)['"`]/g,
+  /FileNotFoundError[^'"`\n]*['"`]([^'"`\n]+)['"`]/g,
+];
+
+/**
+ * The distinct paths `MISSING_NAMED` finds in an output, at most eight — each
+ * shaped like a path (a `/` or a file extension), so `missing dependency` in
+ * prose names nothing.
+ */
+export function missingNamed(output: string): string[] {
+  const out = new Set<string>();
+  for (const pattern of MISSING_NAMED) {
+    for (const match of output.matchAll(pattern)) {
+      const path = match[1]!.replace(/[.:)]+$/, '');
+      if (!path || /^[a-z][a-z0-9+.-]*:\/\//i.test(path)) continue;
+      if (path.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(path)) out.add(path);
+      if (out.size >= 8) return [...out];
+    }
+  }
+  return [...out];
+}
+
+/**
+ * A red that names a file the run's checkout LACKS because it is gitignored
+ * there, while the shared checkout holds it at the same place (steady-console
+ * phase 19, #515: `task drift:trade` reads `deploy/credentials.yaml`, which no
+ * mirror holds, by rule) — `environment`, named with the shared copy and the
+ * two remedies, never a red of the work. Each named path is resolved from
+ * where the line ran (an export's path mapped to its place in the mirror,
+ * `inPlace`); it must be absent there, ignored by its repository (`git
+ * check-ignore`), and present at `join(docsRoot, relative(mirrorRoot, …))`.
+ */
+export async function missingIgnored(output: string, where: {
+  ranIn: string; docsRoot: string; mirrorRoot: string; inPlace?: string;
+}): Promise<string | null> {
+  for (const named of missingNamed(output)) {
+    const path = resolve(where.ranIn, named);
+    if (existsSync(path)) continue;
+    const placed = where.inPlace ? resolve(where.inPlace, relative(where.ranIn, path)) : path;
+    const rel = relative(resolve(where.mirrorRoot), placed);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
+    // A build's output is the WORK's to produce: a stale copy in the shared
+    // checkout must never turn the work's missing `dist/app.js` into the machine's.
+    if (rel.split(sep).some((step) => BUILD_OUTPUTS.has(step))) continue;
+    const shared = join(where.docsRoot, rel);
+    if (!existsSync(shared)) continue;
+    let dir = dirname(path);
+    while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
+    const top = await shell('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
+      channel: 'git', intent: 'verify-ignored', timeout: 10_000, expectFailure: true,
+    });
+    const root = top.ok ? top.stdout.trim() : '';
+    if (!root) continue;
+    const ignored = await shell('git', ['-C', root, 'check-ignore', '-q', '--', relative(root, realish(path))], {
+      channel: 'git', intent: 'verify-ignored', timeout: 10_000, expectFailure: true,
+    });
+    if (ignored.code !== 0) continue;
+    return `\`${named}\` is gitignored in its repository, so the run's checkout does not hold it — the shared checkout does, `
+      + `at ${shared}: list it in that repository's \`.worktreeinclude\` with the console's \`worktreeCopyEnv\` on, or read `
+      + 'the shared copy by its absolute path and mark the line `# shared-root` — the machine, not the work';
+  }
+  return null;
+}
+
+/**
+ * Directories a build, a test run or an install WRITES (steady-console phase
+ * 19, #515): a gitignored file under one is an output the work owes, never a
+ * file the run's checkout lacks by rule, so `missingIgnored` never names it.
+ */
+const BUILD_OUTPUTS = new Set([
+  'dist', 'build', 'out', 'coverage', 'target', 'tmp', '.tmp', '.next', '.nuxt', '.output', '.svelte-kit',
+  '.turbo', '.cache', '.parcel-cache', '__pycache__', '.pytest_cache', '.mypy_cache', '.tox', 'node_modules',
+  '.venv', 'venv', 'reports',
+]);
+
+/** A path with its symlinks resolved as far as it exists — the rest kept as written. */
+function realish(path: string): string {
+  let head = path;
+  const tail: string[] = [];
+  while (!existsSync(head) && dirname(head) !== head) {
+    tail.unshift(head.slice(head.lastIndexOf(sep) + 1));
+    head = dirname(head);
+  }
+  try { return join(realpathSync(head), ...tail); } catch { return path; }
 }
 
 /** The readers a docs-only line may be made of — `FILE_READERS` less `rg`, whose `--pre` runs a program. */
 const DOCS_READERS = new Set([...FILE_READERS].filter((lead) => lead !== 'rg'));
+
+/** Leads that read nothing but their own operands: the readers, and the shell's words that read nothing at all. */
+const OPERAND_ONLY = new Set([...FILE_READERS, 'true', 'false', 'echo', 'printf', ':', 'exit']);
+/** The flags that move where a program runs — `git -C`, `npm --prefix`, `pnpm --dir`, `yarn --cwd`. */
+const DIR_FLAG = /^(?:-C|--prefix|--dir|--cwd)(?:=(.*))?$/;
+
+/** Is `path` `dir` itself, or under it? Lexical, like every path here. */
+function holds(dir: string, path: string): boolean {
+  const rel = relative(dir, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * The mounts a phase's lines ENTER (steady-console phase 19, #524) — of
+ * `mounts`, the absolute paths of a superproject's checked-out submodules, the
+ * ones its lines reach from `cwd`: by `cd`, by a directory flag (`-C`,
+ * `--prefix`, `--dir`, `--cwd`), by a path operand that lands in a mount or
+ * holds one (`grep -rn x .` at the root holds them all), or by running from
+ * inside one at all. A line that runs a PROGRAM where no mount holds it and
+ * names no mount may read any of them, so it enters every one; so does a line
+ * whose structure, or whose `cd`, cannot be followed (`cd "$X"`). A reader
+ * (`grep`, `test`, `cat` …) reads only its operands. Each entered mount brings
+ * every mount between it and the root: a nested superproject's own checkout
+ * holds it. The setup preamble's lines count with the verification's — they run
+ * in the same export. Answered in `mounts`' own order.
+ *
+ * What a clean export of a superproject checks out beside its own files: an
+ * entered mount at its boarding head, every other one linked to the working
+ * tree it was exported from (`exportCheckout`'s `superproject` option).
+ */
+export function linesEnter(text: string, cwd: string, mounts: readonly string[], setupText?: string): string[] {
+  const all = mounts.map((mount) => resolve(mount));
+  if (!all.length) return [];
+  const commands = new Set([
+    ...extractCommands(text, 'verify').commands,
+    ...extractCommands(text, 'setup').commands,
+    ...(setupText ? extractCommands(setupText, 'setup').commands : []),
+  ]);
+  // The deepest mount holding a path — and, for an operand, every mount it holds.
+  const reached = (path: string, operand: boolean): string[] => {
+    let deepest: string | null = null;
+    const out: string[] = [];
+    for (const mount of all) {
+      if (holds(mount, path)) { if (!deepest || mount.length > deepest.length) deepest = mount; }
+      else if (operand && holds(path, mount)) out.push(mount);
+    }
+    return deepest ? [deepest, ...out] : out;
+  };
+  const entered = new Set<string>();
+  let every = false;
+  const walk = (command: string, start: string): void => {
+    if (every) return;
+    const split = segments(unwrap(command));
+    if ('refusal' in split) { every = true; return; }
+    for (const inner of split.inner) walk(inner, start);
+    let at = start;
+    for (const part of split.parts) {
+      if (every) return;
+      let tokens = tokenize(part);
+      if (tokens[0] === '!') tokens = tokens.slice(1);
+      tokens = headOf(tokens);
+      const lead = tokens[0];
+      if (!lead) continue;
+      const words = tokens.slice(1);
+      if (lead === 'cd') {
+        const to = words[0];
+        if (!to || !plainPath(to)) { every = true; return; }
+        at = resolve(at, to);
+        continue;
+      }
+      let dir = at;
+      const named: string[] = [];
+      if (FILE_READERS.has(lead)) {
+        for (const operand of readerOperands(lead, words)) named.push(...reached(resolve(dir, operand), true));
+      } else {
+        if (lead.includes('/') && plainPath(lead)) named.push(...reached(resolve(dir, lead), true));
+        for (let i = 0; i < words.length; i++) {
+          const word = words[i]!;
+          const flag = DIR_FLAG.exec(word);
+          if (flag) {
+            const value = flag[1] ?? words[++i];
+            if (!value || !plainPath(value)) { every = true; return; }
+            dir = resolve(dir, value);
+            named.push(...reached(dir, true));
+            continue;
+          }
+          const value = /^--[\w-]+=(.+)$/.exec(word)?.[1] ?? word;
+          if (plainPath(value)) named.push(...reached(resolve(dir, value), true));
+        }
+      }
+      const runsIn = reached(dir, false);
+      for (const mount of [...named, ...runsIn]) entered.add(mount);
+      if (!runsIn.length && !named.length && !OPERAND_ONLY.has(lead)) every = true;
+    }
+  };
+  for (const command of commands) walk(command, resolve(cwd));
+  if (every) return [...mounts];
+  for (const mount of [...entered]) for (const outer of all) if (outer !== mount && holds(outer, mount)) entered.add(outer);
+  return mounts.filter((_, i) => entered.has(all[i]!));
+}
 
 /** Does the line redirect anything — a `<` or `>` outside quotes? */
 function redirects(command: string): boolean {
@@ -1808,12 +2314,110 @@ function shownFrom(cwd: string, path: string): string {
   return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : path;
 }
 
+/** The directory a bare specifier is installed under: `@scope/name` for a scoped one, else its first segment. */
+function packageDirOf(specifier: string): string {
+  const parts = specifier.split('/');
+  return specifier.startsWith('@') && parts.length > 1 ? `${parts[0]}/${parts[1]}` : parts[0]!;
+}
+
+/** The directories from `dir` up to `top`, inclusive — `dir` alone when `top` is not above it. */
+function dirsUpTo(dir: string, top: string): string[] {
+  const out: string[] = [];
+  let at = resolve(dir);
+  const stop = resolve(top);
+  for (let depth = 0; depth < 64; depth += 1) {
+    out.push(at);
+    if (at === stop) break;
+    const up = dirname(at);
+    if (up === at || !`${at}${sep}`.startsWith(`${stop}${sep}`)) break;
+    at = up;
+  }
+  return out;
+}
+
+/** Does a `package.json` in one of `dirs` declare `name` — in any of its four dependency maps? */
+function declaresPackage(dirs: readonly string[], name: string): boolean {
+  for (const dir of dirs) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+      for (const key of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+        const map = manifest[key];
+        if (map && typeof map === 'object' && Object.hasOwn(map, name)) return true;
+      }
+    } catch { /* none here, or unreadable */ }
+  }
+  return false;
+}
+
+/** Does a `package.json` declare any dependency at all — what an install would put in `node_modules`? */
+function declaresDependencies(dir: string): boolean {
+  try {
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+    return ['dependencies', 'devDependencies'].some((key) => {
+      const map = manifest[key];
+      return Boolean(map && typeof map === 'object' && Object.keys(map).length);
+    });
+  } catch { return false; }
+}
+
+/** How deep, and how wide, `nestedUninstalled` looks for repositories under a line's directory. */
+const NESTED_REPO_DEPTH = 3;
+const NESTED_REPO_DIRS = 4_000;
+
 /**
- * Why a fast red is a dependency that is not installed, or null — the line's
- * `.venv` is not there, or its output names a package (or a package's binary)
- * in a node project with no `node_modules` anywhere node would look. Never on
- * the output's word alone: a `Cannot find module 'x'` beside an installed
- * `node_modules` is the work's red.
+ * The repositories nested under `dir` — a directory with its own `.git`, a
+ * submodule — whose `package.json` declares dependencies and that have no
+ * `node_modules` (#560: the hub mirror's `hetzner/`). Breadth first, at most
+ * `NESTED_REPO_DEPTH` below `dir`, never into a dependency or dot directory.
+ */
+function nestedUninstalled(dir: string): string[] {
+  const found: string[] = [];
+  const hoisted = existsSync(join(dir, 'node_modules'));
+  let level = [resolve(dir)];
+  let seen = 0;
+  for (let depth = 0; depth < NESTED_REPO_DEPTH && level.length; depth += 1) {
+    const next: string[] = [];
+    for (const at of level) {
+      let entries: Dirent[];
+      try { entries = readdirSync(at, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.') || BORROWABLE_DEPS.has(entry.name)) continue;
+        if ((seen += 1) > NESTED_REPO_DIRS) return found;
+        const child = join(at, entry.name);
+        // A nested repository (its own `.git`), or any package when the top
+        // has no `node_modules` either — a hoisting workspace's packages have none.
+        if ((existsSync(join(child, '.git')) || !hoisted) && existsSync(join(child, 'package.json'))
+          && !existsSync(join(child, 'node_modules')) && declaresDependencies(child)) found.push(child);
+        next.push(child);
+      }
+    }
+    level = next;
+  }
+  return found;
+}
+
+/** The dependency directories nothing under them is ever a repository of the work's. */
+const BORROWABLE_DEPS: ReadonlySet<string> = new Set(['node_modules', '.venv', 'venv', '__pycache__']);
+
+/**
+ * Why a red is a dependency that is not installed, or null — by the error and
+ * the tree, never by the clock (steady-console phase 17, #560):
+ *  - the line runs a `.venv` binary and that `.venv` is not there;
+ *  - its output names a BARE package anywhere (`Cannot find module|package
+ *    'x'`, `ERR_MODULE_NOT_FOUND`) and `node_modules/x` is absent from every
+ *    directory node looks in from the importing file (`imported from`, the
+ *    `Require stack:`) — else from the line's directory — while that
+ *    repository either has no `node_modules` at all or declares `x`: nothing
+ *    was installed. An undeclared import beside an installed tree is the
+ *    work's red, and so is a relative or absolute specifier;
+ *  - a package script's binary is missing (`command not found`) in a node
+ *    project with no `node_modules` anywhere node would look;
+ *  - python's `No module named 'x'` in a python project (a `pyproject.toml`,
+ *    `requirements.txt`, …) with no `.venv` or `venv` of its own;
+ *  - node's package resolver failed before it could say what it could not
+ *    find (`node:internal/modules/package_json_reader`) and a repository
+ *    nested in the line's tree declares dependencies and has no
+ *    `node_modules` (#560's `hetzner/`).
  */
 function missingDependency(command: string, output: string, cwd: string): string | null {
   const { dir, rest } = lineDir(command, cwd);
@@ -1822,9 +2426,48 @@ function missingDependency(command: string, output: string, cwd: string): string
     const at = resolve(dir, venv[1]!);
     if (!existsSync(at)) return `\`${shownFrom(cwd, at)}\` is absent`;
   }
-  const bare = BARE_MODULE.exec(output);
-  if ((bare || NOT_FOUND.test(output)) && existsSync(join(dir, 'package.json')) && !nodeModulesAbove(dir)) {
-    return `\`${shownFrom(cwd, join(dir, 'node_modules'))}\` is absent${bare ? ` (${bare[0]})` : ''}`;
+  const text = stripAnsi(output);
+  const bare = BARE_MODULE.exec(text);
+  if (bare) {
+    const from = IMPORTED_FROM.exec(text);
+    const importer = (from?.[1] ?? from?.[2])?.replace(/^file:\/\//, '');
+    const start = importer && isAbsolute(importer) && existsSync(dirname(importer)) ? dirname(importer) : dir;
+    const top = repoTopOf(start);
+    const name = packageDirOf(bare[1]!);
+    let installed = false;
+    for (let at = resolve(start), depth = 0; depth < 64; depth += 1) {
+      if (existsSync(join(at, 'node_modules', name))) { installed = true; break; }
+      const up = dirname(at);
+      if (up === at) break;
+      at = up;
+    }
+    if (!installed) {
+      const dirs = dirsUpTo(start, top);
+      const anyInstall = dirs.some((at) => existsSync(join(at, 'node_modules')));
+      if (!anyInstall || declaresPackage(dirs, name)) {
+        const root = dirs.find((at) => existsSync(join(at, 'package.json'))) ?? start;
+        const absent = anyInstall ? join(root, 'node_modules', name) : join(root, 'node_modules');
+        return `\`${shownFrom(cwd, absent)}\` is absent (${bare[0]})`;
+      }
+    }
+    return null;
+  }
+  if (NOT_FOUND.test(text) && existsSync(join(dir, 'package.json')) && !nodeModulesAbove(dir)) {
+    return `\`${shownFrom(cwd, join(dir, 'node_modules'))}\` is absent`;
+  }
+  const module = PY_MODULE.exec(text);
+  if (module) {
+    const dirs = [...new Set([dir, repoTopOf(dir)])];
+    const project = dirs.some((at) => PY_PROJECT.some((file) => existsSync(join(at, file))));
+    const env = dirs.some((at) => existsSync(join(at, '.venv')) || existsSync(join(at, 'venv')));
+    if (project && !env) return `\`${shownFrom(cwd, join(dir, '.venv'))}\` is absent (${module[0]})`;
+  }
+  if (PACKAGE_JSON_READER.test(text)) {
+    const nested = nestedUninstalled(dir);
+    if (nested.length) {
+      return nested.slice(0, 3).map((at) => `\`${shownFrom(cwd, join(at, 'node_modules'))}\``).join(', ')
+        + ` ${nested.length === 1 ? 'is' : 'are'} absent (node's package resolver stopped: ${PACKAGE_JSON_READER.exec(text)![0]})`;
+    }
   }
   return null;
 }
@@ -1896,6 +2539,15 @@ export type VerifyOptions = {
    * `cwd`, as before.
    */
   docsRoot?: string;
+  /**
+   * The run mirror's root, beside `docsRoot` (steady-console phase 19, #515
+   * #516): a docs-only line runs at the docs root's counterpart of its own
+   * directory — `join(docsRoot, relative(mirrorRoot, <where it stands>))` — so
+   * `../../docs/…` from a mounted `Verify in:` reads the docs root's file; and
+   * a red naming a gitignored file the run's checkout lacks is `environment`
+   * when the shared checkout has it at the same place. Absent: `cwd` stands in.
+   */
+  mirrorRoot?: string;
   /** Per-command ceiling. A full suite is slow; a wedged one must still end. */
   timeoutMs?: number;
   /**
@@ -1936,16 +2588,53 @@ export type VerifyOptions = {
    * baseline's seat under the machine-load guard (control-tower phase 105,
    * phase 100's guard): new work waits while the machine is loaded.
    */
-  gate?: (command: string) => Promise<void>;
+  gate?: (command: string, cut?: AbortSignal) => Promise<void>;
+  /**
+   * CI's verdict for a line the plan marks `# ci: <check>` (steady-console
+   * phase 47, #699) — absent, or null for a line, and the line runs as before.
+   * `read` answers the row CI's concluded run stands for (`VerifyRun.ci`), or
+   * null while there is none. The pass reads it before the line waits for its
+   * seat, every `everyMs` while it waits — a verdict that lands ends the wait
+   * (`gate`'s `cut`) and the line never runs — and once more when the seat is
+   * taken. A CI row is never retried: it is CI's run, not one here.
+   */
+  ci?: (command: string) => { read: () => Promise<VerifyRun | null>; everyMs: number } | null;
+  /**
+   * Asked once `gate` has let a command through, before it runs
+   * (verify-slowness item 9): a reason it need not run — a baseline line a
+   * run of the same key answered while it waited — or null to run it. A
+   * skipped command is never a row of `ran`, so nothing can read it as a run:
+   * it is a `notRun` entry carrying that reason.
+   */
+  skip?: (command: string) => Promise<string | null>;
   /**
    * A command's process is up — `stage: 'setup'` for a `Setup:` command.
    * What lets the run record the process its lane is waiting on, so a reader
    * that does not know the run is live still has a fact to read (#173).
    */
   onChild?: (pid: number, command: string, stage: 'setup' | 'verify') => void;
+  /**
+   * When a line's listening ports are sampled (steady-console phase 20, #428):
+   * first once it is up (`firstMs`), then every `everyMs` — `listeners()` ∩
+   * the line's process tree, recorded as `VerifyRun.ports`. `false`: never.
+   * Absent: `PORT_SAMPLE_FIRST_MS`, then every `PORT_SAMPLE_EVERY_MS`.
+   */
+  portSample?: false | { firstMs?: number; everyMs?: number };
   /** A `Setup:` command is about to run — the bring-up half of `onStart`. */
   onSetupStart?: (command: string, index: number, total: number) => void;
   onStart?: (command: string, index: number, total: number) => void;
+  /**
+   * Asked after a line's first red — not a cut, not the machine's: may it run
+   * again (#657)? Absent, or anything but `false`: yes, its one recorded retry,
+   * as always. The verdict answers `false` for a red its baseline already had
+   * the same way — a second red would be inherited and a second green passes,
+   * so the retry could not change the verdict, only hold a heavy seat for
+   * another full run (68 of 76 retries in a week gave the same red, 41.9 h).
+   * A line the clock cut is never asked: it is retried at twice its limit.
+   */
+  retryRed?: (first: VerifyRun) => boolean;
+  /** A line's retry is about to run: its attempt (2) and the limit it runs under. */
+  onRetry?: (command: string, attempt: number, limitMs: number) => void;
   /**
    * One command SETTLED — the half that was missing.
    *
@@ -2016,7 +2705,32 @@ export type VerifyOptions = {
    * answer (or none) runs the command as written. Absent: every line as written.
    */
   select?: (command: string) => VerifySelection | VerifyUnselected | undefined;
+  /**
+   * Asked at a line that is not green — a red, or a line the machine could not
+   * run — before the pass stops on it (steady-console phase 17, #422). `true`
+   * runs every line after it too, so no line goes unrun behind a red that is
+   * not the phase's own; absent or `false`, the pass stops there and the lines
+   * after it are `CASCADE_SKIP_REASON`, as before. The verdict answers `true`
+   * for a line the machine could not run and for a red its baseline already
+   * had (or cannot tell apart), never for a cut.
+   */
+  continuePast?: (row: VerifyRun) => boolean;
+  /**
+   * Lines the console's ledgers recorded `DOCKER_DOWN` (folded text): Docker-
+   * backed whatever their statements lead with (#470) — probed for before they
+   * run, like a `docker …` line.
+   */
+  dockerBacked?: ReadonlySet<string>;
+  /** Test seam: the engine probe (`dockerPing`). Production never sets it. */
+  dockerProbe?: () => Promise<DockerProbe>;
+  /** Test seam: how often a running line is searched for a docker client (`DOCKER_SAMPLE_MS`). Production never sets it. */
+  dockerSampleMs?: number;
+  /** The engine was probed — what the runner journals `phase.verify-probe`. `during` names the line a client sat under. */
+  onProbe?: (probe: DockerProbe & { service: 'docker'; during?: string }) => void;
 };
+
+/** What `runOne` watches a running line for (#470): a docker client below it while the engine does not answer. */
+type DockerWatch = { everyMs: number; probe: () => Promise<DockerProbe> };
 
 /**
  * How many bring-up commands one phase may declare.
@@ -2048,7 +2762,11 @@ export function resolveLead(command: string): string | null {
   for (;;) {
     // `! grep …` negates `grep`: its lead is `grep`. Read as `!`, the missing-
     // binary check called it absent and SKIPPED the line (2026-09-18).
-    const prefix = /^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/.exec(rest) ?? /^!\s+/.exec(rest);
+    // A value may be quoted: `VERIFY_ONLY="a b" task …` names `task` — the
+    // pre-#735 `=\S*` stopped at the space INSIDE the quotes and read the
+    // first quoted word as the lead, so the verify-time skip dropped the line
+    // the engine's lint read fine (#735).
+    const prefix = /^[A-Za-z_][A-Za-z0-9_]*=(?:[^\s"']+|"[^"]*"|'[^']*')\s+/.exec(rest) ?? /^!\s+/.exec(rest);
     if (!prefix) break;
     rest = rest.slice(prefix[0].length);
   }
@@ -2163,7 +2881,9 @@ function endingWords(row: VerifyRun, retriedCut: boolean): string {
   if (row.environment) return `\`${condense(row.command)}\` could not be judged here — ${row.environment} (unproven, not a red)`;
   if (!row.timedOut) return `\`${condense(row.command)}\` exited ${row.code}`;
   const at = row.limitMs ? ` after ${limitWords(row.limitMs)}` : '';
-  return `\`${condense(row.command)}\` timed out${at}${retriedCut ? ', twice' : ''} — its clock cut it, not a red`;
+  const left = row.survivors?.length
+    ? `; it left ${row.survivors.map(survivorWords).join('; ')} alive, so it was not run again` : '';
+  return `\`${condense(row.command)}\` timed out${at}${retriedCut ? ', twice' : ''} — its clock cut it, not a red${left}`;
 }
 
 export async function verifyPhase(
@@ -2175,11 +2895,26 @@ export async function verifyPhase(
   const commands = opts.only
     ? extracted.commands.filter((command) => opts.only!.has(foldCommand(command)))
     : extracted.commands;
+  // The Docker engine, asked at most ONCE a pass before a line or a `Setup:`
+  // command that leads with a Docker client (#470) — never per line: one probe
+  // is seconds, and a line run into a dead socket was up to six and a half
+  // hours. `probeNow` asks again, unremembered: for a client found waiting
+  // below a running line, and to confirm a line whose own words say the engine
+  // is down (a failed answer is journalled; a good one under a line is not).
+  const ask = opts.dockerProbe ?? (() => dockerPing({ env: opts.env }));
+  const told = (probe: DockerProbe, during?: string): DockerProbe => {
+    try { opts.onProbe?.({ service: 'docker', ...probe, ...(during ? { during: condense(during) } : {}) }); } catch { /* a listener never stops the pass */ }
+    return probe;
+  };
+  const asked = (): Promise<DockerProbe> => ask().catch((error: unknown): DockerProbe => ({ ok: false, ms: 0, socket: null, detail: String(error) }));
+  let probed: Promise<DockerProbe> | null = null;
+  const probeOnce = (): Promise<DockerProbe> => (probed ??= asked().then((probe) => told(probe)));
+  const probeNow = (during: string): Promise<DockerProbe> => asked().then((probe) => (probe.ok ? probe : told(probe, during)));
   // Bring-up first, and its result kept OUT of everything below. It runs even
   // when §Verification turns out to be unrunnable here — the whole point is
   // that the two are separate questions, and "the stack came up but nothing
   // could be proved" is a more useful record than either half alone.
-  const setup = await runSetup(opts);
+  const setup = await runSetup(opts, probeOnce);
 
   if (!verificationText || !verificationText.trim()) {
     return {
@@ -2248,6 +2983,9 @@ export async function verifyPhase(
 
   const ran: VerifyRun[] = [];
   let failedRun: VerifyRun | null = null;
+  // The lines the pass went on past (#422), and every line that produced a row.
+  const continuedAt: number[] = [];
+  const reached = new Set<number>();
   // The phase tier: a heavy line runs as its selected form, and its row is
   // still the line's own (measured-console phase 15).
   const choices = new Map<string, VerifySelection | VerifyUnselected | undefined>();
@@ -2256,13 +2994,32 @@ export async function verifyPhase(
     return choices.get(command);
   };
   const runAs = async (command: string, lineOpts: VerifyOptions): Promise<VerifyRun> => {
+    // A docker client below the line while the engine does not answer ends it (#470).
+    const watch: DockerWatch = { everyMs: opts.dockerSampleMs ?? DOCKER_SAMPLE_MS, probe: () => probeNow(command) };
     const choice = choiceOf(command);
-    if (choice?.tier !== 'phase') return runOne(command, lineOpts);
-    const row = await runOne(choice.form, { ...lineOpts, env: { ...(lineOpts.env ?? process.env), ...PHASE_TIER_ENV } });
+    if (choice?.tier !== 'phase') return runOne(command, lineOpts, 'verify', true, watch);
+    const row = await runOne(choice.form, { ...lineOpts, env: { ...(lineOpts.env ?? process.env), ...PHASE_TIER_ENV } }, 'verify', true, watch);
     return {
       ...row, command, tier: 'phase', ranAs: choice.form,
       selected: choice.selected, sample: choice.sample, covered: choice.covered,
     };
+  };
+  /**
+   * A red's place in the pass: true to go on past it; false, and every later
+   * line is a cascade skip. A baseline (`cascade: false`) wants every line's
+   * own answer instead — and a verdict goes on past a line its caller does not
+   * call the phase's own (#422).
+   */
+  const redGoesOn = (result: VerifyRun, index: number): boolean => {
+    failedRun ??= result;
+    if (opts.cascade === false) return true;
+    let goOn = false;
+    try { goOn = opts.continuePast?.(result) === true; } catch { goOn = false; }
+    if (goOn) { continuedAt.push(index); return true; }
+    for (const rest of runnable.slice(index + 1)) {
+      notRun.push({ text: condense(rest), reason: CASCADE_SKIP_REASON });
+    }
+    return false;
   };
   for (const [index, command] of runnable.entries()) {
     if (opts.signal?.aborted) {
@@ -2276,13 +3033,51 @@ export async function verifyPhase(
     if (proof) {
       const row: VerifyRun = { command, ok: true, code: 0, ms: 0, output: '', proven: proof };
       ran.push(row);
+      reached.add(index);
       opts.onDone?.(row, index, runnable.length);
       continue;
     }
-    if (opts.gate) {
-      await opts.gate(command);
+    // CI's verdict (steady-console phase 47, #699): a marked line whose check
+    // concluded on the phase's head takes it, and never runs here — read now,
+    // watched while the line waits for its seat, and read once the seat is in.
+    const ci = opts.ci?.(command) ?? null;
+    let ciRow = ci ? await ciRead(ci) : null;
+    if (!ciRow && opts.gate) {
+      if (ci) {
+        const cut = new AbortController();
+        const watching = watchCi(ci, cut, opts.signal);
+        try {
+          await opts.gate(command, cut.signal);
+        } finally {
+          watching.stop();
+        }
+        ciRow = await watching.landed;
+      } else {
+        await opts.gate(command);
+      }
       if (opts.signal?.aborted) {
         notRun.push({ text: condense(command), reason: STOPPED_SKIP_REASON });
+        continue;
+      }
+    }
+    if (!ciRow && ci) ciRow = await ciRead(ci);
+    if (ciRow) {
+      ran.push(ciRow);
+      reached.add(index);
+      opts.onDone?.(ciRow, index, runnable.length);
+      if (!ciRow.ok && !redGoesOn(ciRow, index)) break;
+      continue;
+    }
+    // Answered while it waited (verify-slowness item 9): not run, and never a
+    // row of `ran` — a `notRun` entry with the caller's reason.
+    if (opts.skip) {
+      const why = await opts.skip(command);
+      if (opts.signal?.aborted) {
+        notRun.push({ text: condense(command), reason: STOPPED_SKIP_REASON });
+        continue;
+      }
+      if (why) {
+        notRun.push({ text: condense(command), reason: why });
         continue;
       }
     }
@@ -2290,23 +3085,36 @@ export async function verifyPhase(
     // An export that cannot hold what the line names is checked BEFORE the line
     // runs (control-tower phase 106, #191): a sibling the working tree has and
     // a clean checkout does not would make it red by construction.
-    const lacking = opts.inPlace && opts.inPlace !== opts.cwd ? unprovidedSiblings(command, opts.cwd, opts.inPlace) : [];
-    // Where THIS line runs (#357): the docs root for a docs-only line in a
-    // mirror, else the verification's cwd.
-    const at = opts.docsRoot && opts.docsRoot !== opts.cwd && docsOnlyLine(command) ? opts.docsRoot : opts.cwd;
+    // Where THIS line runs (#357, #515): for a docs-only line in a mirror, the
+    // docs root's counterpart of its directory; else the verification's cwd.
+    // A line that moves never runs in the export, so nothing it lacks counts.
+    const at = docsLineDir(command, opts) ?? opts.cwd;
+    const lacking = at === opts.cwd && opts.inPlace && opts.inPlace !== opts.cwd
+      ? unprovidedSiblings(command, opts.cwd, opts.inPlace) : [];
     const lineOpts: VerifyOptions = at === opts.cwd ? opts : { ...opts, cwd: at, inPlace: at };
     // A negated grep over a path that is not there reads nothing (#311): red,
     // by name, never run.
     const vacuous = lacking.length ? [] : vacuousNegations(command, at);
-    let result: VerifyRun = lacking.length
-      ? { command, ok: false, code: 1, ms: 0, output: '', environment: siblingWords(lacking, false) }
-      : vacuous.length
-        ? {
-          command, ok: false, code: 2, ms: 0, unreached: vacuous,
-          output: `not run: \`!\` over a grep of ${vacuous.join(', ')}, which ${vacuous.length === 1 ? 'does' : 'do'} not exist `
-            + `in ${at} — a negated search of nothing passes having read nothing`,
-        }
-        : await runAs(command, { ...lineOpts, timeoutMs: limit });
+    // A Docker-backed line — a statement led by a Docker client, or a line the
+    // ledgers once found waiting on a dead engine — is probed for, once a pass,
+    // and NOT started while the engine does not answer (#470): `DOCKER_DOWN`,
+    // in seconds, where it used to run into its clock and then its retry's.
+    const backed = !lacking.length && !vacuous.length && (dockerLed(command) || Boolean(opts.dockerBacked?.has(foldCommand(command))));
+    const engine = backed ? await probeOnce() : null;
+    let result: VerifyRun = engine && !engine.ok
+      ? {
+        command, ok: false, code: 1, ms: 0, environment: DOCKER_DOWN,
+        output: `not run: the Docker engine did not answer its probe${engine.detail ? ` (${engine.detail})` : ''}`,
+      }
+      : lacking.length
+        ? { command, ok: false, code: 1, ms: 0, output: '', environment: siblingWords(lacking, false) }
+        : vacuous.length
+          ? {
+            command, ok: false, code: 2, ms: 0, unreached: vacuous,
+            output: `not run: \`!\` over a grep of ${vacuous.join(', ')}, which ${vacuous.length === 1 ? 'does' : 'do'} not exist `
+              + `in ${at} — a negated search of nothing passes having read nothing`,
+          }
+          : await runAs(command, { ...lineOpts, timeoutMs: limit });
     if (at !== opts.cwd) result = { ...result, ranIn: at };
     // A red that never reached a file it names checked nothing (#357): marked,
     // so the verdict never reads it as inherited from the base tree.
@@ -2320,10 +3128,40 @@ export async function verifyPhase(
     if (!result.environment) {
       const shown = !result.ok && !result.timedOut && opts.inPlace && opts.inPlace !== opts.cwd
         ? unprovidedSiblings(result.output, opts.cwd, opts.inPlace) : [];
-      const environment = environmentOf(result, opts.ownPorts, opts.cwd) ?? (shown.length ? siblingWords(shown, true) : null);
-      if (environment) result = { ...result, environment };
+      // A port the output says was in use, and who holds it (N-33) — asked
+      // only of a red the clock did not cut and that names no failing test.
+      let held: PortHolder | null = null;
+      if (!result.ok && !result.timedOut && !result.failures?.length) {
+        const since = Date.now() - (result.ms ?? 0);
+        for (const port of portsInUse(result.output ?? '')) {
+          held = await holderOf(port, since).catch(() => null);
+          if (held) break;
+        }
+      }
+      // A gitignored file the run's checkout lacks and the shared checkout
+      // holds (steady-console phase 19, #515) — asked only of a red that ran
+      // where the verification stands, in a mirror.
+      const ignored = !result.ok && !result.timedOut && at === opts.cwd && opts.docsRoot && opts.mirrorRoot
+        ? await missingIgnored(result.output ?? '', {
+          ranIn: at, docsRoot: opts.docsRoot, mirrorRoot: opts.mirrorRoot,
+          ...(opts.inPlace && opts.inPlace !== opts.cwd ? { inPlace: opts.inPlace } : {}),
+        }).catch(() => null)
+        : null;
+      let environment = environmentOf(result, opts.ownPorts, opts.cwd, held, ignored)
+        ?? (shown.length ? siblingWords(shown, true) : null);
+      // The client's words say the engine is down: believed only while the
+      // engine really does not answer (#479) — a suite that prints the words
+      // beside a live engine is reporting on the work.
+      if (environment === DOCKER_DOWN && (await probeNow(command)).ok) environment = null;
+      // A line the clock cut while its client said the engine is down was
+      // waiting on the engine: `DOCKER_DOWN`, never `verify-timeout`.
+      if (environment) {
+        result = { ...result, environment };
+        if (environment === DOCKER_DOWN) delete result.timedOut;
+      }
     }
     ran.push(result);
+    reached.add(index);
     // One recorded retry for a command that ran and exited red. Measured:
     // three spurious full-suite reds in one night, each judged green later —
     // one of them cost a 3h52m park. A 127 is not retried (the missing binary
@@ -2346,38 +3184,53 @@ export async function verifyPhase(
     // `task verify:local`, 702 s, run again before its session could board).
     // Its row stands as measured: red once, not retried.
     // A vacuous negation is not retried either: the path will not appear between attempts.
-    if (!result.ok && !result.environment && !vacuous.length && !opts.signal?.aborted && opts.purpose !== 'baseline') {
+    // Nor a red the caller says the retry cannot change (`retryRed`, #657): the
+    // verdict's, for a red its baseline already had.
+    // Nor a cut whose survivor still holds a port (steady-console phase 18,
+    // #480): the retry would meet `EADDRINUSE` on its own leftover, and a red
+    // that only says so is worse than the cut, which names the survivor.
+    const portHeld = Boolean(result.timedOut && result.survivors?.some((one) => one.ports.length));
+    if (!result.ok && !result.environment && !vacuous.length && !opts.signal?.aborted && opts.purpose !== 'baseline' && !portHeld
+      && (result.timedOut || opts.retryRed?.(result) !== false)) {
       // Never past the ceiling — unless the plan's own word already was, and
       // then never below it.
       const again = result.timedOut
         ? Math.min(limit * TIMEOUT_RETRY_FACTOR, Math.max(VERIFY_TIMEOUT_CEILING_MS, limit))
         : limit;
+      opts.onRetry?.(command, 2, again);
       const second = await runAs(command, { ...lineOpts, timeoutMs: again });
       const missing = second.ok ? [] : missingFiles(command, at);
-      result = { ...second, ...(at !== opts.cwd ? { ranIn: at } : {}), ...(missing.length ? { unreached: missing } : {}) };
-      ran.push({ ...result, retry: true });
+      const retried = { ...second, ...(at !== opts.cwd ? { ranIn: at } : {}), ...(missing.length ? { unreached: missing } : {}) };
+      ran.push({ ...retried, retry: true });
+      // The verdict is the last attempt's — unless the clock cut the retry of
+      // a red: the red stands, and the cut stays on the record (#688).
+      if (!cutAfterRed({ ...retried, retry: true }, result)) result = retried;
     }
     // After the retry, so the stream reports the outcome the VERDICT is judged
     // on rather than a red that was about to be rescued a second later.
     opts.onDone?.(result, index, runnable.length);
     // Stop at the first red: later commands usually depend on earlier ones, and
     // a wall of cascading failures buries the one that actually matters. A
-    // baseline (`cascade: false`) wants every line's own answer instead.
-    if (!result.ok) {
-      failedRun ??= result;
-      if (opts.cascade === false) continue;
-      for (const rest of runnable.slice(index + 1)) {
-        notRun.push({ text: condense(rest), reason: CASCADE_SKIP_REASON });
-      }
-      break;
-    }
+    // baseline (`cascade: false`) wants every line's own answer instead — and
+    // a verdict goes on past a line its caller does not call the phase's own
+    // (#422): a red the baseline already had, a line the machine could not
+    // run. Stopping there once left `task verify:local` unrun behind an
+    // inherited pytest red, and the phase settled done over it.
+    if (!result.ok && !redGoesOn(result, index)) break;
   }
+  const continued = continuedAt.map((at) => ({ after: condense(runnable[at]!), lines: [...reached].filter((other) => other > at).length }));
 
   const failed = failedRun;
   // The ONE verdict (control-tower phase 45): `ok` below and the runner's halt
   // are both read off it, so they cannot disagree about a rescued command.
   const verdict = verificationVerdict(ran);
-  const cutTwice = (row: VerifyRun): boolean => ran.some((other) => other !== row && other.command === row.command && other.timedOut);
+  // Two cut rows of the command — never its retry's own copy counted twice (#688).
+  const cutTwice = (row: VerifyRun): boolean => ran.filter((other) => other.command === row.command && other.timedOut).length >= 2;
+  // A red whose retry the clock cut says so: the cut could not clear it (#688).
+  const cutRetry = (row: VerifyRun): string => {
+    const cut = ran.find((other, at) => other.command === row.command && cutAfterRed(other, ran[at - 1]));
+    return cut ? `; its retry was cut after ${limitWords(cut.limitMs ?? 0)} — a cut neither confirms nor clears a red, so the red stands` : '';
+  };
   // Commands, not attempts: a rescued flake is one green command with two rows.
   const greens = ran.filter((r) => !r.retry).length;
   const provenCount = ran.filter((r) => r.proven).length;
@@ -2391,10 +3244,12 @@ export async function verifyPhase(
   const skipNote = skipped.length
     ? `; ${skipped.length} skipped — unrunnable here (${[...new Set(skipped.map((s) => s.lead))].join(', ')})`
     : '';
+  const wentOn = continued.length
+    ? `; the pass went on past it — ${continued[0]!.lines} more line${continued[0]!.lines === 1 ? '' : 's'} ran` : '';
   return {
     ok: verdict.ok && !failed && !stopped,
     reason: failed
-      ? endingWords(failed, cutTwice(failed))
+      ? endingWords(failed, cutTwice(failed)) + cutRetry(failed) + wentOn
       : stopped
         ? `the run was stopped mid-verification — ${ran.length} of ${runnable.length} command(s) ran`
         : `${greens} command${greens === 1 ? '' : 's'} green${provenNote}${skipNote}`
@@ -2407,6 +3262,7 @@ export async function verifyPhase(
     ...(setup ? { setup } : {}),
     ...(verdict.timedOut.length ? { timedOut: verdict.timedOut.map((row) => row.command) } : {}),
     ...(verdict.unproven.length ? { unproven: verdict.unproven.map((row) => ({ command: row.command, why: row.environment! })) } : {}),
+    ...(continued.length ? { continued } : {}),
   };
 }
 
@@ -2423,8 +3279,8 @@ export async function verifyPhase(
  * question worth parking a person on.
  */
 async function runSetup(
-  opts: VerifyOptions,
-): Promise<{ ok: false; command: string; output: string } | undefined> {
+  opts: VerifyOptions, probeOnce: () => Promise<DockerProbe>,
+): Promise<NonNullable<VerifySummary['setup']> | undefined> {
   if (!opts.setupText?.trim()) return undefined;
   const { commands } = extractCommands(opts.setupText, 'setup', opts.approvals);
   // A count is not a clock: eight commands at the verification timeout is four
@@ -2435,9 +3291,17 @@ async function runSetup(
   for (const [index, command] of listed.entries()) {
     if (opts.signal?.aborted) return undefined;
     opts.onSetupStart?.(command, index, listed.length);
+    // `docker compose up -d` with the engine down hung to this clock, ten
+    // minutes a boarding (#470): probed for, once a pass, and not started.
+    if (dockerLed(command)) {
+      const engine = await probeOnce();
+      if (!engine.ok) {
+        return { ok: false, command: condense(command), output: `not run: the Docker engine did not answer its probe${engine.detail ? ` (${engine.detail})` : ''}`, environment: DOCKER_DOWN };
+      }
+    }
     const result = await runOne(command, bounded, 'setup');
     if (!result.ok) {
-      return { ok: false, command: condense(command), output: result.output };
+      return { ok: false, command: condense(command), output: result.output, ...(dockerDownError(result) ? { environment: DOCKER_DOWN } : {}) };
     }
   }
   return undefined;
@@ -2451,9 +3315,14 @@ async function runSetup(
  * at 3 a.m. — a halt that blames the code when only the environment failed
  * (that exact halt stopped a real run). APPENDED, never prepended: the existing
  * PATH keeps deciding which toolchain wins, and only otherwise-invisible
- * binaries are rescued. The amendment is logged once per process so the plist
- * defect stays visible instead of papered over — the durable fix is starting the
- * console from a shell with a full PATH.
+ * binaries are rescued — a line's own `bash` included, because a repository's
+ * scripts may need bash 4 or later. The one exception is the shell the console
+ * itself wraps each line in (`bash -c`, `runOne`): that is the vetted bash by
+ * absolute path (`vetted-bash.ts`, steady-console phase 2, #509), because a
+ * libintl-linked bash found first on a unit's PATH died in its locale restore,
+ * and the wrapper is the console's choice, not the line's. The amendment is
+ * logged once per process so the plist defect stays visible instead of papered
+ * over — the durable fix is starting the console from a shell with a full PATH.
  */
 const STANDARD_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
 let pathAmendWarned = false;
@@ -2569,7 +3438,9 @@ const NICE_BIN = '/usr/bin/nice';
  * started it with one meant it.
  */
 function commandEnv(env: NodeJS.ProcessEnv | undefined): { env: NodeJS.ProcessEnv; added: string[] } {
-  const base = { ...(env ?? process.env) };
+  // `LANG=C` when the session's environment names no locale (#509), its PATH
+  // untouched here — `hardenedPath` below only ever appends.
+  const base = withVettedShell({ ...(env ?? process.env) });
   const hardened = hardenedPath(base.PATH);
   return { env: { ...base, PATH: hardened.path, NO_COLOR: '1', TERM: 'dumb' }, added: hardened.added };
 }
@@ -2629,15 +3500,52 @@ export const ENV_DIGEST_KEYS: readonly string[] = [
 ];
 
 /**
+ * A `Setup:` command that starts a service a §Verification line may reach
+ * (steady-console phase 20, #697): a container (`docker compose up`, `docker
+ * run`), a system service (`brew services start`, `systemctl start`), a
+ * server by name (`redis-server`, `postgres`, `pg_ctl … start`), a task
+ * runner's `up`/`start`/`serve`/`services` target, or anything sent to the
+ * background (`nohup`, a trailing `&`). An install, a build or a `sleep` is not
+ * one — what it changes, the tree and the lock file already say.
+ */
+const SERVICE_STARTS: readonly RegExp[] = [
+  /\b(?:docker|podman)(?:-compose|\s+compose)?\s+(?:[^;&|]*\s)?(?:up|run|start|restart)\b/,
+  /\b(?:brew\s+services|systemctl|launchctl|service\s+\S+)\s+(?:start|restart|load|bootstrap|kickstart)\b/,
+  /\bpg_ctl(?:cluster)?\b[^;&|]*\bstart\b/,
+  /\b(?:redis-server|mongod|mysqld|postgres|nginx|caddy|supervisord|minio|localstack|memcached|rabbitmq-server)\b/,
+  /\b(?:task|make|just)\s+(?:[^;&|\s]*[:._-])?(?:up|start|serve|services|infra)\b/,
+  /(?:^|[;&|]\s*|\s)nohup\s/,
+  /(?:^|[^&])&\s*$/,
+];
+
+export function startsService(command: string): boolean {
+  const folded = foldCommand(command);
+  return SERVICE_STARTS.some((pattern) => pattern.test(folded));
+}
+
+/**
  * The environment half of a baseline's reuse key (control-tower phase 105,
  * #190 ask 3): a measurement stands in for another only when both ran under
  * the same environment — the machine (platform, architecture, the console's
  * Node), the variables in `ENV_DIGEST_KEYS` as the commands receive them, and
  * the `Setup:` preamble that brought the stack up. Sixteen hex characters.
  */
-export function verifyEnvDigest(opts: { env?: NodeJS.ProcessEnv; setupText?: string }): string {
+export function verifyEnvDigest(opts: {
+  env?: NodeJS.ProcessEnv; setupText?: string;
+  /**
+   * Which of the `Setup:` commands are part of the key (steady-console phase
+   * 20, #697): `all` (the default), `services` — only those that start a
+   * service a line may reach (`startsService`), or `none` — for a full-suite
+   * verb that brings up its own services (`selfServicedSuite`). A phase's
+   * install line says nothing about what a suite measures, and two phases
+   * whose Setup differed only there measured one tree twice.
+   */
+  setup?: 'all' | 'services' | 'none';
+}): string {
   const { env } = commandEnv(opts.env);
-  const setup = opts.setupText?.trim() ? extractCommands(opts.setupText, 'setup').commands.map(foldCommand) : [];
+  const which = opts.setup ?? 'all';
+  const named = which !== 'none' && opts.setupText?.trim() ? extractCommands(opts.setupText, 'setup').commands : [];
+  const setup = (which === 'services' ? named.filter(startsService) : named).map(foldCommand);
   const facts = {
     platform: process.platform, arch: process.arch, node: process.version,
     env: Object.fromEntries(ENV_DIGEST_KEYS.map((key) => [key, env[key] ?? null])),
@@ -2664,8 +3572,94 @@ export function verifyEnvDigest(opts: { env?: NodeJS.ProcessEnv; setupText?: str
  * which rung it took, because a 124 that does not say whether the children
  * were reaped is a 124 nobody can act on.
  */
+/**
+ * A cut line's process tree, read ONCE before the first signal (steady-console
+ * phase 18, #480): its descendants by parent pid. Measured: a cut §Verification
+ * line's Playwright `webServer` had called `setsid`, so it sat in a process
+ * group of its own; the ladder signalled the line's group, the server kept its
+ * port, and the retry met `EADDRINUSE` on it. Now every process group among the
+ * descendants is handed to the ladder (`also`), and whatever is left after it
+ * is NAMED, with the ports it still holds.
+ *
+ * The one read before the signal is the process table and nothing else: a
+ * stop is a person's, and every millisecond before its first signal is a
+ * millisecond the command outlives it (measured: an `lsof` there, slow under
+ * load, let a stopped phase's baseline outlive its stop by seconds). The
+ * listeners are asked after the ladder, and only when something survived it.
+ */
+type CutTree = { leader: number; rows: ProcessRow[] };
+
+/** A zombie has exited and holds nothing; `ps` prints it `<defunct>`. */
+const DEFUNCT = /<defunct>/;
+
+async function cutTreeOf(leader: number): Promise<CutTree | null> {
+  const table = await processTable().catch(() => null);
+  if (!table) return null;
+  return { leader, rows: descendantsOf(table, leader).filter((row) => !DEFUNCT.test(row.command)) };
+}
+
+/** Every process group among a tree's descendants but the leader's own — the ladder's `also`. */
+function groupsOf(tree: CutTree): number[] {
+  return [...new Set(tree.rows.map((row) => row.pgid))].filter((pgid) => pgid > 1 && pgid !== tree.leader);
+}
+
+/**
+ * When a running line's listening ports are first sampled, and how often after
+ * (steady-console phase 20, #428): once it is up — a process a moment old
+ * listens on nothing yet — then every 30 s.
+ */
+export const PORT_SAMPLE_FIRST_MS = 1_000;
+export const PORT_SAMPLE_EVERY_MS = 30_000;
+
+/**
+ * The lowest port a kernel hands out for `listen(0)` on Linux (32768–60999)
+ * and macOS (49152–65535). A port at or above it is a test server's own pick,
+ * which no other run will ask for, so a line's sample keeps only the ports
+ * below it: the fixed ones a session's run of the same line binds too (#428).
+ */
+export const EPHEMERAL_PORT_FLOOR = 32_768;
+
+/** How long the survivors' read gives a SIGKILL to land, and how often it looks. */
+const SURVIVOR_SETTLE_MS = 1_000;
+const SURVIVOR_POLL_MS = 250;
+
+/**
+ * What a cut tree left alive after the ladder (#480): a recorded descendant
+ * still there — the same pid AND the same start time, so a recycled pid is
+ * nobody's survivor — with its pid, its command line and the ports it still
+ * listens on (asked only once something survived).
+ */
+async function survivorsOf(tree: CutTree, line: string): Promise<VerifySurvivor[]> {
+  for (let waited = 0; ; waited += SURVIVOR_POLL_MS) {
+    const table = await processTable().catch(() => null);
+    if (!table) return [];
+    const alive = tree.rows.flatMap((row) => {
+      const still = table.find((other) => other.pid === row.pid && other.startedMs === row.startedMs && !DEFUNCT.test(other.command));
+      return still ? [{ pid: row.pid, command: still.command }] : [];
+    });
+    if (!alive.length) return [];
+    if (waited >= SURVIVOR_SETTLE_MS) {
+      const after = (await listeners().catch(() => null)) ?? [];
+      const found = alive.map((one) => ({
+        ...one,
+        ports: [...new Set(after.filter((entry) => entry.pid === one.pid).map((entry) => entry.port))].sort((a, b) => a - b),
+      }));
+      // Remembered, so a later line red on a survivor's port names who left it (N-33).
+      for (const one of found) noteSurvivor(one.pid, table.find((row) => row.pid === one.pid)?.startedMs ?? null, condense(line));
+      return found;
+    }
+    await new Promise<void>((done) => { setTimeout(done, SURVIVOR_POLL_MS); });
+  }
+}
+
+/** A survivor as a sentence's clause: `4242 node dev-server.js on port 3101`. */
+export function survivorWords(survivor: VerifySurvivor): string {
+  const ports = survivor.ports.length ? ` on port${survivor.ports.length === 1 ? '' : 's'} ${survivor.ports.join(', ')}` : '';
+  return `${survivor.pid} ${condense(survivor.command).slice(0, 120)}${ports}`;
+}
+
 function runOne(
-  command: string, opts: VerifyOptions, stage: 'setup' | 'verify' = 'verify', keepLog = true,
+  command: string, opts: VerifyOptions, stage: 'setup' | 'verify' = 'verify', keepLog = true, watch?: DockerWatch,
 ): Promise<VerifyRun> {
   const started = Date.now();
   const { env, added } = commandEnv(opts.env);
@@ -2681,7 +3675,8 @@ function runOne(
     let out = '';
     let err = '';
     let bytes = 0;
-    let cut: 'timeout' | 'abort' | null = null;
+    // `docker`: a docker client sat below the line while the engine did not answer (#470).
+    let cut: 'timeout' | 'abort' | 'docker' | null = null;
     let how: LadderEnding | undefined;
     let settled = false;
     // What the output names as failing, read off the WHOLE stream — the tail
@@ -2700,7 +3695,9 @@ function runOne(
     // the same pid, and every process the command forks inherits the priority
     // from its first instruction — no window in which it ran at full speed.
     const niced = opts.nice && existsSync(NICE_BIN) ? [NICE_BIN, '-n', String(opts.nice)] : [];
-    const argv = [...niced, 'bash', '-c', command];
+    // The wrapper is the vetted bash by path (#509, N-53); what the line itself
+    // names is found through its own PATH, as the session would find it.
+    const argv = [...niced, vettedBash(), '-c', command];
     const child = spawn(argv[0]!, argv.slice(1), {
       cwd: opts.cwd,
       detached: true,
@@ -2709,6 +3706,39 @@ function runOne(
     });
     if (child.pid) {
       try { opts.onChild?.(child.pid, command, stage); } catch { /* a listener never stops the command */ }
+    }
+
+    // The ports the line's tree listens on (steady-console phase 20, #428):
+    // sampled once it is up and every 30 s — `listeners()` ∩ the leader's
+    // descendants, below `EPHEMERAL_PORT_FLOOR`. Beside the line, never on a cut's path: nothing waits for a
+    // sample, and none starts once the line is cut or settled.
+    const ports = new Set<number>();
+    const portSample = stage === 'verify' && opts.portSample !== false && child.pid != null
+      ? { firstMs: opts.portSample?.firstMs ?? PORT_SAMPLE_FIRST_MS, everyMs: opts.portSample?.everyMs ?? PORT_SAMPLE_EVERY_MS }
+      : null;
+    let portSampling = false;
+    let portTimer: NodeJS.Timeout | null = null;
+    const samplePorts = async (): Promise<void> => {
+      if (settled || cut || ending || portSampling || child.pid == null) return;
+      portSampling = true;
+      try {
+        const table = await processTable().catch(() => null);
+        if (!table || settled || cut) return;
+        const tree = new Set([child.pid, ...descendantsOf(table, child.pid).map((row) => row.pid)]);
+        const heard = await listeners().catch(() => null);
+        for (const entry of heard ?? []) if (tree.has(entry.pid) && entry.port < EPHEMERAL_PORT_FLOOR) ports.add(entry.port);
+      } finally {
+        portSampling = false;
+      }
+    };
+    if (portSample) {
+      const tick = (): void => {
+        void samplePorts();
+        portTimer = setTimeout(tick, portSample.everyMs);
+        portTimer.unref?.();
+      };
+      portTimer = setTimeout(tick, portSample.firstMs);
+      portTimer.unref?.();
     }
 
     // `execFile`'s maxBuffer, kept by hand: stop ACCUMULATING past the cap
@@ -2749,6 +3779,23 @@ function runOne(
       }, () => { /* the process vanished mid-ladder; `how` stays unset */ });
       return ending;
     };
+    // A CUT — the clock, the abort, the engine — reads the tree once before
+    // its first signal (#480), hands the ladder every process group among the
+    // leader's descendants, and names what is left after it.
+    let survivors: VerifySurvivor[] = [];
+    const cutTree = (): Promise<void> => {
+      if (ending || child.pid == null) return ending ?? Promise.resolve();
+      const leader = child.pid;
+      ending = (async () => {
+        const tree = await cutTreeOf(leader);
+        const also = tree ? groupsOf(tree) : [];
+        try {
+          how = await killLadder(leader, { killAfterMs: KILL_GRACE_MS, interrupt: false, ...(also.length ? { also } : {}) });
+        } catch { /* the process vanished mid-ladder; `how` stays unset */ }
+        if (tree?.rows.length) survivors = await survivorsOf(tree, command).catch(() => []);
+      })();
+      return ending;
+    };
 
     // The leader's own exit, from `exit` — the code the line is judged on even
     // when something it left behind keeps its streams open (#168).
@@ -2786,18 +3833,42 @@ function runOne(
       return reaping;
     };
 
-    const end = (reason: 'timeout' | 'abort'): void => {
+    const end = (reason: 'timeout' | 'abort' | 'docker'): void => {
       if (settled || cut) return;
       // The leader exited BEFORE the clock: its code stands and what is left is
       // a straggler's, never a cut — tamagui P4's sweep had passed (#168).
-      if (reason === 'timeout' && leaderCode !== null) { void reap(); return; }
+      if (reason !== 'abort' && leaderCode !== null) { void reap(); return; }
       cut = reason;
       if (child.pid == null) return;
-      void ladder().then(() => { if (!settled) letGo(); });
+      void cutTree().then(() => { if (!settled) letGo(); });
     };
 
     const timer = setTimeout(() => { end('timeout'); }, timeoutMs);
     timer.unref?.();
+    // A line that hides its Docker call (`task verify:local`) is judged by fact
+    // while it runs (#470): its process group is listed every `everyMs`, and a
+    // docker client alive in two samples running, while the engine does not
+    // answer a probe, ends the line as `DOCKER_DOWN` — in about a minute, not
+    // at its clock, and never retried. Never by the engine's state alone: a
+    // hung line with no client below it is still cut at its limit.
+    let clients = new Set<number>();
+    let sampling = false;
+    const sampler = watch && child.pid ? setInterval(() => {
+      if (settled || cut || sampling || child.pid == null) return;
+      sampling = true;
+      void (async () => {
+        try {
+          const members = await groupMembers(child.pid!).catch(() => []);
+          const now = new Set(members.filter((member) => DOCKER_CLIENTS.has(member.comm ?? '')).map((member) => member.pid));
+          const stayed = [...now].some((pid) => clients.has(pid));
+          clients = now;
+          if (stayed && !settled && !cut && !(await watch.probe()).ok) end('docker');
+        } finally {
+          sampling = false;
+        }
+      })();
+    }, watch.everyMs) : null;
+    sampler?.unref?.();
     const onAbort = (): void => { end('abort'); };
     opts.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -2813,6 +3884,8 @@ function runOne(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (sampler) clearInterval(sampler);
+      if (portTimer) clearTimeout(portTimer);
       if (drain) clearTimeout(drain);
       if (ending) await ending;
       opts.signal?.removeEventListener('abort', onAbort);
@@ -2821,10 +3894,18 @@ function runOne(
         ...(stragglers.length ? [`[left ${stragglers.length} process${stragglers.length === 1 ? '' : 'es'} in its group after it exited `
           + `(${stragglers.map((entry) => `${entry.pid}${entry.comm ? ` ${entry.comm}` : ''}`).join(', ')}) — stopped]`] : []),
         ...(heldOutside ? ['[a process outside its group still held its output when it ended — let go, not waited on]'] : []),
+        ...(survivors.length ? [`[left ${survivors.length} process${survivors.length === 1 ? '' : 'es'} alive after its cut: `
+          + `${survivors.map(survivorWords).join('; ')}]`] : []),
       ];
       const output = [`${out}${err}`.trim(), ...notes].filter(Boolean).join('\n');
       const failures = [...new Set([...failingOut.end(), ...failingErr.end()])].slice(0, FAILURE_CAP);
       if (stragglers.length) log.warn('verify.stragglers', { command: condense(command), pids: stragglers.map((entry) => entry.pid) });
+      if (survivors.length) {
+        log.warn('verify.survivors', {
+          command: condense(command),
+          survivors: survivors.map((one) => ({ pid: one.pid, command: one.command.slice(0, 200), ports: one.ports })),
+        });
+      }
       const ok = !killed && code === 0;
       // The log stays only where it says something a session needs: a red
       // line with output. Everything else is deleted before the result exists.
@@ -2840,14 +3921,19 @@ function runOne(
         ok,
         code: killed ? 124 : code,
         ms: Date.now() - started,
-        output: boundedOutput(killed ? `[timed out or cancelled]\n${output}` : output, logPath, bytes),
+        output: boundedOutput(killed
+          ? `${cut === 'docker' ? '[ended: a docker client waited on an engine that does not answer]' : '[timed out or cancelled]'}\n${output}`
+          : output, logPath, bytes),
         ...(how && killed ? { how } : {}),
         // The CLOCK cut it — not the abort signal, and not an exit 124 of its
         // own (control-tower phase 83, #95). Only this is `verify-timeout`.
         ...(cut === 'timeout' && !opts.signal?.aborted ? { timedOut: true } : {}),
+        ...(cut === 'docker' && !opts.signal?.aborted ? { environment: DOCKER_DOWN } : {}),
         limitMs: timeoutMs,
         ...(failures.length ? { failures } : {}),
         ...(stragglers.length ? { stragglers } : {}),
+        ...(survivors.length ? { survivors } : {}),
+        ...(ports.size ? { ports: [...ports].sort((a, b) => a - b) } : {}),
       });
     };
 
@@ -2877,7 +3963,7 @@ function runOne(
  */
 export async function runSingleCommand(
   command: string, opts: VerifyOptions,
-): Promise<{ refused?: string; ok: boolean; code?: number; detail?: string; ms?: number }> {
+): Promise<{ refused?: string; ok: boolean; code?: number; detail?: string; ms?: number; timedOut?: true; limitMs?: number }> {
   const refused = judgeCommand(command);
   if (refused) return { ok: false, refused };
   // No log: a watch ref re-runs on a timer, and its detail is 400 characters.
@@ -2886,10 +3972,54 @@ export async function runSingleCommand(
     ok: run.ok,
     code: run.code,
     ms: run.ms,
+    // Its clock cut it — not a red (steady-console phase 18, #442) — and the
+    // limit it ran under, so the caller can say which.
+    ...(run.timedOut ? { timedOut: true as const } : {}),
+    limitMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     // The tail, condensed: this rides a journal line and a resume brief, not a
     // log pane. A whole suite's output in an errand is an errand nobody reads.
     detail: `exit ${run.code}${run.output ? ` — ${condense(run.output.slice(-400))}` : ''}`,
   };
+}
+
+/** One read of CI's verdict for a line — a failed read is no verdict, never a red. */
+async function ciRead(ci: { read: () => Promise<VerifyRun | null> }): Promise<VerifyRun | null> {
+  try { return await ci.read(); } catch { return null; }
+}
+
+/**
+ * Watch CI's verdict while a line waits for its seat (steady-console phase 47,
+ * #699): every `everyMs`, until a verdict lands — then `cut` aborts the seat
+ * wait — or `stop()` (the seat came first) or the pass's signal ends it.
+ * `landed` answers the verdict, or null.
+ */
+function watchCi(
+  ci: { read: () => Promise<VerifyRun | null>; everyMs: number }, cut: AbortController, signal?: AbortSignal,
+): { landed: Promise<VerifyRun | null>; stop: () => void } {
+  let stopped = false;
+  let wake: (() => void) | null = null;
+  // Settled by the verdict, or by `stop()` at once — never left waiting on a
+  // read still in flight when the seat came first.
+  let settle!: (row: VerifyRun | null) => void;
+  const landed = new Promise<VerifyRun | null>((resolve) => { settle = resolve; });
+  const stop = (): void => { stopped = true; wake?.(); settle(null); };
+  void (async (): Promise<void> => {
+    while (!stopped && !signal?.aborted) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(10, ci.everyMs));
+        wake = () => { clearTimeout(timer); resolve(); };
+      });
+      if (stopped || signal?.aborted) break;
+      const row = await ciRead(ci);
+      if (row && !stopped) {
+        settle(row);
+        cut.abort();
+        return;
+      }
+    }
+    settle(null);
+  })();
+  return { landed, stop };
 }
 
 /**

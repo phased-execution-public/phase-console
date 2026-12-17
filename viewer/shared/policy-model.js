@@ -315,10 +315,13 @@ export const POLICY_TABLE = Object.freeze([
     class: 'entitlement-wall',
     decisionKey: 'accounts',
     journal: 'run.account-retired',
-    situations: ['resource-wall:auth'],
+    // The identity park was a `resource-wall:auth` errand until it became its
+    // own situation (steady-console phase 5): the same row governs it.
+    situations: ['resource-wall:auth', 'identity-changed'],
     automatic: [],
     blurb:
-      'An organisation refuses the account: retire it for the run, switch by rank, break the circuit by orgId.',
+      'An organisation refuses the account: retire it for the run, switch by rank, break the circuit by orgId. ' +
+      "A login that now answers somebody else is a person's choice of the two ways on.",
   },
   {
     class: 'resource-wall',
@@ -1037,6 +1040,108 @@ const PUSH_NEGATION =
 /** A branch name as a row writes one: no space, no refspec colon, no glob, not an option. */
 const BRANCH_NAME = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$/;
 
+/** A backticked span, or one character that is neither a backtick nor a colon: an opener's `what … names` part. */
+const NOT_A_COLON = String.raw`(?:[^:\x60]|\x60[^\x60]*\x60)*?`;
+
+/**
+ * The opener that INTRODUCES a clause's granted items and negates nothing
+ * (steady-console phase 9, N-2): `deny, except`, `deny except`, and `except
+ * what … names:` — fleet-zero-2026-12's "deny, except what `**May publish:**`
+ * names: the exact run-branch push, …". Read as the clause's refusal, it made
+ * every item after it refused; it is the list's opener. A negation INSIDE an
+ * item keeps its meaning.
+ */
+const EXCEPT_OPENER = new RegExp(
+  String.raw`^\s*(?:deny\b\s*,?\s*except\b(?:\s+what\b${NOT_A_COLON}\bnames?\s*:)?|except\s+what\b${NOT_A_COLON}\bnames?\s*:)\s*`,
+  'i',
+);
+
+/** An item that OPENS with a refusal qualifies the item before it: "…, except phases 30 and 31", "…, and never push to …". */
+const ITEM_REFUSAL =
+  /^\s*(?:(?:and|or|but)\s+)?(?:never|not|no|nor|deny|denies|denied|refuse[sd]?|forbid(?:s|den)?|except|without)\b/i;
+
+/**
+ * A clause's ITEMS (steady-console phase 9, N-2): its comma-separated parts,
+ * outside backticks. Three commas do not end an item — one inside a phase
+ * list (`in phases 13, 30, 38 and 40`), one before the next backticked name
+ * of a list (`` push to `a`, `b` ``), which continues the list, and one before
+ * a refusal (`ITEM_REFUSAL`), which qualifies the item it follows.
+ * @param {string} text
+ * @returns {string[]}
+ */
+function itemsOf(text) {
+  /** @type {string[]} */
+  const parts = [];
+  let current = '';
+  let quoted = false;
+  for (const char of text) {
+    if (char === '`') quoted = !quoted;
+    if (!quoted && char === ',') {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  parts.push(current);
+  /** @type {string[]} */
+  const items = [];
+  for (const part of parts) {
+    const previous = items.length ? items[items.length - 1] : null;
+    const continues =
+      previous !== null &&
+      ((/\d\s*$/.test(previous) && /^\s*(?:(?:and|or|&|\+)\s+)?!?\s*\d/i.test(part)) ||
+        (/`\s*$/.test(previous) && /^\s*(?:(?:and|or|&|\+)\s+)?`/i.test(part)) ||
+        ITEM_REFUSAL.test(part));
+    if (continues) items[items.length - 1] = `${previous},${part}`;
+    else items.push(part);
+  }
+  return items;
+}
+
+/**
+ * Every push-bearing clause of a row, as its items (steady-console phase 9,
+ * N-2): the clause's LEADING phase qualifier (`Phases 4/17 —`, #205), which
+ * scopes every item of it, and its items after the opener — the `deny,
+ * except …:` that introduces them, read as no refusal (`EXCEPT_OPENER`).
+ * @param {string} value
+ * @returns {{ lead: PhaseScope | null; items: string[] }[]}
+ */
+function pushClauses(value) {
+  return clausesOf(value).map((clause) => {
+    let body = clause.replace(/\*\*/g, '');
+    const lead = leadingPhases(body);
+    if (lead) body = body.slice(lead.length);
+    const opener = EXCEPT_OPENER.exec(body);
+    if (opener) body = body.slice(opener[0].length);
+    // A leading list written after the opener ("deny, except: Phase 4 — …") scopes the clause as well.
+    const after = !lead && opener ? leadingPhases(body) : null;
+    if (after) body = body.slice(after.length);
+    return { lead: (lead ?? after)?.scope ?? null, items: itemsOf(body) };
+  });
+}
+
+/**
+ * Does an item hold for this phase? Its clause's leading list (#205), and the
+ * item's OWN phases — those written in it, less what its own refusal names —
+ * never another item's. Every phase when the caller names none.
+ * @param {PhaseScope | null} lead
+ * @param {string} item
+ * @param {ExceptionContext} ctx
+ */
+function itemHolds(lead, item, ctx) {
+  if (typeof ctx.phase !== 'number') return true;
+  if (lead && !exceptionHolds(lead, ctx.phase, ctx)) return false;
+  const own = grantScope(item);
+  return !own || exceptionHolds(own, ctx.phase, ctx);
+}
+
+/** The run branch written before its verb: "the exact run-branch push", "the run branch pushes". */
+const RUN_BRANCH_PUSH = /\b(?:the\s+)?(?:exact\s+)?run[\s-]branch\s+push(?:es)?\b/gi;
+
+/** A backticked name written right before its verb: "the `pe/x` push", "`rel/x` pushes". */
+const NAMED_PUSH = /`([^`]+)`\s+push(?:es)?\b/g;
+
 /**
  * The branches a `permission.destructive` value names as ones a session may
  * push to (control-tower phase 84, #112).
@@ -1051,39 +1156,52 @@ const BRANCH_NAME = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$/;
  * branch pushes to `pe/vca-refactor` + `fix/vca-backend-gaps`, hub `main`
  * pathspec pushes" names the two branches and not the other repository's trunk.
  *
- * With `ctx.phase`, a clause qualified for OTHER phases — `Phases 4/17 — push
- * to `release/x`` — names nothing for this one (control-tower phase 107, #205:
- * a phase-qualified list is read per phase, a named set through
- * `ctx.releasePhases`); an unqualified clause is every phase's.
+ * A branch may also be named BEFORE the verb (steady-console phase 9, N-2):
+ * "the (exact) run-branch push(es)" and "the run branch push(es)" are
+ * `ctx.runBranch`, and a backticked name right before "push(es)" is that
+ * branch — "the `pe/x` push" — under the same negation and trunk rules.
+ *
+ * With `ctx.phase`, a clause is read ITEM BY ITEM (`itemsOf`; N-2): an item's
+ * own phase list scopes that item alone, a LEADING list — `Phases 4/17 — push
+ * to `release/x`` — scopes every item of its clause (control-tower phase 107,
+ * #205; a named set through `ctx.releasePhases`), and an opening `deny,
+ * except …` introduces the items and negates nothing. An unqualified item is
+ * every phase's.
  * @param {string | null | undefined} value
  * @param {ExceptionContext & { runBranch?: string | null }} [ctx]
  * @returns {string[]}
  */
 export function destructivePushBranches(value, ctx = {}) {
   if (typeof value !== 'string' || !value) return [];
-  const phase = typeof ctx.phase === 'number' ? ctx.phase : null;
   /** @type {Set<string>} */
   const out = new Set();
-  for (const clause of clausesOf(value)) {
-    const plain = clause.replace(/\*\*/g, '');
-    if (phase !== null) {
-      const scope = leadingPhases(plain)?.scope ?? grantScope(plain);
-      if (scope && !exceptionHolds(scope, phase, ctx)) continue;
-    }
-    // `Bash(git push:*)` of `pe/x` names its branch as `git push` of it does (#276).
-    const phrase = /\bpush(?:es)?(?::\*\))?`?\s+(?:to|of)\s+/gi;
-    for (let hit = phrase.exec(plain); hit; hit = phrase.exec(plain)) {
-      if (PUSH_NEGATION.test(plain.slice(0, hit.index))) continue;
-      const rest = plain.slice(hit.index + hit[0].length);
-      if (/^(?:the\s+)?run\s+branch\b/i.test(rest)) {
-        if (ctx.runBranch) out.add(ctx.runBranch);
-        continue;
+  const named = (raw) => {
+    const name = raw.trim().replace(/^refs\/heads\//, '');
+    if (BRANCH_NAME.test(name) && !TRUNK_BRANCHES.includes(/** @type {never} */ (name))) out.add(name);
+  };
+  for (const { lead, items } of pushClauses(value)) {
+    for (const item of items) {
+      if (!itemHolds(lead, item, ctx)) continue;
+      const refused = (index) => PUSH_NEGATION.test(item.slice(0, index));
+      // `Bash(git push:*)` of `pe/x` names its branch as `git push` of it does (#276).
+      const phrase = /\bpush(?:es)?(?::\*\))?`?\s+(?:to|of)\s+/gi;
+      for (let hit = phrase.exec(item); hit; hit = phrase.exec(item)) {
+        if (refused(hit.index)) continue;
+        const rest = item.slice(hit.index + hit[0].length);
+        if (/^(?:the\s+)?run\s+branch\b/i.test(rest)) {
+          if (ctx.runBranch) out.add(ctx.runBranch);
+          continue;
+        }
+        const list = /^`([^`]+)`((?:\s*(?:\+|,|&|\band\b|\bor\b)\s*`[^`]+`)*)/i.exec(rest);
+        if (!list) continue;
+        for (const raw of [list[1], ...[...list[2].matchAll(/`([^`]+)`/g)].map((m) => m[1])]) named(raw);
       }
-      const list = /^`([^`]+)`((?:\s*(?:\+|,|&|\band\b|\bor\b)\s*`[^`]+`)*)/i.exec(rest);
-      if (!list) continue;
-      for (const raw of [list[1], ...[...list[2].matchAll(/`([^`]+)`/g)].map((m) => m[1])]) {
-        const name = raw.trim().replace(/^refs\/heads\//, '');
-        if (BRANCH_NAME.test(name) && !TRUNK_BRANCHES.includes(/** @type {never} */ (name))) out.add(name);
+      // Before the verb (N-2): the run branch's push, and a backticked branch's.
+      for (const hit of item.matchAll(RUN_BRANCH_PUSH)) {
+        if (!refused(hit.index ?? 0) && ctx.runBranch) out.add(ctx.runBranch);
+      }
+      for (const hit of item.matchAll(NAMED_PUSH)) {
+        if (!refused(hit.index ?? 0)) named(hit[1]);
       }
     }
   }
@@ -1099,9 +1217,13 @@ export function isTrunkBranch(name, baseBranch = null) {
   return TRUNK_BRANCHES.includes(/** @type {never} */ (name)) || (Boolean(baseBranch) && name === baseBranch);
 }
 
-/** The phases written right after a named branch: `` `main` by phase 34``, `` `main` in phases 35 and 144``, `` `main` by 35 and 38``. */
+/**
+ * The phases written right after a named branch: `` `main` by phase 34``, `` `main` in phases 35 and 144``,
+ * `` `main` by 35 and 38`` — or right after its verb, when the branch is named before it
+ * (steady-console phase 9, N-2): `` the hub `main` push in Phases 24 and 28``.
+ */
 const TRUNK_QUALIFIER = new RegExp(
-  String.raw`^(?:\s*(?:\+|,|&|\band\b|\bor\b)\s*\x60[^\x60]+\x60)*\s*\(?\s*(?:(?:by|in|for|during)\s+(?:phases?\s+)?|[—–]\s*phases?\s+)(${PHASE_LIST})`,
+  String.raw`^(?:\s*(?:\+|,|&|\band\b|\bor\b)\s*\x60[^\x60]+\x60)*(?:\s+push(?:es)?\b)?\s*\(?\s*(?:(?:by|in|for|during)\s+(?:phases?\s+)?|[—–]\s*phases?\s+)(${PHASE_LIST})`,
   'i',
 );
 
@@ -1110,27 +1232,43 @@ const TRUNK_QUALIFIER = new RegExp(
  * PHASE (one-pool phase 2, #276). A trunk (`TRUNK_BRANCHES`, and the run's base
  * branch, `ctx.baseBranch`) is answered from a row only by a clause about
  * pushing that NAMES it, backticked, with its phases right after it — this
- * plan's "`main` by phase 34", the issue's "push `main` in phases 35 and 144" —
- * and before the clause's refusal. Never by a whole `Bash(git push:*)` rule, a
- * branch-scoped one or a trunk written without phases, and never without a
- * phase: the trunk push is the one publish nothing quietly undoes.
+ * plan's "`main` by phase 34", the issue's "push `main` in phases 35 and 144",
+ * fleet-zero's "the hub `main` push in Phases 24 and 28" — and before its
+ * item's refusal, less the phases that refusal names. Never by a whole
+ * `Bash(git push:*)` rule, a branch-scoped one or a trunk written without
+ * phases, and never without a phase: the trunk push is the one publish nothing
+ * quietly undoes. Read item by item, like the branches (`itemsOf`; N-2): an
+ * opening `deny, except …` introduces the items and refuses none of them.
  * @param {string | null | undefined} value
  * @param {ExceptionContext & { baseBranch?: string | null }} [ctx]
  * @returns {string[]}
  */
 export function destructiveTrunkPushes(value, ctx = {}) {
   if (typeof value !== 'string' || !value || typeof ctx.phase !== 'number') return [];
+  const phase = ctx.phase;
   /** @type {Set<string>} */
   const out = new Set();
-  for (const clause of clausesOf(value)) {
-    const plain = clause.replace(/\*\*/g, '');
-    if (!/\bpush/i.test(plain)) continue;
-    const granted = plain.slice(0, refusalAt(plain));
-    for (const found of granted.matchAll(/`([^`]+)`/g)) {
-      const name = found[1].trim().replace(/^refs\/heads\//, '');
-      if (!isTrunkBranch(name, ctx.baseBranch)) continue;
-      const qualifier = TRUNK_QUALIFIER.exec(granted.slice((found.index ?? 0) + found[0].length));
-      if (qualifier && phaseNumbers(qualifier[1]).includes(ctx.phase)) out.add(name);
+  for (const { lead, items } of pushClauses(value)) {
+    if (!items.some((item) => /\bpush/i.test(item))) continue;
+    if (lead && !exceptionHolds(lead, phase, ctx)) continue;
+    for (const item of items) {
+      const at = refusalAt(item);
+      const granted = item.slice(0, at);
+      // What the item's own refusal names is taken away: "`main` in phases 4–33, except phases 30 and 31".
+      // A refused set this context cannot resolve might be this phase: then nothing holds.
+      const refused = refusedPhases(item.slice(at));
+      if (
+        refused &&
+        (refused.phases.includes(phase) ||
+          refused.sets.some((set) => !setResolvable(set, ctx) || resolvedSet(set, ctx).includes(phase)))
+      )
+        continue;
+      for (const found of granted.matchAll(/`([^`]+)`/g)) {
+        const name = found[1].trim().replace(/^refs\/heads\//, '');
+        if (!isTrunkBranch(name, ctx.baseBranch)) continue;
+        const qualifier = TRUNK_QUALIFIER.exec(granted.slice((found.index ?? 0) + found[0].length));
+        if (qualifier && phaseNumbers(qualifier[1]).includes(phase)) out.add(name);
+      }
     }
   }
   return [...out];

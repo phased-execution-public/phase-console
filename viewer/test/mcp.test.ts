@@ -390,6 +390,23 @@ test('resolve() reports unknown and disabled ids instead of quietly dropping the
   await mcp.remove('beta');
 });
 
+test('*Not used here* is a mark on the server, carried by its view and kept across a restart — attaching it stays `enabled`’s (steady-console phase 27, N-26)', async () => {
+  const mcp = facade();
+  await mcp.add({ label: 'Gamma', transport: 'stdio', command: 'npx' });
+  assert.equal(mcp.isNotUsed('gamma'), false);
+  assert.equal(mcp.markNotUsed('gamma', true, 'operator'), true);
+  assert.equal(mcp.markNotUsed('ghost', true, 'operator'), false, 'an unknown server is refused');
+  const view = (await mcp.list()).find((server) => server.id === 'gamma')!;
+  assert.equal(view.notUsed?.by, 'operator');
+  assert.ok(Number.isFinite(Date.parse(view.notUsed?.at ?? '')), 'the mark says when');
+  assert.equal(view.enabled, true, 'the mark is not a switch-off');
+  // A second registry reading the same file sees the mark.
+  assert.equal(new McpStore().get('gamma')?.notUsed?.by, 'operator');
+  assert.equal(mcp.markNotUsed('gamma', false, 'operator'), true);
+  assert.equal((await mcp.list()).find((server) => server.id === 'gamma')!.notUsed, undefined, 'cleared, it is gone');
+  await mcp.remove('gamma');
+});
+
 test('preflight blocks on a server that needs authentication, and names it', async () => {
   const mcp = facade();
   await mcp.add({ label: 'ctx7', id: 'ctx7', transport: 'http', url: 'https://mcp.context7.com/mcp' });

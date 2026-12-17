@@ -695,7 +695,7 @@ test('CR-4: a phase parked on a plan window re-boards at the next reading once i
  * account has room (measured-console phase 24)
  * ------------------------------------------------------------------ */
 
-const { withSample } = await import('../server/accounts/usage.ts');
+import { withSample } from '../server/accounts/usage.ts';
 
 test('UW-6 (#388): a weekly wall 25 h off no longer declines a pool account with hours of room — the move need carry the work two hours, not the whole wait', async () => {
   const now = Date.parse('2026-10-18T01:03:00Z');

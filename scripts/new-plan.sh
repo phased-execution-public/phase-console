@@ -4,7 +4,33 @@
 set -euo pipefail
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-slug="${1:?usage: new-plan.sh <slug>}"
+
+usage() {
+  cat <<'USAGE'
+usage: new-plan.sh <slug>
+  Scaffold docs/plans/<slug>.md from the skill's templates/plan.md, under DOCS_ROOT
+  (else the repository root that owns docs/). Refuses to overwrite a plan.
+  <slug>      kebab-case, ^[a-z0-9][a-z0-9-]*$ (lowercase letters, digits, dashes);
+              a name ending -p<number> is refused: it is a lane branch's name
+  -h, --help  print this and exit
+USAGE
+}
+
+# 🔴 A flag is never a slug (#431, #427, #458): line 7 once read `--help` as the
+# slug and scaffolded docs/plans/--help.md, which every scan of open plans then
+# listed as active. Checked before anything is read or written. (A stray plan
+# file a flag left behind is a person's to delete: `rm -- 'docs/plans/--help.md'`.)
+case "${1-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+slug="${1-}"
+case "$slug" in
+  '')  usage >&2; exit 2 ;;
+  -*)  printf 'new-plan.sh: %s is a flag, not a plan slug\n' "$slug" >&2; usage >&2; exit 2 ;;
+  # The set is spelled out, not a range: [a-z] follows the locale's collation.
+  *[!abcdefghijklmnopqrstuvwxyz0123456789-]*)
+       printf 'new-plan.sh: %s is not a kebab-case slug\n' "$slug" >&2; usage >&2; exit 2 ;;
+esac
 
 # 🔴 A slug ending `-p<digits>` is a LANE branch's name (SWP-1). The console
 # mints `pe/<slug>` for a run and `pe/<slug>-p<N>` for phase N's lane, so a plan

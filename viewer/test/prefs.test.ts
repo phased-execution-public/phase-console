@@ -177,6 +177,9 @@ test('sanitiseAutomation is the single coercion table', () => {
     // The posture sweep's two opt-ins (P12) ship OFF: one lowers the proof bar
     // to the handoff, the other spends one more session's money.
     allowUnverifiedPhases: false, ladderExtendOnProgress: false,
+    // CI's verdict for a `# ci:` line (steady-console phase 47, #699) ships
+    // OFF on every console — an owner's decision — with no router.
+    ciVerdicts: false, ciRouter: '',
     // Three-valued since 3.5.0, and shipped on the middle one: a console
     // restart ASKS which interrupted runs to pick back up rather than silently
     // resuming them all. A stored `true` reads as `ask` too — see
@@ -479,6 +482,7 @@ test('every automation preference the loader accepts can also be SET', () => {
     isolationReclaim: 'never',
     settle: 'keep',
     worktreeSetup: 'npm ci',
+    ciRouter: 'node scripts/ci-route.mjs',
     worktreeRoot: 'state',
     worktreeRetention: 'prune',
     baseBranch: 'main',

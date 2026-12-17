@@ -25,6 +25,10 @@ import { stubRepo, VALIDATE_OK_SH } from './fixtures/repo.ts';
 const { Runner } = await import('../server/runner/runner.ts');
 const { accountPool, rankInPool } = await import('../server/runner/state.ts');
 const { RESET_MARGIN_MS } = await import('../server/runner/errors.ts');
+const { Accounts } = await import('../server/accounts/index.ts');
+const { withSample } = await import('../server/accounts/usage.ts');
+const { STATE_SANDBOX } = await import('./state-sandbox.ts');
+const { ALERT_PCT, SPILL_LAND_MAX_PCT, SPILL_COOLDOWN_MIN } = await import('../shared/ops-vocab.js');
 type SpawnFn = import('../server/runner/spawn.ts').SpawnFn;
 type SpawnRequest = import('../server/runner/spawn.ts').SpawnRequest;
 
@@ -312,19 +316,17 @@ test('AP-4: at a mid-phase wall the headroom-aware picker is asked WITH the pool
  * AP-11..15 — the spill's mechanics (measured-console phase 24, #420, #389)
  * ------------------------------------------------------------------ */
 
-const { Accounts } = await import('../server/accounts/index.ts');
-const { withSample } = await import('../server/accounts/usage.ts');
-const { STATE_SANDBOX } = await import('./state-sandbox.ts');
-const { SPILL_LAND_MAX_PCT, SPILL_COOLDOWN_MIN } = await import('../shared/ops-vocab.js');
+// The facade and the meters are loaded with the file's other modules, above its first test (steady-console phase 27).
 
 const HOUR = 3_600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 
-function facadeAt(now: { ms: number }) {
+function facadeAt(now: { ms: number }, extra: Partial<ConstructorParameters<typeof Accounts>[0]> = {}) {
   return new Accounts({
     platform: 'linux', exec: async () => ({ stdout: '' }), now: () => now.ms, usageBase: 'http://usage.invalid',
     fetchFn: (async () => { throw new TypeError('fetch failed'); }) as typeof fetch,
     learnedFile: join(STATE_SANDBOX, `learned-p24-${Math.random().toString(16).slice(2)}.json`),
+    ...extra,
   });
 }
 
@@ -499,6 +501,72 @@ test('AP-16 (B9): a session waits on a usage limit only until its pool next has 
     assert.ok(seen.length >= 1);
     for (const value of seen) assert.ok(Math.abs(Number(value) - 20 * 60_000) < 5_000, `about 20 min, read ${value}`);
     assert.deepEqual(asked[0], ['work', 'spare'], 'asked of the run\'s pool');
+  } finally { r.cleanup(); }
+});
+
+
+/* ------------------------------------------------------------------ *
+ * AP-18..20 — steady-console phase 27: a spill onto a window about to reset (#493), a paid key
+ * only where a person put it (N-20), and one login under two names is one member (N-26)
+ * ------------------------------------------------------------------ */
+
+test('AP-18 (#493): a spill lands above 85 % only on a window about to reset — idle, under 95 %, its weekly reset before the wall it leaves ends — and names the condition that failed', async () => {
+  const now = { ms: Date.parse('2026-12-14T08:00:00Z') };
+  const live: Record<string, number> = {};
+  const accounts = facadeAt(now, { liveSessions: () => live });
+  const leaving = await accounts.addToken('leaving', 'sk-ant-oat01-p27leavingvalue0000');
+  const target = await accounts.addToken('target', 'sk-ant-oat01-p27targetvalue00000');
+  try {
+    const wallEnds = now.ms + 20 * HOUR;
+    const five = iso(now.ms + 3 * HOUR);
+    meters(accounts, leaving.id, now.ms, { five_hour: { utilization: 30, resetsAt: five }, seven_day: { utilization: ALERT_PCT, resetsAt: iso(wallEnds) } });
+    const aim = (pct: number, resetsInHours: number) =>
+      meters(accounts, target.id, now.ms, { five_hour: { utilization: 10, resetsAt: five }, seven_day: { utilization: pct, resetsAt: iso(now.ms + resetsInHours * HOUR) } });
+    const ask = () => accounts.switchCandidates(leaving.id, undefined, {
+      nowMs: now.ms, until: wallEnds, pool: [leaving.id, target.id], floors: { [target.id]: 5 },
+    });
+    const declinedWhy = () => ask().declined.find((row) => row.id === target.id)?.why ?? '';
+
+    aim(91, 12);
+    const kept = ask();
+    assert.deepEqual(kept.ranked, [target.id], 'a 91 % window that resets 8 h before the wall it leaves ends is a landing');
+    assert.deepEqual(kept.landings, { [target.id]: { landing: 'near-reset', resetsAt: iso(now.ms + 12 * HOUR) } });
+
+    aim(91, 30);
+    assert.deepEqual(ask().ranked, [], 'a weekly window that outlives the wall is no near-reset landing');
+    assert.match(declinedWhy(), /91 % — a spill never lands above 85 % unless the window is about to reset, and its weekly window resets in 30 h, after the wall it would take the work from ends \(in 20 h\)/);
+
+    aim(91, 12);
+    live[target.id] = 1;
+    assert.deepEqual(ask().ranked, [], 'a target with a live lane is no near-reset landing');
+    assert.match(declinedWhy(), /1 lane is live on it/);
+    delete live[target.id];
+
+    aim(96, 12);
+    assert.deepEqual(ask().ranked, [], 'a target at 96 % is no near-reset landing');
+    assert.match(declinedWhy(), /it reads 96 %, at or over the 95 % a near-reset landing allows/);
+
+  } finally {
+    for (const id of [leaving.id, target.id]) await accounts.remove(id);
+    accounts.stop();
+  }
+
+  // The run's own record names the landing and its reset.
+  const r = stubbedPlan();
+  try {
+    const resetsAt = iso(Date.now() + 12 * HOUR);
+    const { instance, events } = runner(r, workingSession(r, []), {
+      checkAuth: async () => ({ loggedIn: true, checkedAt: '' }),
+      accountHeadroom: headroom(['work']),
+      switchCandidates: () => ({ ranked: ['spare'], declined: [], wake: null, landings: { spare: { landing: 'near-reset', resetsAt } } }),
+      leaveAccount: (accountId, leaving) => leave(accountId, leaving),
+    });
+    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going', accountId: 'work', accounts: POOL } as never);
+    await instance.wait();
+    const moved = journalled(events, 'run.account-switched')[0];
+    assert.equal(moved?.to, 'spare');
+    assert.equal(moved?.landing, 'near-reset');
+    assert.equal(moved?.landingResetsAt, resetsAt);
   } finally { r.cleanup(); }
 });
 

@@ -116,7 +116,9 @@ const HANDOFF_HEREDOC = [
   "s = re.sub(r'## Outstanding\\n', '## Outstanding\\n' + step + '\\n', s)",
   "open(p, 'w').write(s)",
   'EOF',
-].join('\n');
+].join('\n');const { matchedDenyRule } = await import('../server/runner/approvals.ts');
+
+
 
 test('AJ-1 (#189): a quoted here-doc\'s body is data — the handoff-writing python here-doc raises no card under a deny-by-default row, and matches no publishing rule', async () => {
   for (const command of [
@@ -276,7 +278,7 @@ test('AJ-8 (#189): a GLUED here-doc owner (no space before `<<`) never lets a pu
  * real shutdown still does.
  * ------------------------------------------------------------------ */
 
-const { matchedDenyRule } = await import('../server/runner/approvals.ts');
+
 
 const SHUTDOWN_SHAPES = [
   // A `phase-tasks.sh` reset whose task subjects name the word.

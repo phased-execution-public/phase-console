@@ -21,8 +21,9 @@
  * of fields and the rest travel under the index signature. `status` and
  * `closed` are named explicitly — the index signature types the rest
  * `unknown`, and closure is read by the nav counts, which cannot cast their
- * way to it.
- * @typedef {{ slug: string; title?: string; kind?: string; phases: number; ready: unknown[]; status?: string; closed?: boolean; [key: string]: unknown }} PlanSummary
+ * way to it. `hidden: true` is set only on `GET /api/plans?hidden=1`, on each plan this
+ * console hides (steady-console phase 7, N-33): the default answer leaves them out.
+ * @typedef {{ slug: string; title?: string; kind?: string; phases: number; ready: unknown[]; status?: string; closed?: boolean; hidden?: true; [key: string]: unknown }} PlanSummary
  */
 /** @typedef {PlanSummary[]} PlanList */
 
@@ -50,6 +51,7 @@
 /**
  * @typedef {object} PlanSummaryFull
  * @property {string} slug
+ * @property {true} [hidden] - this console hides the plan (steady-console phase 7, N-33); set only on `GET /api/plans?hidden=1`
  * @property {string} title
  * @property {string} kind
  * @property {string} [status]
@@ -228,12 +230,20 @@
  */
 
 /**
+ * An engine read that could not answer (steady-console phases 2 and 3) — the
+ * server's `Unreadable`. `no-answer` is a reader's word: a read that finished
+ * with nothing its mode can mean.
+ * @typedef {{ why: 'timeout' | 'signal' | 'crash-exit' | 'unrun' | 'spawn-failed' | 'no-answer'; code: number | null; signal: string | null; timedOut: boolean; stderrTail: string; ms: number; attempts: 1 | 2; script: string; mode: string }} EngineUnreadable
+ */
+
+/**
  * @typedef {object} LintResult
  * @property {boolean} ok
  * @property {string[]} issues
  * @property {string} summary
  * @property {boolean} [timedOut]
  * @property {boolean} [crashed] - the engine could not RUN (#17): the reading proves nothing, `ok` is true so nothing reads it as a broken plan; plan health reads "could not run", never red
+ * @property {EngineUnreadable} [unreadable] - how the read could not answer, when it could not (steady-console phase 2): `engine.died`'s classification
  * @property {{ at: number; revision: number }} [stale] - set when this is the last verdict that proved something, served while this revision's runs or after it timed out (#44)
  */
 
@@ -462,7 +472,7 @@
  * @property {RouteView} route
  * @property {SessionPlanView | null} batches
  * @property {PlanSizing} [sizing] - the sizing model as it reads this plan; absent from an older server
- * @property {string} boardText
+ * @property {string} [boardText] - the terminal's board, only when this revision's is already read (N-59); the page reads `GET /api/plans/<slug>/board`
  * @property {LintResult | null} lint
  * @property {HandoffRow[]} handoffs
  * @property {{ phase: number; title: string; status: string; link?: string }[]} index
@@ -470,6 +480,7 @@
  * @property {PlanCost} [cost] - what this plan cost, phase by phase; same optionality
  * @property {Forecast | null} [forecast] - when it finishes, and every assumption that date rests on
  * @property {import('./runs.js').RunForecastUsdView} [forecastUsd] - what each phase will likely cost, `estimated` (measured-console phase 23); absent from a free or older console
+ * @property {{ word: 'advisory' | 'hold' | 'off'; override: { off: true; by: string; at: string; door: string | null } | null }} [evaluator] - the plan's `**Evaluator:**` word and the owner's *Evaluator off for this plan* beside it (steady-console phase 26); absent from a free or older console
  * @property {{ phase: number; result: string; report?: string }[]} qa
  * @property {Record<number, number[]>} [qaHeld] - which phases each recorded verdict is holding, keyed by the phase whose verdict it is
  * @property {PhaseLock[]} locks
@@ -519,9 +530,12 @@
 /**
  * `phase-graph.sh --gate-status` for one phase.
  * @typedef {object} GateStatus
- * @property {string} kind
+ * @property {string} kind - `unreadable` when the read could not answer (steady-console phase 3, #508) — never a closed gate
  * @property {boolean} clear
- * @property {string} detail
+ * @property {string} detail - for `unreadable`, how the read failed, in one sentence
+ * @property {EngineUnreadable} [unreadable] - how the read could not answer, when it could not
+ * @property {number} [noteMax] - `GATE_NOTE_MAX` (`scripts/gates.env`): the one limit on an approval's note, which the Gate card counts against (steady-console phase 26, #568)
+ * @property {Delegation[]} [delegations] - the plan's live grants that reach this gate: who may approve it, and until when (#564)
  */
 
 /**
@@ -533,8 +547,9 @@
  * @typedef {object} GateApprovalBody
  * @property {boolean} approve
  * @property {string} [by]
- * @property {string} [note]
+ * @property {string} [note] - Kept whole (#568): at most `GATE_NOTE_MAX` characters (`scripts/gates.env`), refused over it, never cut.
  * @property {boolean} [continueRun]
+ * @property {string} [delegation] - A delegate's approval: the grant it is made under (steady-console phase 26, #564).
  */
 
 /**
@@ -543,6 +558,67 @@
  * @property {GateStatus | null} gate
  * @property {string} detail
  * @property {boolean} [resumed]
+ * @property {number} [status] - The refusal's HTTP status: 400 a note over the limit, 403 a delegation that does not carry the press.
+ * @property {string} [delegation] - The grant an approval was made under.
+ */
+
+
+/* ---------------- gate delegations (server/gate-delegations.ts) ----------------
+ * A person's standing word that a NAMED delegate may approve one plan's manual
+ * gates — and, as `covers` says, answer its approval cards — until an expiry
+ * (steady-console phase 26, #564, N-23). Written by `gate-approve.sh` alone into
+ * `docs/handoffs/<slug>/gate-delegations.md`; read by the engine. */
+
+/**
+ * One grant, with the state the engine computed for it now.
+ * @typedef {object} Delegation
+ * @property {string} id - Twelve hex characters.
+ * @property {string} slug
+ * @property {string} delegate
+ * @property {number[] | null} phases - null: every phase of the plan.
+ * @property {string | null} class - A word the gate's `Gate-check: manual <text>` must hold; null: any gate.
+ * @property {string[]} covers - `DELEGATION_COVERS` words.
+ * @property {string} expires - ISO 8601 UTC.
+ * @property {string} by - Who granted it.
+ * @property {string} granted
+ * @property {string} door - The door it was granted through: `console` or `terminal` for a grant that counts.
+ * @property {string | null} revoked - `<instant> by <who> (<door>)`.
+ * @property {'live' | 'expired' | 'revoked' | 'ignored'} state
+ * @property {string} why - The state's sentence.
+ * @property {string} [reaches] - With a phase asked: `yes`, or why it does not reach that gate.
+ */
+
+/**
+ * `GET /api/delegations` — every plan's grants; a plan whose grants could not be read is named, never read as holding none.
+ * @typedef {object} DelegationList
+ * @property {Delegation[]} grants
+ * @property {{ slug: string, detail: string }[]} unreadable
+ */
+
+/**
+ * `POST /api/plans/:slug/delegations` — a grant: a person's press only, priced high.
+ * @typedef {object} DelegationGrantBody
+ * @property {string} delegate
+ * @property {string} expires - `Nd`, a UTC date, or a UTC instant; at most `GATE_DELEGATION_MAX_DAYS` ahead.
+ * @property {number[]} [phases]
+ * @property {string} [class]
+ * @property {string[]} [covers]
+ * @property {string} [by]
+ */
+
+/**
+ * `POST /api/plans/:slug/delegations/:id/revoke` — from any door.
+ * @typedef {object} DelegationRevokeBody
+ * @property {string} [by]
+ */
+
+/**
+ * @typedef {object} DelegationOutcome
+ * @property {boolean} ok
+ * @property {number} status
+ * @property {string} detail
+ * @property {Delegation} [grant]
+ * @property {string} [error]
  */
 
 /* ---------------- review (server/review.ts) ----------------
@@ -847,6 +923,17 @@
  * @property {string} [stderr]
  */
 
+/**
+ * `POST /api/plans/:slug/visibility {hidden}` — hide the plan from this console, or show it again.
+ * @typedef {object} PlanVisibilityBody
+ * @property {boolean} hidden
+ */
+
+/**
+ * `changed` is false when the plan was already as asked. A plan with a live run is refused 409.
+ * @typedef {{ ok: true; slug: string; hidden: boolean; changed: boolean }} PlanVisibilityOutcome
+ */
+
 
 /**
  * Every route this family owns → the typedef its response is (and, for a write, the one it takes).
@@ -876,9 +963,16 @@ export const WIRE_ROUTES = Object.freeze({
   'GET /api/plans/:slug/landing/:file': { response: 'WireOpaque' },
   'GET /api/plans/:slug/gate/:phase': { response: 'GateRead' },
   'POST /api/plans/:slug/gate/:phase': { response: 'GateApprovalOutcome', body: 'GateApprovalBody' },
+  'GET /api/delegations': { response: 'DelegationList' },
+  'POST /api/plans/:slug/delegations': { response: 'DelegationOutcome', body: 'DelegationGrantBody' },
+  'POST /api/plans/:slug/delegations/:id/revoke': {
+    response: 'DelegationOutcome',
+    body: 'DelegationRevokeBody',
+  },
   'GET /api/plans/:slug/session-plan': { response: 'SessionPlanRead' },
   'GET /api/plans/:slug/lint': { response: 'LintRead' },
   'GET /api/plans/:slug/work': { response: 'PlanWork' },
   'POST /api/plans/:slug/qa-mode': { response: 'QaModeAnswer', body: 'QaModeBody' },
   'POST /api/plans/:slug/qa-waive': { response: 'QaWaiveOutcome', body: 'QaWaiveBody' },
+  'POST /api/plans/:slug/visibility': { response: 'PlanVisibilityOutcome', body: 'PlanVisibilityBody' },
 });

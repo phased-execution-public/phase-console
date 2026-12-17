@@ -97,7 +97,11 @@ function facts(over: Partial<Facts> = {}): Facts {
     },
     ...over,
   } as Facts;
-}
+}const { REPAIR_MAX_TURNS } = await import('../server/runner/runner-core.ts');
+const { newRun: newRepairRun, phaseRecord: repairRecord, saveRun: saveRepairRun, journalFile: repairJournal } =
+  await import('../server/runner/state.ts');
+
+
 
 /* ------------------------------------------------------------------ *
  * The taxonomy
@@ -116,6 +120,18 @@ test('every failure class has its own builder, and none of them is a copy', () =
   // Every class is titled for the UI, and the guard against adding a class and
   // forgetting the copy is that this map is exhaustive.
   for (const kind of RECOVERY_CLASSES) assert.ok(RECOVERY_TITLES[kind], kind);
+});
+
+test('RS-25 (steady-console phase 25, N-22): every recovery class\'s brief ends on the rule for asking — end the turn on the question, lettered, the recommended one marked', () => {
+  for (const kind of RECOVERY_CLASSES) {
+    const text = recoveryPrompt(facts({ class: kind, ...(kind === 'plan-repair' ? PLAN_REPAIR : {}) }));
+    assert.match(text, /this session has no question tool/, kind);
+    assert.match(text, /END YOUR TURN on the question/, kind);
+    assert.match(text, /lettered A\), B\)/, kind);
+    assert.match(text, /"\(Recommended\)" after the one you recommend/, kind);
+    assert.match(text, /types the chosen answer back here as your next prompt\.$/, `${kind}: the rule is the brief's last paragraph`);
+    assert.doesNotMatch(text, /ask here rather than guessing/, `${kind}: never "ask here" — nobody may be watching`);
+  }
 });
 
 const PLAN_REPAIR = {
@@ -927,9 +943,8 @@ test('an unbranched recovery keeps the discipline text it always had, verbatim',
  * output of a session that ran without it.
  * ------------------------------------------------------------------ */
 
-const { REPAIR_MAX_TURNS } = await import('../server/runner/runner-core.ts');
-const { newRun: newRepairRun, phaseRecord: repairRecord, saveRun: saveRepairRun, journalFile: repairJournal } =
-  await import('../server/runner/state.ts');
+
+
 
 type SpawnOpts = Record<string, unknown>;
 

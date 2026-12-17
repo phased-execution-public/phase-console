@@ -17,7 +17,7 @@ All eight capability switches are off unless named. Flags are read once, at star
 | `--port <n>` / `-p` | Pin a port instead of deriving one from the repository path. Never probed past. |
 | `--host <addr>` | The bind address. Defaults to `127.0.0.1` and there is no good reason to change it — see **Mobile setup**. |
 | `--no-open` | Do not open a browser on start. `PHASE_CONSOLE_NO_OPEN=1` does the same. |
-| `--remote <host>` | Also answer to this hostname, behind a proxy that authenticates callers. Turns on strict `Host` checking. |
+| `--remote <host>` | Also answer to this hostname, behind a proxy that authenticates callers. A request to it needs an allowlisted login. |
 | `--remote-user <login>` | A login allowed to arrive that way. **Required** by `--remote`. |
 | `--max-sessions <n>` | Global ceiling on concurrent sessions. Default 3; a run may ask for fewer, never more. |
 | `--default-skills <csv>` | Skills seeded into every new run. Repeatable and additive — unticking one in the console is still a real off. |

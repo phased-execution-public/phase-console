@@ -1052,8 +1052,9 @@ test('pause on a run nothing drives cannot write `pausing` — reconcile settled
     phaseRecord(state, 1).status = 'running';
     saveRun(state);
 
-    const paused = svc.pauseRun('alpha', 'operator');
-    assert.ok(paused, 'the fallback answered');
+    const answer = svc.pauseRun('alpha', { by: 'operator', via: 'test', origin: 'freeze-durability D16' } as never);
+    assert.ok(answer.ok, 'the stored branch answered');
+    const paused = answer.run;
     assert.notEqual(
       paused.status, 'pausing',
       'the whole of D16: an instruction only a drive loop can carry out, on a run with no drive loop',
@@ -1062,6 +1063,10 @@ test('pause on a run nothing drives cannot write `pausing` — reconcile settled
       !IN_FLIGHT.includes(paused.status),
       `a run nothing drives comes back settled, not in flight — got ${paused.status}`,
     );
+    // …and since steady-console phase 45 (#646) the press is RECORDED on that
+    // settled run rather than answered for nothing: `paused`, with the pause.
+    assert.equal(paused.status, 'paused');
+    assert.ok(loadRun(root, 'alpha', state.id)!.pause?.requestedAt, 'the stored run carries the pause');
     // And it stays settled on disk: no in-flight record is left for a later
     // pass to find and re-interpret.
     assert.ok(!IN_FLIGHT.includes(loadRun(root, 'alpha', state.id)!.status));

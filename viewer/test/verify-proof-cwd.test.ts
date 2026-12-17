@@ -35,6 +35,7 @@ import { judgeProofs } from '../server/runner/proofs.ts';
 import { workingTreeOf } from '../server/runner/worktree.ts';
 import { Runner } from '../server/runner/runner.ts';
 import { repo } from './fixtures/repo.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 /** A repository with one commit (`base`) holding `files`, on git's default branch. */
 const baseRepo = (dir: string, files: Record<string, string>): string => repo({ dir, files, branch: null, message: 'base' });
@@ -78,7 +79,7 @@ const LINE = 'cd sub && npm test';
 
 test('VE-5: `--in .` from INSIDE the submodule means the run root — the verdict accepts the proof', async () => {
   const f = superproject();
-  execFileSync('bash', [OUTCOME, 'demo', '1', 'verified', '--command', LINE, '--exit', '0', '--in', '.'], {
+  execFileSync(vettedBash(), [OUTCOME, 'demo', '1', 'verified', '--command', LINE, '--exit', '0', '--in', '.'], {
     cwd: f.sub,   // where the session's shell happened to stand
     env: sessionEnv({ PE_PROOFS_FILE: f.ledger, PE_RUN_ROOT: f.root, PE_VERIFY_DIR: f.root }),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -89,7 +90,7 @@ test('VE-5: `--in .` from INSIDE the submodule means the run root — the verdic
 
 test('VE-5: with no `--in`, the proof is keyed where the console judges the phase — whatever the shell\'s cwd', async () => {
   const f = superproject();
-  execFileSync('bash', [OUTCOME, 'demo', '1', 'verified', '--command', LINE, '--exit', '0'], {
+  execFileSync(vettedBash(), [OUTCOME, 'demo', '1', 'verified', '--command', LINE, '--exit', '0'], {
     cwd: f.sub,
     env: sessionEnv({ PE_PROOFS_FILE: f.ledger, PE_RUN_ROOT: f.root, PE_VERIFY_DIR: f.root }),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -102,7 +103,7 @@ test('VE-5: a proof whose tree the judging repository does not hold is refused w
   const f = superproject();
   const subTree = (await workingTreeOf(f.sub))!.tree;
   const rootTree = (await workingTreeOf(f.root))!.tree;
-  const result = spawnSync('bash', [OUTCOME, 'demo', '1', 'verified', '--command', LINE, '--exit', '0', '--in', 'sub'], {
+  const result = spawnSync(vettedBash(), [OUTCOME, 'demo', '1', 'verified', '--command', LINE, '--exit', '0', '--in', 'sub'], {
     cwd: f.root,
     env: sessionEnv({ PE_PROOFS_FILE: f.ledger, PE_RUN_ROOT: f.root, PE_VERIFY_DIR: f.root }),
     encoding: 'utf8',
@@ -116,7 +117,7 @@ test('VE-5: a proof whose tree the judging repository does not hold is refused w
 
 test('VE-5: a line judged IN the submodule (`Verify in: sub`) is recorded there, whatever `--in .` stood on', async () => {
   const f = superproject();
-  execFileSync('bash', [OUTCOME, 'demo', '1', 'verified', '--command', 'npm test', '--exit', '0', '--in', 'sub'], {
+  execFileSync(vettedBash(), [OUTCOME, 'demo', '1', 'verified', '--command', 'npm test', '--exit', '0', '--in', 'sub'], {
     cwd: f.root,
     env: sessionEnv({ PE_PROOFS_FILE: f.ledger, PE_RUN_ROOT: f.root, PE_VERIFY_DIR: f.sub }),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -127,7 +128,7 @@ test('VE-5: a line judged IN the submodule (`Verify in: sub`) is recorded there,
 
 test('VE-5: an absolute `--in` is taken as written, as before', async () => {
   const f = superproject();
-  execFileSync('bash', [OUTCOME, 'demo', '1', 'verified', '--command', 'npm test', '--exit', '0', '--in', f.sub], {
+  execFileSync(vettedBash(), [OUTCOME, 'demo', '1', 'verified', '--command', 'npm test', '--exit', '0', '--in', f.sub], {
     cwd: tmpdir(),
     env: sessionEnv({ PE_PROOFS_FILE: f.ledger }),
     stdio: ['ignore', 'pipe', 'pipe'],

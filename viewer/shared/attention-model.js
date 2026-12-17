@@ -86,7 +86,7 @@ import { STALL_SIGNAL_KIND, factsFor, splitSituation } from './fact-map.js';
 /**
  * @typedef {'errand'|'approval'|'gate'|'sign-in'|'mcp-auth'|'qa'|'lock'
  *   |'health'|'stall'|'ruling'|'session-ask'|'conflict'|'question'|'policy'
- *   |'issue-draft'|'message'|'supervisor'|'human-step'} InboxKind
+ *   |'issue-draft'|'message'|'supervisor'|'human-step'|'account'} InboxKind
  */
 
 /**
@@ -193,6 +193,14 @@ export const INBOX_KINDS = Object.freeze(
      * for `session-ask`'s reason.
      */
     'human-step',
+    /**
+     * An account a person must act on (steady-console phase 27, #546): the
+     * breaker retired or quarantined its credential. One row per account and
+     * cause while the cause stands; none for an account marked not used. Its
+     * login's causes stay `sign-in` rows. Appended so every earlier kind keeps
+     * its rank.
+     */
+    'account',
   ]),
 );
 
@@ -221,6 +229,7 @@ export const INBOX_KIND_LABELS = Object.freeze({
   message: 'Message',
   supervisor: 'Supervisor',
   'human-step': 'Your turn',
+  account: 'Account',
 });
 
 /**
@@ -543,11 +552,12 @@ export function sortInbox(items) {
 
 /**
  * @typedef {'session-silent'|'session-retrying'|'queued-behind-lock'|'park-overdue'
- *   |'plan-idle'|'verify-hanging'|'undriven'} StallKind
+ *   |'plan-idle'|'verify-hanging'|'undriven'|'lane-kept-overdue'|'watch-overdue'
+ *   |'lint-unfinished'} StallKind
  */
 
 /**
- * The seven ways something can be nominally in flight and not moving.
+ * The ten ways something can be nominally in flight and not moving.
  *
  * DECLARED, NOT DETECTED. Phase 5 writes the detector (it needs the run
  * records, the scheduler snapshot and the session registry, none of which
@@ -567,12 +577,26 @@ export const STALL_KINDS = Object.freeze(
     'plan-idle',
     'verify-hanging',
     'undriven',
+    'lane-kept-overdue',
+    'watch-overdue',
+    'lint-unfinished',
   ]),
 );
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+/**
+ * The verify-hanging item's two clocks (steady-console phase 18, #476). A
+ * verdict's command is news once it has run `max(afterMs, VERIFY_HANG_FRACTION
+ * × its limitMs)` — a suite that takes most of its limit is worth knowing about,
+ * one well inside it is not — and a person's only once its limit has passed by
+ * `VERIFY_HANG_OVERDUE_MS`: the console cuts it at the limit, so only a cut that
+ * is overdue is something a person must look at.
+ */
+export const VERIFY_HANG_FRACTION = 0.8;
+export const VERIFY_HANG_OVERDUE_MS = 2 * MINUTE;
 
 /**
  * What each stall IS, how long it has to be true before it is one, and how
@@ -624,7 +648,7 @@ export const STALL_META = Object.freeze({
   'verify-hanging': Object.freeze({
     label: 'Verification hanging',
     blurb:
-      "A §Verification command still running after a quarter of an hour — the runtime half of lint F16, which warns at plan time about a check that waits on an external clock (`gh run watch`, a `--watch` flag, a long sleep). Runnable, unfinishable inside a session's turn.",
+      "A verdict's §Verification command running long, on its OWN clock against its OWN limit (steady-console phase 18, #476): news once it has run a quarter of an hour or `VERIFY_HANG_FRACTION` of its limit, whichever is later; yours only once the limit has passed and the console's own cut is `VERIFY_HANG_OVERDUE_MS` overdue. A baseline, a wrap-up gate and a line waiting for its process raise nothing. Where the command waits on an external clock (`gh run watch`, a `--watch` flag, a long sleep) it is the runtime half of lint F16, and the advice is to split the wait behind a gate.",
     afterMs: 15 * MINUTE,
     severity: 'needs-you',
   }),
@@ -634,6 +658,27 @@ export const STALL_META = Object.freeze({
       'A phase the board reads in progress (or stuck) that nothing of its live run drives — no lane, no queue entry, no boarding hint, no park, no errand (control-tower phase 79, #114). The board\'s word reads as "someone is on it"; measured, four phases sat like this for 13–23 hours inside runs that were green on every surface. Half an hour, because the drive loop re-judges a phase it skipped every convergence cadence and should have picked it up long before; a ladder that DEFERRED it to a healer that only climbs a stopped run raises at once.',
     afterMs: 30 * MINUTE,
     severity: 'needs-you',
+  }),
+  'lane-kept-overdue': Object.freeze({
+    label: 'Lane kept past its budget',
+    blurb:
+      "A phase keeps its lane — its own job still running in the shared tree, or its uncommitted paths — and the wait budget that bounds its wait has ended (steady-console phase 14, #475). The keep holds every sibling off that tree, and nothing else bounds it: a job no budget bounds must not hold a tree without end. Raised at once at the budget's end, because the budget IS the clock; one item per keep, settled by Keep waiting until the fact changes.",
+    afterMs: 1,
+    severity: 'needs-you',
+  }),
+  'watch-overdue': Object.freeze({
+    label: 'Watch overdue',
+    blurb:
+      'A ref a parked phase waits on is ten minutes past the time the watch clock was due to ask it again — or, with no reading at all, ten minutes past the declaration that named it (steady-console phase 18, #481). The wait itself may be fine; the asking is what stopped, and a ref nobody asks can land and wake nothing. Check now asks every ref of the phase at once and resumes it on a landing.',
+    afterMs: 10 * MINUTE,
+    severity: 'needs-you',
+  }),
+  'lint-unfinished': Object.freeze({
+    label: 'Plan lint unfinished',
+    blurb:
+      "A phase whose verification passed waits on the post-finish plan lint, and the engine cut that lint at its load-scaled ceiling (steady-console phase 48, #685): a large plan's `validate.sh` outruns it on a busy machine. It used to be asked again at once, at the same load, and a verified phase sat fifteen minutes in `verifying` with nothing said. Raised at once, because nothing else says why the phase still reads verifying; the console asks the lint ONCE more when the machine's load falls under the guard, and the phase finishes on that answer. News: there is nothing for a person to do.",
+    afterMs: 1,
+    severity: 'fyi',
   }),
 });
 
@@ -943,14 +988,26 @@ export const LOCAL_WAIT_LABEL = 'Waiting on its own job';
  *   the grace before a nudge.
  * - `external-wait` — an open call waiting on somebody else's clock, against
  *   `STALL_DEFAULTS.stallExternalWaitMs`.
+ * - `awaiting-person` — a person's card is open on the lane (a tool approval,
+ *   a relayed question in its window, a verification card; steady-console
+ *   phase 15, N-37): its clock is the oldest card's raise and its threshold the
+ *   soonest card's expiry, so the row prints when the card expires — never a
+ *   watchdog's "flagged at".
  * Every other kind runs against `STALL_DEFAULTS.stallSilentMs`. The numbers
  * stay here, in this file; the lane only says which of them applies.
  *
- * @typedef {'no-output'|'unproductive'|'in-tool'|'own-job'|'external-wait'} SilenceKind
+ * @typedef {'no-output'|'unproductive'|'in-tool'|'own-job'|'external-wait'|'awaiting-person'} SilenceKind
  */
 /** @type {readonly SilenceKind[]} */
 export const SILENCE_KINDS = Object.freeze(
-  /** @type {const} */ (['no-output', 'unproductive', 'in-tool', 'own-job', 'external-wait']),
+  /** @type {const} */ ([
+    'no-output',
+    'unproductive',
+    'in-tool',
+    'own-job',
+    'external-wait',
+    'awaiting-person',
+  ]),
 );
 
 /**
@@ -966,6 +1023,7 @@ export const SILENCE_LABELS = Object.freeze({
   'in-tool': 'inside a tool call',
   'own-job': 'waiting on its own job',
   'external-wait': 'waiting on an outside clock',
+  'awaiting-person': 'awaiting a person',
 });
 
 /**
@@ -1038,8 +1096,22 @@ export const SPAWN_INIT_IDLE_MS = STALL_LOCAL_JOB_MS + 2 * STALL_NUDGE_GRACE_MS;
  * and the resume is a spin that re-enters the same storm, much longer and a
  * capacity blip that cleared in ninety seconds costs an afternoon. A quota wall
  * never uses this: it parks on `state.limits.resetsAt`, the meter's own clock.
+ * Neither does a storm the API's own word calls a usage wall — a `rate_limit`
+ * category or a `rejected` limits event (steady-console phase 10, #530) — and
+ * every other storm (`unknown`, a connection outage) parks this long and is
+ * re-boarded early when the connectivity probe hears the API again.
  */
 export const RETRY_STORM_PARK_MS = 10 * MINUTE;
+
+/**
+ * How long an acknowledged `conflict` item may be missing from the builds
+ * before its ack is pruned (steady-console phase 10, #532). A conflict card is
+ * computed from the runners' cached git facts, and one build that lacked a
+ * run's facts pruned the ack of a card a person had answered Leave, so it came
+ * back unchanged. Ten minutes outlasts a probe's five and any one build; a
+ * conflict gone longer than that and back is a new question.
+ */
+export const ACK_ABSENT_GRACE_MS = 10 * MINUTE;
 
 /* ------------------------------------------------------------------ *
  * Rulings — a decision worth remembering
@@ -1105,6 +1177,15 @@ export const RULING_KIND_LABELS = Object.freeze({
  * @type {readonly string[]}
  */
 export const SESSION_ASK_WAIT_KINDS = Object.freeze(/** @type {const} */ (['permission', 'elicitation']));
+
+/**
+ * How long a person's session may stand at a prompt — permission, question or
+ * idle — before it raises ONE item of Your turn naming its terminal
+ * (steady-console phase 29, N-6). A long tool call never raises one: a session
+ * that is working has no prompt open, and one whose ask was answered shows it
+ * by writing its transcript or running a command under itself.
+ */
+export const SESSION_PROMPT_ITEM_MS = 10 * MINUTE;
 
 /**
  * @typedef {object} AttentionFacts

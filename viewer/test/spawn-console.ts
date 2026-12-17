@@ -26,8 +26,9 @@
  * `test/state-isolation.test.ts` keeps both rules honest.
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -94,6 +95,11 @@ export function sandbox(label = 'console'): ConsoleSandbox {
       // console would inherit the marker from state-sandbox.ts; the browser
       // tour's fixture imports no sandbox, so the marker is handed over here.
       PHASE_CONSOLE_KEYCHAIN: '0',
+      // …and builds no plugin tree (#550): the builder's child outlives the
+      // test's kill and recreates the sandbox after its removal won. No
+      // spawned-console test is about the tree — plugin-tree.test.ts calls
+      // `ensurePluginTree` itself.
+      PHASE_CONSOLE_PLUGIN_TREE: '0',
       NODE_OPTIONS: [process.env.NODE_OPTIONS, STEADY_LOAD].filter(Boolean).join(' '),
       // …and never a launching session's account config, whose installed
       // plugins the Skills page would list (measured-console phase 35).
@@ -108,18 +114,118 @@ export function sandbox(label = 'console'): ConsoleSandbox {
       // goes, because the pid file is inside it.
       try { sweepBrokers(dir); } catch { /* a leftover broker is not a test failure */ }
       // A straggling write — a grandchild the console started, finishing as
-      // the walk passes it — is retried rather than failing a green test with
-      // ENOTEMPTY (#318). `endConsoles` below is what keeps the consoles
+      // the walk passes it — is waited out rather than failing a green test
+      // with ENOTEMPTY (#318). `endConsoles` below is what keeps the consoles
       // themselves from being that writer.
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      removeSandbox(dir);
     },
   };
+}
+
+/** How long a sandbox's removal waits for a straggling writer to finish. */
+const REMOVAL_PATIENCE_MS = 10_000;
+/** The pause between two tries. */
+const REMOVAL_PAUSE_MS = 50;
+/** What a writer that is still at it makes of a removal — and nothing else is retried. */
+const STILL_WRITTEN = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM']);
+
+/**
+ * Remove a sandbox directory, waiting out whatever is still writing into it.
+ *
+ * The straggler that matters is the plugin tree every console builds at boot,
+ * in a child process the test's kill does not reach (`server/plugin-tree.ts`):
+ * a test that ends inside that burst removes directories the child recreates
+ * as fast as they go. `rmSync`'s own `maxRetries`/`retryDelay` were the wait
+ * until they turned out not to be one — on the node this suite runs under the
+ * pause is counted in whole seconds, so `retryDelay: 50` was six tries back to
+ * back, 40 ms in all, and the suite's shortest console test failed its
+ * teardown in two release gates running. The pause here is this function's
+ * own, on a clock (`Atomics.wait`: teardown is synchronous by design, like
+ * `sweepBrokers`).
+ *
+ * Bounded: a writer that never stops is a leak a test should hear about, so
+ * past `patienceMs` the removal's own error is thrown, unchanged.
+ * `test/sandbox-removal-straggler.test.ts` holds both halves.
+ */
+export function removeSandbox(dir: string, patienceMs = REMOVAL_PATIENCE_MS): void {
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + patienceMs;
+  for (;;) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (!STILL_WRITTEN.has(code) || Date.now() >= deadline) throw error;
+      Atomics.wait(nap, 0, 0, REMOVAL_PAUSE_MS);
+    }
+  }
+}
+
+/**
+ * A port for a console under test: one the OS hands out (`listen(0)`), never a
+ * port in the range a console derives from its root — the range every console
+ * on the operator's machine is running in. A test that let its console derive
+ * one could be handed a port a live console holds, and read that console
+ * (#648: a scratch console's `/api/state` answered with `~/work/pe-hub`).
+ */
+export function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+/** Whether anything accepts a connection on 127.0.0.1:<port> — asked from a child, so the answer is synchronous. */
+const ANSWERS = `
+const socket = require('node:net').connect({ host: '127.0.0.1', port: Number(process.argv[1]) });
+socket.setTimeout(2000);
+socket.once('connect', () => process.exit(0));
+socket.once('timeout', () => process.exit(2));
+socket.once('error', () => process.exit(1));
+`;
+export function portAnswers(port: number): boolean {
+  return spawnSync(process.execPath, ['-e', ANSWERS, String(port)], { stdio: 'ignore', timeout: 10_000 }).status === 0;
+}
+
+/** How long a holder a test has just killed is given to let its port go. */
+const HELD_PORT_GRACE_MS = 3_000;
+
+/** Children spawned `detached: true` — the ones `endConsoles` kills by their process group. */
+const detachedChildren = new WeakSet<ChildProcess>();
+
+/**
+ * Refuse a port something already answers on (#648). A console told to take it
+ * loses the bind, and the test that then asks the port reads whoever holds it —
+ * on the operator's machine, a live console. A holder the test itself has just
+ * killed is given `HELD_PORT_GRACE_MS` to go; a port still answering after that
+ * is the test's error, named, before anything is spawned.
+ */
+function refuseHeldPort(port: number): void {
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  const giveUp = Date.now() + HELD_PORT_GRACE_MS;
+  while (portAnswers(port)) {
+    if (Date.now() >= giveUp) {
+      throw new Error(
+        `spawnConsole: something already answers on 127.0.0.1:${port} — a console started there would lose the bind, ` +
+        'and the test would read whoever holds the port (#648). Take one from freePort(), or pass portHeld: true when ' +
+        'the collision is what the test is about.',
+      );
+    }
+    Atomics.wait(nap, 0, 0, 100);
+  }
 }
 
 /**
  * Spawn `server/index.ts` inside a sandbox. `args` is whatever the test is
  * actually about; pass `withRoot` when it needs a plan library open, and the
- * sandbox's throwaway one is used — never `--root` by hand.
+ * sandbox's throwaway one is used — never `--root` by hand. A port something
+ * already answers on is refused before the spawn (`refuseHeldPort`).
  */
 export function spawnConsole(
   viewerDir: string,
@@ -153,8 +259,15 @@ export function spawnConsole(
      * teardown that goes with this flag.
      */
     detached?: boolean;
+    /**
+     * The port is MEANT to be held — by a console this test started — because
+     * the refused duplicate is what the test is about. Every other spawn is
+     * refused a port that answers.
+     */
+    portHeld?: boolean;
   } = {},
 ): { child: ChildProcess; box: ConsoleSandbox } {
+  if (!opts.portHeld) refuseHeldPort(port);
   const box = opts.sandbox ?? sandbox();
   const child = spawn(process.execPath, [
     opts.entry ?? join(viewerDir, 'server', 'index.ts'),
@@ -162,6 +275,7 @@ export function spawnConsole(
     ...(opts.withRoot ? ['--root', box.root] : []),
     ...args,
   ], { stdio: opts.stdio ?? 'ignore', env: { ...box.env, ...opts.env }, detached: opts.detached ?? false });
+  if (opts.detached) detachedChildren.add(child);
   return { child, box };
 }
 
@@ -199,6 +313,11 @@ export async function stopConsole(child: ChildProcess, opts: { graceMs?: number 
  * directory while `rmSync` walked it: ENOTEMPTY on a test that had passed.
  * A child that has already exited is fine; one that will not die is waited for
  * `graceMs` and then left to the cleanup's retries.
+ *
+ * A child spawned `detached` is killed BY ITS PROCESS GROUP, folding in
+ * `stopConsole`'s group kill (#155): a bare SIGKILL on the shim only ever
+ * reaches the shim, and the server it forked survives as an orphan. The one
+ * teardown for every spawned console (steady-console phase 33, #550).
  */
 export async function endConsoles(
   box: ConsoleSandbox, children: ChildProcess[], opts: { graceMs?: number } = {},
@@ -208,7 +327,10 @@ export async function endConsoles(
     if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
     const timer = setTimeout(resolve, graceMs);
     child.once('exit', () => { clearTimeout(timer); resolve(); });
-    try { child.kill('SIGKILL'); } catch { clearTimeout(timer); resolve(); }
+    try {
+      if (detachedChildren.has(child) && child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+      else child.kill('SIGKILL');
+    } catch { clearTimeout(timer); resolve(); }
   })));
   box.cleanup();
 }

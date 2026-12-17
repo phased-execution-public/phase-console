@@ -4,6 +4,56 @@ The invariant paragraphs `CLAUDE.md` carried until 2026-10-25 under `### Invaria
 don't break them casually`, moved here verbatim by measured-console phase 5. Each names the test that
 holds it; `CLAUDE.md` lists them by name. The architecture they protect is `viewer/docs/architecture.md`.
 
+## The nine rules (steady-console §Architecture 2–10)
+
+Nine rules, each held by its tests. A change that breaks one breaks the console's contract.
+
+1. **Unreadable is never an answer.** One result type for every engine read: `ok`, or `unreadable
+   {code, signal, timedOut, stderrTail}`; no caller turns it into a domain value, it is retried once
+   and never cached, and the surface says "could not be read" without halting a run or giving a lane
+   away. Held by `viewer/test/engine-unreadable.test.ts`, `viewer/test/vetted-bash.test.ts`,
+   `viewer/test/boot-prompt-unreadable.test.ts`, `viewer/test/gate-unreadable.test.ts`,
+   `viewer/test/closed-board-unreadable.test.ts`, `viewer/test/evidence-unreadable.test.ts` and
+   `viewer/test/qa-verdict-unreadable.test.ts`.
+2. **A person's park is not healable, and caps bind.** The healer and the ladder never act on a run or
+   a phase parked for a person's decision; a guard's refusal settles `withdrawn` and spends no rung;
+   N identical halts raise one item; a counter a person reads prints what the cap counts. Held by
+   `viewer/test/ladder.test.ts` and `viewer/test/declared-block-parks.test.ts`.
+3. **Nothing on a clock or a request is O(every plan), and a read never copies what it will not
+   change.** Builds and sweeps are incremental, a stream tick rebuilds nothing, and a regression test
+   proves a pass over a generated 200-plan estate reads O(live) files inside a time budget. Held by
+   `viewer/test/inbox-soon.test.ts`,
+   `viewer/test/inbox-single-flight.test.ts` and `viewer/test/inbox-latency.test.ts`.
+4. **Scope is what is HELD, not what was granted.** Admission, serial-behind and the lease keepalive
+   use the live lock's scope; the console's own read-only sessions hold nothing, and a name mention or
+   a read holds nothing. Held by `viewer/test/held-scope.test.ts`,
+   `viewer/test/session-scope-inferred.test.ts` and `viewer/test/scheduler.test.ts`.
+5. **A lane is kept by a fact and freed by a fact.** Kept while there is uncommitted work, a live
+   process the session started, or a declared own job — never by a budget alone; a closed input plus a
+   recorded outcome frees the grant and the brake slot. Held by `viewer/test/lane-keep-budget.test.ts`
+   and the keep cases of `viewer/test/scheduler.test.ts`.
+6. **A verdict names what ran.** No `phase.done` over a line nobody ran; a baseline line that could
+   not run inherits nothing; failures are named per runner; a cut is not a red; a red inherited phase
+   after phase is said out loud. Held by `viewer/test/baseline-not-a-verdict.test.ts`,
+   `viewer/test/lease-refresh-verdict.test.ts`, `viewer/test/manifest-verdict.test.ts`,
+   `viewer/test/verdict-before-dependents.test.ts`, `viewer/test/turn-verdict.test.ts` and
+   `viewer/test/ci-verdict.test.ts`.
+7. **A card offers only doors that open.** Every action on a Your-turn item is executable in the
+   item's state; an answered card stays answered (its fingerprint); a heads-up clears by fact; Snooze
+   moves the item out of Now; one item per cause. Held by `viewer/test/conflict-cards.test.ts` and
+   `viewer/test/conflict-cards-bulk.test.ts`, beside the page datum tests
+   (`viewer/client/src/screens/settings/settings.datums.test.tsx`,
+   `viewer/client/src/screens/sessions/sessions.datums.test.tsx`).
+8. **One update moves every replica.** Instances that share a code copy restart together, each when
+   idle; a process reports the commit it BOOTED (`bootRev`) apart from the client it serves
+   (`distRev`); the plugin step is idempotent and verified; an unknown flag is refused, never dropped.
+   Held by
+   `viewer/test/update-plugin.test.ts`.
+9. **Every fix is red-proofed.** A test red before and green after, the free tree green, the journal
+   rows in the same commit, the words with them. Held by `viewer/test/test-registration.test.ts` (the
+   suite ledger counts what a file declares),
+   `viewer/test/state-isolation.test.ts`.
+
 ### Invariants that tests enforce — don't break them casually
 
 
@@ -71,7 +121,10 @@ holds it; `CLAUDE.md` lists them by name. The architecture they protect is `view
   the package manager's own directory flag; Setup is resolved from the SAME directory, because the
   runner hands both one cwd, and an install counts only for its own ecosystem. Its word lists stay in
   `phase-graph.sh`, not `verify.env`: no runtime reader asks them. The advisory family is therefore
-  F15–F19, F22–F23, F28, F30, F32–F36, F38–F41, F43, F45–F46 and F49–F52 — twenty-five ids (F49, `amendment-malformed`, measured-console phase 30: the two
+  F15–F19, F22–F23, F28, F30, F32–F36, F38–F41, F43, F45–F46 and F49–F53 — twenty-six ids (F53,
+  `repos-root-path`, steady-console phase 8, #432: a Repos token that is a path inside a superproject's
+  root repository, which reaches the root and queues the phase behind every live session editing under
+  it; F49, `amendment-malformed`, measured-console phase 30: the two
   halves of a plan amendment — a phase's `- **Amendment:** K` and the `*(Amendment K, …)*` note under
   the title — disagree; F50,
   `directive-mid-line`, F51, `path-no-dir`, and F52, `verification-shared-checkout`, measured-console
@@ -266,4 +319,22 @@ holds it; `CLAUDE.md` lists them by name. The architecture they protect is `view
   `server/accounts/usage.ts` — it records "a test process reads no usage endpoint" instead of asking).
   A test that wants a reading gives the poller `fetchFn` or `base`, or names an endpoint with
   `PHASE_CONSOLE_USAGE_BASE`.
+- **One vetted bash, and a named locale (steady-console phase 2, #509).** The console runs its own
+  scripts — the engine, the guarded writes, the self-update, the wrapper around each §Verification
+  line — with ONE bash, `vettedBash()` in `server/vetted-bash.ts`, by absolute path:
+  `/bin/bash` on macOS (3.2, the engine's reference shell, linked to no libintl), elsewhere the first
+  `bash` on the console's own `PATH` at boot. No spawn under `viewer/server`, `bin` or `viewer/scripts`
+  names `bash` or a bash path any other way (a person's own `$SHELL` aside), and no
+  test spawns a bare `bash`. Every environment the console builds for a child goes through
+  `withVettedShell`, which adds `LANG=C` when it names neither `LANG` nor `LC_ALL` and hands `PATH` on
+  byte-identical — never reordered, because a session's and a verification line's own `bash` is
+  whatever their `PATH` finds, and a repository's scripts may need bash 4 or later. Why: Homebrew's bash
+  5.3 SIGSEGVs in `sv_locale` when a temporary `LC_*=` assignment ends in a forked child and the
+  environment names no locale — one call in fifteen on the 2026-12-04 measurement, exit 139 and not a
+  byte said, read by every caller as an answer. And an engine read that dies anyway is never an
+  answer: `engine.ts` classifies it `unreadable` (a timeout, a signal, an exit at 128 or above, exit 70,
+  a spawn that never started), a read script is tried once more, it is logged `engine.died`, it never
+  stays in a cache, and its callers wait it out rather than act on its empty board.
+  `viewer/test/invariants.test.ts` (the source lint), `viewer/test/vetted-bash.test.ts` (the
+  reproduction and the rules) and `viewer/test/engine-unreadable.test.ts` hold it.
 

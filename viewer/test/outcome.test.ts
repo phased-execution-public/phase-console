@@ -157,7 +157,7 @@ test('WAI-7: peekWrittenAt reads the stamp off a declaration the strict reader r
 // stamp in basic ISO form: legal on every filesystem, and sorting as a plain
 // string IS sorting chronologically, which is what lets a backlog be ingested
 // oldest-first without opening anything.
-const { inboxOutcomeFile, inboxOutcomePhase } = await import('../server/runner/outcome.ts');
+import { inboxOutcomeFile, inboxOutcomePhase } from '../server/runner/outcome.ts';
 
 test('S9-a: an inbox name carries the phase AND the written_at stamp', () => {
   const file = inboxOutcomeFile('/root', 'demo', 8, '2026-08-10T21:10:03Z');
@@ -200,10 +200,10 @@ test('S9-a: stamped names sort oldest-first as plain strings', () => {
  * The ARMED file — the last word of the session that wrote it (#21 §3)
  * ------------------------------------------------------------------ */
 
-const { Runner } = await import('../server/runner/runner.ts');
-const { Journal } = await import('../server/runner/journal.ts');
-const { newRun, phaseRecord, saveRun } = await import('../server/runner/state.ts');
-const { outcomeFileFor } = await import('../server/runner/outcome.ts');
+import { Runner } from '../server/runner/runner.ts';
+import { Journal } from '../server/runner/journal.ts';
+import { newRun, phaseRecord, saveRun } from '../server/runner/state.ts';
+import { outcomeFileFor } from '../server/runner/outcome.ts';
 type RunState = import('../server/runner/state.ts').RunState;
 
 /** A run whose phase 2 session declared `status` and exited, leaving the file behind. */

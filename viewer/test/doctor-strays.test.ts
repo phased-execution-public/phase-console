@@ -43,7 +43,10 @@ import {
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 function baseFacts(port = 4200): HeartbeatFacts {
-  return { port, supervisor: null, lanes: { live: 0, max: 4 }, needsYou: 0, lastRemoteAt: null, build: { version: null, rev: null } };
+  return {
+    port, supervisor: null, lanes: { live: 0, max: 4 }, needsYou: 0, lastRemoteAt: null, build: { version: null, rev: null },
+    copy: REPO, bootRev: null,
+  };
 }
 
 /* ==================================================================== *

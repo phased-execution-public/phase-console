@@ -32,7 +32,7 @@ import { VIEWER_DIR, parseFlags } from '../server/config.ts';
 import {
   Scrollback, Terminals, TERMINAL_PATH, healSpawnHelper, shouldReap, type LaunchSpec,
 } from '../server/terminal.ts';
-import { spawnConsole } from './spawn-console.ts';
+import { endConsoles, spawnConsole } from './spawn-console.ts';
 
 /* ------------------------------------------------------------------ *
  * Fakes
@@ -407,7 +407,7 @@ async function waitFor(port: number, headers: Record<string, string> = {}, tries
 async function console_(t: { after(fn: () => void): void }, ...args: string[]): Promise<number> {
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port, args);
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
   return port;
 }
 

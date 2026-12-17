@@ -174,8 +174,8 @@ test('a refusal is a sink: the commands it names and its journal fields are reda
  * the console RECORDED for the declaring lane, or nothing refused it.
  * ------------------------------------------------------------------ */
 
-const { guardWall } = await import('../server/turn/guard.ts');
-const { G5_SENTENCE } = await import('../shared/turn-model.js');
+import { guardWall } from '../server/turn/guard.ts';
+import { G5_SENTENCE } from '../shared/turn-model.js';
 type RecordedWall = import('../server/permissions/walls.ts').RecordedWall;
 
 const AT = '2026-10-07T10:00:00.000Z';
@@ -217,14 +217,14 @@ test('PW-6 / G5: a declaration citing a wall nothing recorded is refused — "no
  * and no handled row says "the AI could run it" for a run-level ask.
  * ------------------------------------------------------------------ */
 
-const { answerDeclaredProbe } = await import('../server/declared-probe.ts');
-const { runDir, newRun, phaseRecord, saveRun } = await import('../server/runner/state.ts');
-const { askTable } = await import('../server/runner/ladder.ts');
-const { G5_ERRAND_HOW } = await import('../shared/turn-model.js');
-const { handledOfJournal } = await import('../server/turn/handled.ts');
-const { harness: turnHarness, SLUG: TURN_SLUG } = await import('./turn-harness.ts');
-const { mkdirSync, writeFileSync } = await import('node:fs');
-const { join } = await import('node:path');
+import { answerDeclaredProbe } from '../server/declared-probe.ts';
+import { runDir, newRun, phaseRecord, saveRun } from '../server/runner/state.ts';
+import { askTable } from '../server/runner/ladder.ts';
+import { G5_ERRAND_HOW } from '../shared/turn-model.js';
+import { handledOfJournal } from '../server/turn/handled.ts';
+import { harness as turnHarness, SLUG as TURN_SLUG } from './turn-harness.ts';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 test('RR-G5: a permission block the compatibility rule reads as a run request is never refused at the door, and nothing says the AI runs it', async () => {
   const h = turnHarness();
@@ -250,7 +250,10 @@ test('RR-G5: a permission block the compatibility rule reads as a run request is
     assert.equal((run as { verdict: string }).verdict, 'pending', 'a run-level ask parks; the runner records it as an isolate request');
     assert.equal(journalled.length, 0, 'no turn-refused line, so no handled row');
     // The handled reading of a G5 line is the only "nothing refused it" row — and a run request writes none.
-    const row = handledOfJournal({ slug: TURN_SLUG, runId: state.id, seq: 1, t: Date.now(), event: 'run.run-requested', phase: 3, data: { act: 'isolate' } } as never);
+    const row = handledOfJournal({
+      slug: TURN_SLUG, runId: state.id,
+      entry: { seq: 1, event: 'run.run-requested', phase: 3, data: { act: 'isolate' } },
+    });
     assert.equal(row, null, 'a run request is never a handled "the AI runs it"');
   } finally { h.cleanup(); }
 });
@@ -267,13 +270,30 @@ test('RR-G5: no errand says Your turn holds a permission item it does not', asyn
     record.status = 'parked';
     record.declared = { status: 'blocked', needs: 'permission', rule: 'Bash(npm publish:*)', command: 'npm publish', at: new Date().toISOString() } as never;
     saveRun(state);
+    // The honest-path words live in the announcement `announceErrand` composes —
+    // its `detail`, which reaches the webhook and the out-of-band notifier. A
+    // push carries title and body alone by design (service-base `announce`), so
+    // the words are read from the message, not from the push.
+    const announced: { message: Record<string, unknown> }[] = [];
+    const svc = h.svc as unknown as { announce: (c: string, m: Record<string, unknown>, x?: unknown) => unknown };
+    const original = svc.announce.bind(h.svc);
+    svc.announce = ((category: string, message: Record<string, unknown>, context?: unknown) => {
+      announced.push({ message });
+      return original(category, message, context);
+    }) as never;
     (h.svc as unknown as { announceErrand: (data: unknown) => void }).announceErrand({
       slug: TURN_SLUG, runId: state.id, phase: 3,
       errand: { at: 'a1', situation: 'blocked-declared:permission', need: 'A permission the AI lacks', how, tried: [] },
     });
     assert.equal(h.svc.humanStepsNow().open().length, 0, 'G5 refused it at ingest: no item');
+    assert.equal(announced.length, 1, 'one announcement, composed by announceErrand');
+    assert.match(String(announced[0]!.message.detail ?? ''),
+      /Your turn holds no permission item for it/, 'the detail carries the honest-path words');
+    assert.match(String(announced[0]!.message.detail ?? ''), / — three$/, 'and the phase title');
     const pushed = JSON.stringify(h.pushes);
     assert.doesNotMatch(pushed, /Your turn holds a permission item for it/, 'the push names no item that does not exist');
-    assert.match(pushed, /Your turn holds no/);
+    // The push carries the remedy too, not only the need (#739): an operator
+    // woken by the phone reads the honest-path words without opening anything.
+    assert.match(pushed, /Your turn holds no permission item for it/, 'the push carries the detail');
   } finally { h.cleanup(); }
 });

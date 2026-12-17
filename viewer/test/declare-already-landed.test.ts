@@ -30,6 +30,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { WatchState } from '../server/watch-refs.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 process.env.PHASE_CONSOLE_LOG = '';
 
@@ -213,7 +214,7 @@ async function declare(root: string, url: string | null, args: string[], env: Re
   // Asynchronous on purpose: the console answering it lives in THIS process,
   // and a synchronous spawn would hold the event loop it answers on.
   const run = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
-    execFile('bash', [SCRIPT, 'demo', '4', ...args], {
+    execFile(vettedBash(), [SCRIPT, 'demo', '4', ...args], {
     encoding: 'utf8', timeout: 60_000,
     env: {
       ...process.env,

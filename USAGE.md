@@ -294,8 +294,13 @@ station ("waits on 34 · unblocks 6"), colour by repository, size, cost or time,
 critical path, waves) and two layouts, Inspect and a hover card, and an SVG or PNG export. Zoomed far out a
 station shows only its number; hover, tap or zoom to read its name. A run's timeline zooms with − and +, or to
 *Last hour*, *6 h*, *24 h* or *All*. Sessions ▸ Locks has a map too (`#/sessions/locks?view=map`): each claim on
-its lease, a lapsed one hatched, a phase waiting on it marked ◌. Settings ▸ Appearance ▸ **Palette** brings
+its lease, a lapsed one hatched, a phase waiting on it marked ◌. A plan you do not want on this console can
+be hidden — *Hide from this console* on its row — and the plans toolbar shows *N hidden* with **Unhide**;
+hiding is a preference, never a delete. Settings ▸ Appearance ▸ **Palette** brings
 back the 6.x look, `departures`, beside 7.0's `quiet`.
+
+A session whose every tool only reads runs read-only (`PE_READ_ONLY`): it holds no lock, queues behind
+nothing, and never makes a scope conflict.
 
 **When a red line is not the phase's.** On the run view's verification card, **Waive this line**, then
 **Waive it for phase N** with a reason, stops that phase from running that one line — recorded as a ruling on
@@ -316,6 +321,20 @@ lanes, one word per phase); `run runs`, `run queue`, `run accounts`,
 `run explain <slug> <N>` read the rest, and `explain` prints the phase report's summary first.
 `phase-console doctor` lists console processes whose install root no longer exists, and
 `doctor --stop-strays` stops exactly those.
+
+**A gate can be delegated, for a plan and a while.** `gate-approve.sh <slug> --delegate <who>
+--expires <ISO|Nd>` lets a person you name approve one plan's manual gates and answer its cards —
+`--phases`, `--class` and `--covers` narrow it — for at most 30 days; the delegate's press records
+`Door: delegated:<id>` and a delegated card answer is *Allow once* or *Deny*, never a remembered rule.
+Settings ▸ Permissions ▸ **Delegations** lists and revokes them, and the plan's
+`docs/handoffs/<slug>/gate-delegations.md` is the ledger.
+
+**A session's long job, through the machine's one budget.** `scripts/phase-job.sh run [--heavy]
+--sentinel <f> [--log <f>] -- <command…>` starts a job the console can see: it acquires the machine's
+heavy seat when the job is heavy, prints `job`, `pid`, `sentinel` and `log`, and exits 0 at once — the
+sentinel file holds the exit code when the command ends. A phase that must wait on its own job declares
+`waiting-external --watch cmd:"test -f <file>"` and ends its turn; the console parks it on the watch
+and resumes the same session when the sentinel lands.
 
 ## Where things live (two places)
 

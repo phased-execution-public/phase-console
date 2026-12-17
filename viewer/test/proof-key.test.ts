@@ -31,6 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { judgeProofs, lineDirOf } from '../server/runner/proofs.ts';
 import { workingTreeOf } from '../server/runner/worktree.ts';
 import { repo } from './fixtures/repo.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 /** A repository with one commit (`base`) holding `files`, on git's default branch. */
 const baseRepo = (dir: string, files: Record<string, string>): string => repo({ dir, files, branch: null, message: 'base' });
@@ -61,7 +62,7 @@ function hub(): { root: string; sub: string; ledger: string } {
 function prove(f: { root: string; ledger: string }, command: string): void {
   const env = { ...process.env };
   for (const key of ['PE_WORKTREE', 'PE_VERIFY_DIR', 'PE_RUN_ROOT', 'PE_PROOFS_FILE', 'DOCS_ROOT']) delete env[key];
-  execFileSync('bash', [OUTCOME, 'demo', '20', 'verified', '--command', command, '--exit', '0'], {
+  execFileSync(vettedBash(), [OUTCOME, 'demo', '20', 'verified', '--command', command, '--exit', '0'], {
     cwd: f.root,
     env: { ...env, PE_NOW: '2026-10-09T21:43:27Z', PE_PROOFS_FILE: f.ledger, PE_RUN_ROOT: f.root, PE_VERIFY_DIR: f.root },
     stdio: ['ignore', 'pipe', 'pipe'],

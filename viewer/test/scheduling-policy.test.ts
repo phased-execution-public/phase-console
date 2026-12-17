@@ -142,6 +142,33 @@ test('LP-3: a console chooses its policy and a plan may choose its own — the p
   }
 });
 
+test('LP-3 (N-11): capacityPause is suggest or never — POST /api/queue/policy stores it and logs it, any other word is a 400', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pc-capacity-'));
+  trash.push(root);
+  mkdirSync(join(root, 'docs', 'plans'), { recursive: true });
+  const svc = new Service({
+    port: 0, host: '127.0.0.1', open: false, allowWrites: true, allowRun: true,
+    scriptsDir: join(SKILL_DIR, 'scripts'), logFile: null,
+  } as never);
+  svc.push.announce = (() => null) as unknown as typeof svc.push.announce;
+  assert.equal(svc.open(root).ok, true);
+  try {
+    assert.equal(svc.loadGuard().capacityPause, 'suggest', 'the default');
+    const set = await call(svc, 'POST', '/api/queue/policy', { capacityPause: 'never', reason: 'the owner\'s standing order' });
+    assert.equal(set.status, 200, JSON.stringify(set.body));
+    assert.equal(svc.loadGuard().capacityPause, 'never');
+    assert.equal((set.body.load as { capacityPause?: string }).capacityPause, 'never', 'the answer carries it');
+    assert.equal(svc.prefs.capacityPause, 'never', 'stored in the console\'s preferences');
+    const bad = await call(svc, 'POST', '/api/queue/policy', { capacityPause: 'sometimes' });
+    assert.equal(bad.status, 400);
+    assert.equal(svc.prefs.capacityPause, 'never', 'a refused word changes nothing');
+    assert.equal((await call(svc, 'POST', '/api/queue/policy', { capacityPause: 'suggest' })).status, 200);
+    assert.equal(svc.loadGuard().capacityPause, 'suggest');
+  } finally {
+    svc.close();
+  }
+});
+
 /* ================================================================== *
  * LP-4 — a policy promotes within a class
  * ================================================================== */

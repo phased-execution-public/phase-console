@@ -175,6 +175,7 @@ describe('the section', () => {
   it('composes the grants, the owner keys and the rules, in that order, editable once the console allows writes', async () => {
     server.reads['/api/state'] = { allowWrites: true };
     server.reads['/api/permissions/grants'] = { grants: [], live: 0 };
+    server.reads['/api/delegations'] = { grants: [], unreadable: [] };
     server.reads['/api/owner'] = {
       state: 'unenrolled',
       mode: 'unenrolled',
@@ -187,6 +188,7 @@ describe('the section', () => {
     await screen.findByRole('heading', { name: 'What a session may run unasked' });
     expect(screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)).toEqual([
       'Grants',
+      'Delegations',
       'Owner keys',
       'What a session may run unasked',
     ]);

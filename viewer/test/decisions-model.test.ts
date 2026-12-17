@@ -33,11 +33,12 @@ import {
   type DecisionRow,
 } from '../shared/decisions-model.js';
 import { SKILL_DIR } from '../server/config.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SCRIPTS = join(SKILL_DIR, 'scripts');
 
 function fromBash(name: string): string {
-  return execFileSync('bash', ['-c', `. "${SCRIPTS}/decisions.env"; printf '%s' "$${name}"`], {
+  return execFileSync(vettedBash(), ['-c', `. "${SCRIPTS}/decisions.env"; printf '%s' "$${name}"`], {
     encoding: 'utf8',
   });
 }

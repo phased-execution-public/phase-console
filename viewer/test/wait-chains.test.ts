@@ -22,9 +22,12 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { spawn as spawnProcess } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 import {
-  applyEvent, evaluateStall, mintWatchRef, newLaneSignals, noteWaitDenied, probeSignature, stallThresholds, waitScope,
+  applyEvent, evaluateStall, landingOf, mintWatchRef, newLaneSignals, noteWaitDenied, probeSignature, stallThresholds, waitLanded, waitScope,
   type LaneSignals,
 } from '../server/runner/liveness.ts';
 import { Runner } from '../server/runner/runner.ts';
@@ -471,4 +474,110 @@ test('MR-2 — a watchdog park never arms a minted cmd: ref the console will not
   const on = await park(() => true);
   assert.deepEqual(on.record.declared?.watch, [REF], 'the operator said yes: the ref is armed');
   assert.deepEqual(on.record.declared?.minted, [REF]);
+});
+
+/* ------------------------------------------------------------------ *
+ * WC-9 … WC-12 — the session moved on; the wait already landed
+ * (steady-console phase 15, #523)
+ * ------------------------------------------------------------------ */
+
+test('WC-9 (#523): a 45-minute chain whose last call ended, followed inside the gap by calls that neither join it nor wait, is over for the detector', () => {
+  const signals = newLaneSignals(T0);
+  const poll = 'until grep -q DONE /tmp/p9/suite.log; do sleep 10; done';
+  let at = T0;
+  for (let slice = 0; slice < 5; slice += 1) {
+    feed(signals, call(`s${slice}`, poll), at);
+    feed(signals, back(`s${slice}`), at + 9 * MINUTE + 30_000);
+    at += 9 * MINUTE + 40_000;
+  }
+  // 48 minutes old, its last call just ended: still the wait, between slices.
+  assert.equal(stallAt(signals, at)?.signal, 'external-wait');
+  // The session reads a file and runs an unrelated command — it moved on.
+  feed(signals, { kind: 'tool', id: 'r1', name: 'Read', summary: '/repo/src/app.ts' }, at + 5_000);
+  feed(signals, back('r1'), at + 6_000);
+  feed(signals, call('b1', 'git status --short'), at + 10_000);
+  feed(signals, back('b1'), at + 12_000);
+  const after = stallAt(signals, at + 20_000);
+  assert.notEqual(after?.signal, 'external-wait', 'inside the gap, and no longer a wait: never parked');
+});
+
+test('WC-10 (#523): one unrelated call between two slices of the same wait leaves ONE chain with its since and calls — the 45-minute rung is still reached', () => {
+  const signals = newLaneSignals(T0);
+  const poll = 'until grep -q DONE /tmp/p10/suite.log; do sleep 10; done';
+  let at = T0;
+  for (let slice = 0; slice < 5; slice += 1) {
+    feed(signals, call(`s${slice}`, poll), at);
+    feed(signals, back(`s${slice}`), at + 9 * MINUTE);
+    // A `date` between two polls.
+    feed(signals, call(`d${slice}`, 'date -u'), at + 9 * MINUTE + 5_000);
+    feed(signals, back(`d${slice}`), at + 9 * MINUTE + 6_000);
+    at += 9 * MINUTE + 20_000;
+  }
+  feed(signals, call('s5', poll), at);
+  const stall = stallAt(signals, at + MINUTE);
+  assert.equal(stall?.signal, 'external-wait');
+  assert.equal(stall?.since, new Date(T0).toISOString(), 'one chain, as old as its first slice');
+  assert.deepEqual(stall?.chain, { key: '/tmp/p10/suite.log', calls: 6 });
+  assert.equal(stall?.overBudget, true, 'past the local budget: the rung is reached, not dodged');
+});
+
+test('WC-11 (#523): landingOf reads a sentinel file and a literal pid, never runs them — and the polarity of a while', () => {
+  assert.deepEqual(landingOf('until [ -f /tmp/p5/qa.exit ]; do sleep 10; done'), { kind: 'file', path: '/tmp/p5/qa.exit', present: true });
+  assert.deepEqual(landingOf('while test -e "/tmp/x.lock"; do sleep 5; done'), { kind: 'file', path: '/tmp/x.lock', present: false });
+  assert.deepEqual(landingOf('until ! [ -e /tmp/x.lock ]; do sleep 5; done'), { kind: 'file', path: '/tmp/x.lock', present: false });
+  assert.deepEqual(landingOf('while kill -0 48213 2>/dev/null; do sleep 15; done'), { kind: 'pid', pid: 48213 });
+  assert.equal(landingOf('until kill -0 48213; do sleep 1; done'), null, 'waiting for a process to appear says nothing a pid can');
+  assert.equal(landingOf('until [ -f "$OUT/done" ]; do sleep 10; done'), null, 'a variable is the session\'s, not the console\'s');
+  assert.equal(landingOf('until [ -f out/done ]; do sleep 10; done'), null, 'a relative path depends on a cwd it cannot see');
+  assert.equal(landingOf('while kill -0 $PID; do sleep 1; done'), null);
+  assert.equal(landingOf('gh run watch 42'), null);
+  assert.equal(landingOf('until [ -f /tmp/a ] && [ -f /tmp/b ]; do sleep 5; done'), null, 'two probes land on both, never on the first');
+  assert.equal(landingOf('until [ -f /tmp/a ] && grep -q DONE /tmp/l.log; do sleep 5; done'), null, 'a condition that is more than its probe');
+  assert.deepEqual(landingOf('sleep 600; test -f /tmp/p9/done'), { kind: 'file', path: '/tmp/p9/done', present: true }, 'a slice outside a loop');
+  assert.equal(waitLanded('until [ -f /x ]; do sleep 1; done', { exists: () => true, alive: () => true }), true);
+  assert.equal(waitLanded('while kill -0 77; do sleep 1; done', { exists: () => false, alive: () => true }), false);
+});
+
+test('WC-12 (#523): a chain whose sentinel exists, or whose literal pid is gone, is parked from neither branch and clears `reason: landed`', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pc-wc11-'));
+  const sentinel = join(dir, 'qa.exit');
+  const gone = spawnProcess('true', [], { stdio: 'ignore' });
+  await new Promise((done) => gone.once('exit', done));
+  try {
+    // The open-call branch, through the pure detector: the file appears, and the open poll is over.
+    const signals = newLaneSignals(T0);
+    feed(signals, call('o1', `until [ -f ${sentinel} ]; do sleep 10; done`), T0);
+    assert.equal(stallAt(signals, T0 + 50 * MINUTE)?.signal, 'external-wait');
+    writeFileSync(sentinel, '0\n');
+    assert.notEqual(stallAt(signals, T0 + 50 * MINUTE + 1_000)?.signal, 'external-wait', 'its sentinel exists: the wait is over');
+    assert.equal(signals.landedAt, T0 + 50 * MINUTE + 1_000);
+    // The between-calls branch: a chain of slices on a pid that is gone.
+    const pids = newLaneSignals(T0);
+    feed(pids, call('p1', `while kill -0 ${gone.pid} 2>/dev/null; do sleep 15; done`), T0);
+    feed(pids, back('p1'), T0 + 46 * MINUTE);
+    assert.notEqual(stallAt(pids, T0 + 46 * MINUTE + 10_000)?.signal, 'external-wait', 'its pid is gone: parked from neither branch');
+
+    // Through the runner: the open episode clears, saying why, and nothing parks.
+    rmSync(sentinel, { force: true });
+    const r = stubbedPlan();
+    const held = heldSession(r);
+    const clock = dateClock(T0);
+    const { instance, events } = runner(r, held.spawn, clock.now);
+    try {
+      await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] } as never);
+      await held.inSession;
+      held.say(call('w', `until [ -f ${sentinel} ]; do sleep 10; done`));
+      clock.wind(11 * MINUTE);
+      await instance.tickLiveness();
+      assert.equal(journalled(events, 'phase.stall').at(-1)?.signal, 'external-wait');
+      clock.wind(40 * MINUTE);
+      writeFileSync(sentinel, '0\n');
+      await instance.tickLiveness();
+      assert.equal(instance.current()!.phases['1'].status, 'running', 'past the budget, but landed: not parked');
+      const cleared = journalled(events, 'phase.liveness').at(-1);
+      assert.deepEqual([cleared?.cleared, cleared?.reason], ['external-wait', 'landed']);
+      held.release();
+      await instance.wait();
+    } finally { r.cleanup(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

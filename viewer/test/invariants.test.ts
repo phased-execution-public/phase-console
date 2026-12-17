@@ -205,7 +205,8 @@ const KILL_ALLOWED: Record<string, string> = {
     + 'is spawned detached, because it is the one console child guaranteed to have started MCP '
     + 'servers) — and what is left here is the no-group fallback (a spawn seam that gave us no pid)',
   'runner/auth.ts':
-    'the `claude auth status` probe, killed at its 20s timeout',
+    'the `claude auth status` probe and, since steady-console phase 27 (#548), the `claude auth logout` '
+    + 'sign-out — one spawn path (`runAuth`), each call killed at its 20s timeout',
   'runner/spawn.ts':
     'onAbort\'s fallback for a child with NO pid — there is no group to address, so the '
     + 'ladder has nothing to work with; the pid path above it goes through wakeAndTerm()',
@@ -756,13 +757,15 @@ const RESUME_ID_READERS: Record<string, { count: number; why: string }> = {
       + 'spawn and no --resume (many-plans-one-repo phase 11)',
   },
   'runner/runner.ts': {
-    count: 6,
+    count: 7,
     why: 'the ladder\'s own-session availability (the hint still boards through composeBrief\'s gate), an errand '
       + 'sentence, and the widen-rule card\'s answer, which re-boards through the same hint and the same gate (phase 9); '
       + 'the ladder\'s switch-account rung names the transcript to carry to the new account — a port, no spawn, the '
       + 'boarding still through the hint and the gate; and the phase.reopened line names the session reconcile kept — '
       + 'a journal decoration (control-tower phase 79); and the resume-owner rung reads the OWNER\'s session to hand '
-      + 'it to resumableSession (the gate) before the owner is re-boarded through the same hint (measured-console phase 25)',
+      + 'it to resumableSession (the gate) before the owner is re-boarded through the same hint (measured-console phase 25); '
+      + 'and the shutdown checkpoint\'s requeue stamp writes a queued recovery\'s session into its boarding hint, which '
+      + 'the next console boards through composeBrief\'s gate like any other hint (steady-console phase 3, #553)',
   },
   'runner/situation.ts': { count: 2, why: 'the evidence a situation is classified from — display, no spawn' },
   'runner/state.ts': {
@@ -1074,6 +1077,10 @@ test('SLF-1: every startRun( site names its door, and the doors named are the ce
       // One more since control-tower phase 90 (#123): a person's repair of a
       // refused checkout (`repairCheckout`) threads the press's own actor.
       "service-runs.ts → the caller's",
+      // One more since steady-console phase 22 (#519): Recover & continue on a
+      // run parked `unlanded` whose landing proof passes (`recoverPlan`'s
+      // unlanded step) threads the press's own actor.
+      "service-runs.ts → the caller's",
       // One more since control-tower phase 14 (#40): a budget raise continues
       // the run its dollars halted, as the person's own Continue.
       'service-runs.ts → operator',
@@ -1239,6 +1246,36 @@ test('ACT-5: every trySwitchAccount( site is paired with a leaveAccount( before 
   assert.deepEqual(filesOf(hits(/protected leaveAccount\(/)), ['runner/runner-control.ts']);
   assert.deepEqual(filesOf(hits(/deps\.leaveAccount\?\.\(/)), ['runner/runner-control.ts']);
   assert.deepEqual(hits(/onAccountLimited/), [], 'the three-of-four hook is gone; every mover goes through the one helper');
+});
+
+/**
+ * #454 — what the API tells a session is filed on the account THAT SESSION
+ * spent. In the attempt loop every `leaveAccount(` call names it as its last
+ * argument. Left out, the helper files on the run's CURRENT account, which a
+ * boundary switch may have moved while the session ran (a healthy machine login
+ * was retired that way, on every console of the machine). And `spentAccount` is
+ * always a string: handed `undefined`, the helper's default is that same current
+ * account, so the machine login is named `default` — never nothing.
+ */
+test('#454: every leaveAccount( site in the attempt loop names the account its session spent', () => {
+  const attempt = SOURCES.find((s) => s.rel === 'runner/runner-attempt.ts');
+  assert.ok(attempt, 'the attempt loop is read');
+  const unnamed: string[] = [];
+  let sites = 0;
+  attempt.lines.forEach((line, i) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('*') || trimmed.startsWith('//') || trimmed.startsWith('/*')) return;
+    const at = line.indexOf('this.leaveAccount(');
+    if (at < 0) return;
+    sites += 1;
+    const args = argumentsFrom(attempt.lines, i, at + 'this.leaveAccount'.length);
+    if (!/,\s*spentAccount\s*$/.test(args)) unnamed.push(`runner/runner-attempt.ts:${i + 1}`);
+  });
+  assert.ok(sites >= 6, `the verdict sites are visible (${sites})`);
+  assert.deepEqual(unnamed, [], `leaveAccount( sites that leave the account to the run's current one: ${unnamed.join(', ')}`);
+  const named = attempt.lines.filter((line) => /^\s*(const|let|var) spentAccount\b/.test(line));
+  assert.deepEqual(named.map((line) => line.trim()), ["const spentAccount = lane.accountId ?? state.accountId ?? 'default';"],
+    'bound once, from the lane\'s own stamp, and never undefined');
 });
 
 /**
@@ -1509,4 +1546,130 @@ test('CK-INV: turn/checker.ts runs ONE process — the host\'s spawn, once — a
   const recovery = strip(readFileSync(fileURLToPath(new URL('../server/service-recovery.ts', import.meta.url)), 'utf8'));
   assert.equal((recovery.match(/new TurnChecker\(/g) ?? []).length, 1);
   assert.match(recovery, /doorActor\('turn-checker'/);
+});
+
+/* ================================================================== *
+ * One vetted bash, and a named locale (steady-console phase 2 — #509, N-53)
+ * ================================================================== */
+
+/**
+ * Every source file under `dir` (relative to the repository) with one of
+ * `exts`, as `{rel, code}` — its comment LINES blanked by the same
+ * conservative rule `hits()` keeps, so a line number still points at the line.
+ * A directory the free tree does not ship is simply absent.
+ */
+function codeFiles(dir: string, exts: readonly string[], recurse = true): { rel: string; code: string }[] {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const out: { rel: string; code: string }[] = [];
+  const walk = (abs: string, rel: string): void => {
+    if (!existsSync(abs)) return;
+    for (const entry of readdirSync(abs, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (recurse && entry.name !== 'node_modules' && !entry.name.endsWith('-out')) walk(join(abs, entry.name), `${rel}/${entry.name}`);
+        continue;
+      }
+      if (!exts.some((ext) => entry.name.endsWith(ext))) continue;
+      let inBlock = false;
+      const code = readFileSync(join(abs, entry.name), 'utf8').split('\n').map((line) => {
+        const trimmed = line.trim();
+        const wasInBlock = inBlock;
+        if (inBlock) { if (trimmed.includes('*/')) inBlock = false; }
+        else if (trimmed.startsWith('/*') && !trimmed.includes('*/')) inBlock = true;
+        return wasInBlock || trimmed.startsWith('*') || trimmed.startsWith('//') || trimmed.startsWith('/*') ? '' : line;
+      }).join('\n');
+      out.push({ rel: `${rel}/${entry.name}`, code });
+    }
+  };
+  walk(join(root, dir), dir);
+  return out;
+}
+
+/** Each match of `pattern` (global) in `files`, as `rel:line`. */
+function matchesIn(files: readonly { rel: string; code: string }[], pattern: RegExp): string[] {
+  const found: string[] = [];
+  for (const { rel, code } of files) {
+    for (const m of code.matchAll(pattern)) found.push(`${rel}:${code.slice(0, m.index).split('\n').length}`);
+  }
+  return found.sort();
+}
+
+/** What the console's own code spawns from: the server, the fleet, the bin and the dev scripts. */
+const CONSOLE_CODE = [
+  ...codeFiles('viewer/server', ['.ts', '.mjs']),
+  ...codeFiles('viewer/fleet', ['.ts', '.mjs']),
+  ...codeFiles('bin', ['.mjs'], false),
+  ...codeFiles('viewer/scripts', ['.mjs', '.ts'], false),
+];
+
+/** A spawn whose program is a string literal `bash`, or any path ending `/bash` — across lines too. */
+const SPAWNS_BASH = /\b(?:spawn|spawnSync|execFile|execFileSync|shell|execFileAsync)\s*\(\s*(['"`])(?:[^'"`\s]*\/)?bash\1/g;
+/** An argv-shaped array naming bash: the literal, then `-c`, a `join(…)` or a word — what a spawn is handed. */
+const ARGV_NAMES_BASH = /\[[^\][]*?(['"`])(?:[^'"`\s]*\/)?bash\1\s*,\s*(?:(['"`])-[a-z]*c\2|join\(|[A-Za-z_$][\w$.]*\s*[,\]])/g;
+/** A `$SHELL` fallback that is a literal bash rather than the vetted one. */
+const SHELL_FALLBACK_LITERAL = /SHELL\s*\|\|\s*(['"`])[^'"`]*bash\1/g;
+
+/**
+ * The argv-shaped arrays that are NOT handed to a spawn, by file, each with the
+ * reason — a person's command line is theirs to type, with whatever bash their
+ * shell finds.
+ */
+const ARGV_NOT_SPAWNED: Record<string, { count: number; why: string }> = {
+};
+
+test('one vetted bash (#509, N-53): no spawn under server/, fleet/, bin/ or scripts/ names bash except as vettedBash()', () => {
+  assert.ok(CONSOLE_CODE.some((f) => f.rel === 'viewer/server/engine.ts'), 'the scan reads the server');
+  assert.deepEqual(matchesIn(CONSOLE_CODE, SPAWNS_BASH), [],
+    'a spawn found `bash` through PATH (or a bash by its own path) — spawn vettedBash() from viewer/server/vetted-bash.ts');
+  assert.deepEqual(matchesIn(CONSOLE_CODE, SHELL_FALLBACK_LITERAL), [],
+    'a person\'s $SHELL stays theirs, but its fallback is vettedBash()');
+  const argv = matchesIn(CONSOLE_CODE, ARGV_NAMES_BASH);
+  const byFile = new Map<string, number>();
+  for (const hit of argv) byFile.set(hit.split(':')[0], (byFile.get(hit.split(':')[0]) ?? 0) + 1);
+  for (const [file, count] of byFile) {
+    const allowed = ARGV_NOT_SPAWNED[file];
+    assert.ok(allowed, `${file}: an argv array names bash (${argv.filter((h) => h.startsWith(file)).join(', ')}) — hand a spawn vettedBash()`);
+    assert.equal(count, allowed.count, `${file}: ${allowed.why} — and nothing more`);
+  }
+});
+
+test('one vetted bash: the lint still SEES the vetted spawners, and each builder applies withVettedShell', () => {
+  const vettedSpawns = (rel: string): number => {
+    const file = CONSOLE_CODE.find((f) => f.rel === rel);
+    assert.ok(file, `${rel} is read`);
+    return [...file.code.matchAll(/\b(?:spawn|spawnSync|execFile|execFileSync|shell|run)\s*\(\s*vettedBash\(\)|\[\.\.\.niced, vettedBash\(\)/g)].length;
+  };
+  const expected: Record<string, number> = {
+    'viewer/server/engine.ts': 1,
+    // Two since steady-console phase 22 (N-52): `runWrite`, and `mirrorFile`, which commits the file a write left in the run's mirror.
+    'viewer/server/writes.ts': 2,
+    'viewer/server/service.ts': 1,
+    'viewer/server/runner/verify.ts': 1,
+  };
+  for (const [rel, count] of Object.entries(expected)) assert.equal(vettedSpawns(rel), count, `${rel} spawns the vetted bash ${count} time(s)`);
+
+  // The environment builders: each one's body hands its env through withVettedShell.
+  const bodyOf = (rel: string, name: string): string => {
+    const file = CONSOLE_CODE.find((f) => f.rel === rel);
+    assert.ok(file, `${rel} is read`);
+    const start = file.code.search(new RegExp(`function ${name}\\b`));
+    assert.ok(start >= 0, `${rel} defines ${name}`);
+    const end = file.code.indexOf('\n}\n', start);
+    return file.code.slice(start, end < 0 ? undefined : end);
+  };
+  const builders: [string, string][] = [
+    ['viewer/server/engine.ts', 'scriptEnv'],
+    ['viewer/server/runner/verify.ts', 'commandEnv'],
+    ['viewer/server/runner/errors.ts', 'childEnv'],
+    ['viewer/server/writes.ts', 'runWrite'],
+    ['viewer/server/writes.ts', 'mirrorFile'],
+  ];
+  for (const [rel, name] of builders) assert.match(bodyOf(rel, name), /withVettedShell\(/, `${name} (${rel}) names a locale through withVettedShell`);
+});
+
+test('one vetted bash: no test spawns a bare bash — each spawns vettedBash(), as the console does', () => {
+  const tests = codeFiles('viewer/test', ['.test.ts'], false);
+  assert.ok(tests.length > 100, 'the scan reads the tests');
+  const bare = /\b(?:spawn|spawnSync|execFile|execFileSync|shell|execFileAsync|run\$?)\s*\(\s*(['"`])(?:[^'"`\s]*\/)?bash\1/g;
+  assert.deepEqual(matchesIn(tests, bare), [],
+    'a test found bash through PATH: one in fifteen libintl bash processes with no locale dies (#509) — import vettedBash');
 });

@@ -234,3 +234,69 @@ test('VE-2: untracked paths no phase owns, the plan\'s own Setup outputs and dep
   assert.equal(seen.find((one) => one.purpose === 'verify')?.cwd, h.root, 'verified in place');
   assert.equal(record.verification?.export, undefined, 'no export, and none to explain');
 });
+
+/**
+ * A run's MIRROR of the superproject: each mount a worktree of its repository
+ * (no submodule, so `--show-superproject-working-tree` answers nothing), the
+ * root's `docs/` linked in as `linkMirrorLayout` links it (#516).
+ */
+function mirrorOf(f: { root: string; backend: string; frontend: string }): { mirror: string; backend: string } {
+  const mirror = join(scratch('pc-vxm-'), 'integration');
+  mkdirSync(join(mirror, 'trade'), { recursive: true });
+  git(f.backend, 'worktree', 'add', '-q', '--detach', join(mirror, 'trade', 'backend'));
+  git(f.frontend, 'worktree', 'add', '-q', '--detach', join(mirror, 'trade', 'frontend'));
+  symlinkSync(join(f.root, 'docs'), join(mirror, 'docs'));
+  return { mirror, backend: join(mirror, 'trade', 'backend') };
+}
+
+test('VE-3 (#516): a mirror mount\'s export stands in the MIRROR\'s layout — `../../docs` and `../frontend` resolve, and the mirror is left whole', async () => {
+  const f = superproject();
+  const m = mirrorOf(f);
+  const head = git(m.backend, 'rev-parse', 'HEAD');
+  assert.equal(git(m.backend, 'rev-parse', '--show-superproject-working-tree'), '', 'git names no superproject for a mirror\'s worktree');
+  // What the export read before: the repository alone.
+  const alone = await exportCheckout(m.backend, head);
+  assert.ok(!('refused' in alone));
+  if (!('refused' in alone)) {
+    assert.equal(existsSync(join(alone.dir, '..', 'frontend')), false, 'no layout: no sibling');
+    await alone.remove();
+  }
+  const made = await exportCheckout(m.backend, head, { layout: { outer: m.mirror, rel: join('trade', 'backend') } });
+  assert.ok(!('refused' in made), `exported: ${'refused' in made ? made.refused : ''}`);
+  if ('refused' in made) return;
+  try {
+    assert.equal(readFileSync(join(made.dir, '..', '..', 'docs', 'notes.md'), 'utf8'), '# the root\n', '../../docs resolves');
+    assert.equal(readFileSync(join(made.dir, '..', 'frontend', 'VERSION'), 'utf8'), '1.2.3\n', 'the sibling mount resolves');
+    const summary = await verifyPhase('`bash parity.sh`', { cwd: made.dir, inPlace: m.backend, timeoutMs: 60_000 } as VerifyOptions);
+    assert.equal(summary.ok, true, `the cross-repo line passes in the export: ${summary.reason}`);
+  } finally {
+    await made.remove();
+  }
+  assert.ok(lstatSync(join(m.mirror, 'docs')).isSymbolicLink(), 'the mirror\'s own layout link stands');
+  assert.equal(readFileSync(join(m.mirror, 'trade', 'frontend', 'VERSION'), 'utf8'), '1.2.3\n', 'its sibling mount too');
+  assert.equal(readFileSync(join(f.root, 'docs', 'notes.md'), 'utf8'), '# the root\n');
+  assert.doesNotMatch(git(m.backend, 'worktree', 'list'), /pc-verify-export-/, 'its registration is gone');
+});
+
+test('VE-3 (#516, #524): the runner shapes each export from the run\'s own mirror — a mount in the mirror\'s layout, a superproject with the submodules its lines enter', async () => {
+  const f = superproject();
+  const m = mirrorOf(f);
+  const runner = new Runner({
+    scriptsDir: f.root, verifyIn: async () => 'trade/backend',
+    verificationText: async () => '- `cat trade/frontend/VERSION`\n- `test -f docs/notes.md`',
+  } as never);
+  const internals = runner as never as {
+    state: unknown;
+    exportShape: (phase: number, top: string, cwd: string) => Promise<Record<string, unknown>>;
+  };
+  internals.state = {
+    id: 'r1', slug: 'demo', root: f.root, workRoot: m.mirror, checkout: 'worktree',
+    mountedRepos: [join('trade', 'backend'), join('trade', 'frontend')], phases: {},
+  };
+  assert.deepEqual(await internals.exportShape(1, m.backend, m.backend), { layout: { outer: m.mirror, rel: join('trade', 'backend') } });
+  // A superproject that is no mirror: its initialized submodules, filtered by what the lines enter.
+  internals.state = { id: 'r1', slug: 'demo', root: f.root, phases: {} };
+  const shape = await internals.exportShape(1, f.root, f.root) as { superproject?: { mounts: { rel: string; head: string }[] } };
+  assert.deepEqual(shape.superproject?.mounts.map((mount) => mount.rel), [join('trade', 'frontend')], 'the line names trade/frontend alone');
+  assert.equal(shape.superproject?.mounts[0]?.head, git(f.frontend, 'rev-parse', 'HEAD'));
+});

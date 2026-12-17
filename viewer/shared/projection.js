@@ -38,7 +38,10 @@
  * `full` is not a group but an escape hatch: it means "the shape this endpoint
  * returned before projections existed", and it exists so that a client older
  * than this server — or an operator with `curl` — can always get everything
- * back in one request.
+ * back in one request. The lint and, since steady-console phase 6 (N-59), the
+ * board text are not waited for even then: each rides the detail once read for
+ * its revision, and its own route answers it (`GET /api/plans/<slug>/lint`,
+ * `GET /api/plans/<slug>/board`).
  * @type {readonly PlanInclude[]}
  */
 export const PLAN_INCLUDES = Object.freeze(

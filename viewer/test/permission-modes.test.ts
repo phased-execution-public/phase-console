@@ -41,6 +41,7 @@ import {
   PERMISSION_PROFILES,
   DEFAULT_PERMISSION_MODE,
 } from '../shared/run-settings.js';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const MODES_SRC = readFileSync(
   fileURLToPath(new URL('../client/src/screens/launch/model/modes.ts', import.meta.url)),
@@ -104,7 +105,7 @@ const PERMISSION_ENV = fileURLToPath(new URL('../../scripts/permission.env', imp
 
 /** One variable out of `scripts/permission.env`, exactly as `phase-graph.sh` would read it. */
 function fromBash(name: string): string {
-  return execFileSync('bash', ['-c', `. "${PERMISSION_ENV}"; printf '%s' "$${name}"`], { encoding: 'utf8' });
+  return execFileSync(vettedBash(), ['-c', `. "${PERMISSION_ENV}"; printf '%s' "$${name}"`], { encoding: 'utf8' });
 }
 
 test('scripts/permission.env is PERMISSION_MODES, word for word — the drift test', () => {

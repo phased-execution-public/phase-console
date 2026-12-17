@@ -124,7 +124,9 @@ export const MESSAGE_STATES = Object.freeze(
  * `socket` is the CLI's cross-session messaging socket, `stdin` the frame
  * written to a session's own standard input, `boot-prompt` the block folded
  * into a phase's boarding prompt, `inbox` the console's own list when no
- * session could be reached at all.
+ * session could be reached at all — or, since steady-console phase 46 (#679), a
+ * lane's inbox, carried by its next tool call once the socket's one retry
+ * policy was spent.
  * @typedef {(typeof MESSAGE_VIAS)[number]} MessageVia
  */
 export const MESSAGE_VIAS = Object.freeze(/** @type {const} */ (['socket', 'stdin', 'boot-prompt', 'inbox']));
@@ -158,9 +160,12 @@ export const MESSAGE_REFUSALS = Object.freeze(
 export const MESSAGE_MAX_BYTES = 8192;
 
 /**
- * 16 sends per phase. Chosen to be generous for the use the plan describes
- * (a handful of notes) and small enough that a loop cannot drain an account:
- * a session that hits it is not chatting, it is stuck.
+ * 16 sends per phase, per attempt — per recipient phase and its current
+ * attempt (steady-console phase 16, #426): a session's sends are charged to its
+ * own phase, an operator's note to the phase it is written to, and a refused,
+ * expired or failed send spends nothing. Chosen to be generous for the use the
+ * plan describes (a handful of notes) and small enough that a loop cannot drain
+ * an account: a session that hits it is not chatting, it is stuck.
  */
 export const MESSAGE_MAX_PER_PHASE = 16;
 

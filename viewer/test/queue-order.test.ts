@@ -237,7 +237,7 @@ test('QV-5: a withdrawn phase is never boarded — its run boards the others and
   await h.runner.wait();
   assert.deepEqual(h.spawned, [3], 'the withdrawn phase took no lane; its sibling did');
   const state = h.runner.current()!;
-  assert.match(state.finishedReason ?? '', /phase 2.*withdrawn from the queue by operator/, 'the run names what it will not board, and who said so');
+  assert.match(state.finishedReason ?? '', /phase 2.*withdrawn from the queue since \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z by operator/, 'the run names what it will not board, and who said so');
 
   const back = h.runner.queueControl(2, 'requeue', who('this week after all'));
   assert.equal(back.ok, true);

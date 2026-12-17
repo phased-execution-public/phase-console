@@ -179,5 +179,5 @@ inbox_file() { # <slug> <phase>
   export PE_SPAN_ID="fedcba9876543210"
   run pe_tasks demo 5 create --id p5.task1 --subject "wire it"
   [ "$status" -eq 0 ]
-  ! grep -q '"span"' "$PE_TASKS_FILE"
+  ! grep -q '"span"' "$PE_TASKS_FILE" || false
 }

@@ -20,6 +20,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { SKILL_DIR } = await import('../server/config.ts');
 
@@ -57,7 +58,7 @@ function scratch(): { dir: string; root: string; outcome: string; env: NodeJS.Pr
 }
 
 function hook(env: NodeJS.ProcessEnv, root: string, source = 'startup'): string {
-  const out = spawnSync('/bin/bash', [join(SCRIPTS, 'session-hook.sh')], {
+  const out = spawnSync(vettedBash(), [join(SCRIPTS, 'session-hook.sh')], {
     input: JSON.stringify({ session_id: 's-brief', hook_event_name: 'SessionStart', cwd: root, source }),
     env, encoding: 'utf8', cwd: root, timeout: 30_000,
   });
@@ -66,7 +67,7 @@ function hook(env: NodeJS.ProcessEnv, root: string, source = 'startup'): string 
 }
 
 function engineBrief(env: NodeJS.ProcessEnv, root: string, phase: number, max?: number): string {
-  const out = spawnSync('/bin/bash', [join(SCRIPTS, 'phase-graph.sh'), 'demo', '--brief', String(phase)], {
+  const out = spawnSync(vettedBash(), [join(SCRIPTS, 'phase-graph.sh'), 'demo', '--brief', String(phase)], {
     env: { ...env, DOCS_ROOT: root, ...(max ? { PE_BRIEF_MAX: String(max) } : {}) }, encoding: 'utf8', cwd: root,
   });
   assert.equal(out.status, 0, out.stderr);

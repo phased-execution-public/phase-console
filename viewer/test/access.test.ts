@@ -16,14 +16,14 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 
 import { VIEWER_DIR, flagsRefusal, flagsWarning, parseFlags } from '../server/config.ts';
 import { AccessLedger, classify, hostnameOf, loginHash } from '../server/api/access.ts';
-import { sandbox, spawnConsole } from './spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole } from './spawn-console.ts';
 
 const HOST = 'console.example.ts.net';
 const USER = 'operator@example.com';
@@ -52,19 +52,42 @@ test('hostnameOf strips the port without mangling IPv6', () => {
 
 /* ------------------------------------------------------------------ *
  * classify — local-only, which is the default and the common case
+ *
+ * DX-001 (the platform audit of 2026-12): a local-only console used to admit
+ * ANY Host, and that is the whole of a DNS-rebinding attack. A page on another
+ * site points its own name at 127.0.0.1; the browser then treats the console
+ * as that page's own origin, so it sends the console header, and an Origin
+ * equal to the Host the page chose — both checks a write had to pass. The
+ * loopback bind does not help, because rebinding aims at loopback. So the
+ * Host is held to an allow-list in every mode: the loopback names, and the
+ * --remote hosts when there are any.
  * ------------------------------------------------------------------ */
 
-test('without --remote nothing is refused, whatever the Host', () => {
-  for (const host of ['127.0.0.1:4123', 'anything.example', '192.168.1.4:4123', undefined]) {
-    const verdict = classify(req(host ? { host } : {}), local);
+test('DX-001: a local-only console answers to its loopback names, with the port or without', () => {
+  for (const host of ['127.0.0.1:4123', 'localhost:4123', '[::1]:4123', '::1', '127.0.0.1', 'localhost', 'LocalHost:4123']) {
+    const verdict = classify(req({ host }), local);
     assert.equal(verdict.ok, true, `${host} should be served`);
     assert.equal(verdict.ok && verdict.scope, 'local');
   }
 });
 
+test('DX-001: a local-only console refuses every other Host — a rebinding page, a LAN address, the wildcard, none', () => {
+  const others = [
+    'evil.example:4123', 'evil.example', '127.0.0.1.evil.example:4123', 'localhost.evil.example',
+    '192.168.1.4:4123', '0.0.0.0:4123', '0.0.0.0', undefined,
+  ];
+  for (const host of others) {
+    const verdict = classify(req(host === undefined ? {} : { host }), local);
+    assert.equal(verdict.ok, false, `${host} must be refused`);
+    assert.equal(!verdict.ok && verdict.status, 421, `${host}`);
+    assert.equal(!verdict.ok && verdict.reason, 'unknown-host', `${host}`);
+  }
+});
+
 test('without --remote a stray identity header changes nothing', () => {
-  const verdict = classify(req({ host: 'anything.example', 'tailscale-user-login': USER }), local);
+  const verdict = classify(req({ host: '127.0.0.1:4123', 'tailscale-user-login': USER }), local);
   assert.equal(verdict.ok, true);
+  assert.equal(verdict.ok && verdict.scope, 'local');
 });
 
 /* ------------------------------------------------------------------ *
@@ -79,11 +102,18 @@ test('loopback with no identity is still the local console', () => {
   }
 });
 
-test('a request with no Host header at all is local', () => {
-  // HTTP/1.0 and some scripted clients send none. Only loopback can reach the
-  // socket in the first place, so this is the same trust as any other loopback.
-  const verdict = classify(req({}), remote);
-  assert.equal(verdict.ok, true);
+test('DX-001: a request with no Host header, or the wildcard address, is refused with --remote as without', () => {
+  // HTTP/1.1 makes Host mandatory and Node answers 400 before this runs; what
+  // is left is an HTTP/1.0 client, which is no browser. Neither the empty name
+  // nor 0.0.0.0 is a name a console's page is served under, so neither is on
+  // the allow-list — they stay in `LOOPBACK` only for what `isLoopbackHost`
+  // says about a request that is already in.
+  const cases: Record<string, string>[] = [{}, { host: '0.0.0.0:4123' }];
+  for (const headers of cases) {
+    const verdict = classify(req(headers), remote);
+    assert.equal(verdict.ok, false, JSON.stringify(headers));
+    assert.equal(!verdict.ok && verdict.reason, 'unknown-host', JSON.stringify(headers));
+  }
 });
 
 test('the remote hostname with an allowed login is admitted, case-insensitively', () => {
@@ -289,7 +319,7 @@ async function freePort(): Promise<number> {
 test('the gate runs ahead of the API, the event stream and the static files', async (t) => {
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port, ['--remote', HOST, '--remote-user', USER]);
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await waitFor(port)) assert.fail('the console did not come up');
 
@@ -318,7 +348,7 @@ test('the gate runs ahead of the API, the event stream and the static files', as
 test('POST /api/prefs and /api/root are not drivable by another page', async (t) => {
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port);
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await waitFor(port)) assert.fail('the console did not come up');
 
@@ -335,6 +365,116 @@ test('POST /api/prefs and /api/root are not drivable by another page', async (t)
   assert.equal((await post('/api/prefs', { 'x-phase-console': '1' })).status, 200);
 });
 
+/**
+ * The first line of the server's answer to a WebSocket handshake. `request()`
+ * cannot read an upgrade's refusal reliably, so this writes the handshake
+ * itself — with whatever Host and Origin the case needs.
+ */
+function upgradeStatus(port: number, path: string, headers: Record<string, string>): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, '127.0.0.1');
+    let answer = '';
+    const done = () => { socket.destroy(); resolve(answer.split('\r\n')[0] ?? ''); };
+    socket.setEncoding('utf8');
+    socket.on('connect', () => {
+      const lines = Object.entries({
+        Connection: 'Upgrade', Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', ...headers,
+      }).map(([name, value]) => `${name}: ${value}`);
+      socket.write(`GET ${path} HTTP/1.1\r\n${lines.join('\r\n')}\r\n\r\n`);
+    });
+    socket.on('data', (chunk: string) => { answer += chunk; if (answer.includes('\r\n')) done(); });
+    socket.on('end', done);
+    socket.on('error', reject);
+  });
+}
+
+/*
+ * DX-001 (the platform audit of 2026-12), end to end. A DNS-rebinding page is
+ * same-origin to the browser: its requests carry its own name as Host, its own
+ * origin as Origin, and — no preflight being needed — any custom header it
+ * likes. The console header and the same-origin rule were therefore no wall,
+ * and the terminal ticket mint behind them was a shell.
+ */
+test('DX-001: a local-only console refuses a rebinding page on every door — the page, a write, the terminal ticket, the socket', async (t) => {
+  const port = await freePort();
+  const { child, box } = spawnConsole(VIEWER_DIR, port, ['--allow-terminal']);
+  t.after(async () => { await endConsoles(box, [child]); });
+  if (!await waitFor(port)) assert.fail('the console did not come up');
+
+  const evil = `evil.example:${port}`;
+  const forged = { Host: evil, Origin: `http://${evil}`, 'x-phase-console': '1', 'content-type': 'application/json' };
+
+  for (const path of ['/api/state', '/events', '/']) {
+    assert.equal((await http(port, path, { headers: { Host: evil } })).status, 421, `GET ${path} as ${evil}`);
+  }
+  const refused = await http(port, '/api/state', { headers: { Host: evil }, read: true });
+  assert.match(refused.body, /does not answer to "evil\.example"/, 'the refusal says why, in words');
+  assert.equal((await http(port, '/api/prefs', { method: 'POST', headers: forged, body: '{}' })).status, 421,
+    'a POST with the console header and a matching Origin');
+  assert.equal((await http(port, '/api/terminal', {
+    method: 'POST', headers: forged, body: JSON.stringify({ sessionId: 'no-such-session' }),
+  })).status, 421, 'the terminal ticket mint');
+  assert.match(await upgradeStatus(port, '/ws/terminal?token=forged', { Host: evil, Origin: `http://${evil}` }),
+    /^HTTP\/1\.1 400 /, 'the terminal socket, refused at the handshake before any token is read');
+
+  // The console's own names still pass, with its port: the page, a write, the socket's door.
+  for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
+    assert.equal((await http(port, '/api/state', { headers: { Host: host } })).status, 200, `GET as ${host}`);
+    assert.equal((await http(port, '/api/prefs', {
+      method: 'POST', body: '{}',
+      headers: { Host: host, Origin: `http://${host}`, 'x-phase-console': '1', 'content-type': 'application/json' },
+    })).status, 200, `a write as ${host}`);
+    assert.match(await upgradeStatus(port, '/ws/terminal?token=forged', { Host: host, Origin: `http://${host}` }),
+      /^HTTP\/1\.1 401 /, `as ${host} the handshake reaches the token check`);
+  }
+});
+
+test('DX-001: the write guard holds an Origin to the console’s own names, not to whatever Host the request carries', async () => {
+  // Behind the transport gate, on its own: a route reached by any other path
+  // (a test harness, a future door) must not fall back to "Origin == Host".
+  const { Service } = await import('../server/service.ts');
+  const { handleApi } = await import('../server/api/routes.ts');
+  const press = async (flags: ReturnType<typeof parseFlags>, host: string, origin: string) => {
+    const service = new Service({ ...flags, port: 0 } as never);
+    try {
+      const svc = service as unknown as Record<string, unknown>;
+      svc.root = { ok: true, path: VIEWER_DIR };
+      svc.store = { get: () => undefined, all: () => [] };
+      let status = 0;
+      let body = '';
+      const request = {
+        method: 'POST', url: '/api/prefs',
+        headers: { host, origin, 'x-phase-console': '1', 'content-type': 'application/json' },
+        socket: { remoteAddress: '127.0.0.1' },
+        on() { return this; },
+        [Symbol.asyncIterator]: async function* () { yield Buffer.from('{}', 'utf8'); },
+      };
+      const res = {
+        req: request,
+        writeHead(code: number) { status = code; return this; },
+        setHeader() {},
+        end(chunk?: unknown) { if (chunk !== undefined) body += String(chunk); },
+        on() { return this; },
+      };
+      await handleApi({ service } as never, request as never, res as never, new URL('http://127.0.0.1:4123/api/prefs'));
+      return { status, body };
+    } finally {
+      service.close();
+    }
+  };
+
+  const rebound = await press(local, 'evil.example:4123', 'http://evil.example:4123');
+  assert.equal(rebound.status, 403, 'a foreign Origin is refused even when the Host agrees with it');
+  assert.match(rebound.body, /Cross-origin write refused/);
+  assert.equal((await press(remote, 'evil.example', 'https://evil.example')).status, 403,
+    'with --remote too, a name the console does not answer to is no origin of its own');
+  assert.notEqual((await press(local, '127.0.0.1:4123', 'http://127.0.0.1:4123')).status, 403, 'loopback is its own origin');
+  assert.notEqual((await press(remote, HOST, `https://${HOST}`)).status, 403, 'and so is the --remote host');
+  assert.equal((await press(local, '127.0.0.1:4123', 'http://localhost:4123')).status, 403,
+    'two of its own names are still two origins: same-origin still holds');
+});
+
 test('a real console refuses to start on a wide bind with a capability flag', async (t) => {
   // The exit criterion, end to end rather than by unit: `./start --host
   // 0.0.0.0 --allow-run` must REFUSE, and the message must name --remote.
@@ -342,7 +482,7 @@ test('a real console refuses to start on a wide bind with a capability flag', as
   // anything listens, so there is no port to collide with and no flake here.
   const port = await freePort();
   const { child, box } = spawnConsole(VIEWER_DIR, port, ['--host', '0.0.0.0', '--allow-run'], { stdio: 'pipe' });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   let stderr = '';
   child.stderr?.setEncoding('utf8');
@@ -402,7 +542,7 @@ test('ACC-10.10: a real console counts a remote request on state().access and lo
   const box = sandbox('access-ledger');
   const log = join(box.stateHome, 'access-ledger.log');
   const { child } = spawnConsole(VIEWER_DIR, port, ['--remote', HOST, '--remote-user', USER, '--log-file', log], { sandbox: box });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
   if (!await waitFor(port)) assert.fail('the console did not come up');
 
   const allowed = { Host: HOST, 'Tailscale-User-Login': USER };
@@ -422,5 +562,6 @@ test('ACC-10.10: a real console counts a remote request on state().access and lo
   assert.equal(remote.length, 1, 'one access.remote line for one identity, however many requests');
   assert.ok(!text.includes(USER), 'no raw login anywhere in the log');
 });
+
 
 

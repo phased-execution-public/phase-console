@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { Runner } from '../server/runner/runner.ts';
 import type { SpawnFn, SpawnOutcome, StreamEvent } from '../server/runner/spawn.ts';
 import type { LaneLiveness } from '../server/runner/liveness.ts';
+import { newRun, phaseRecord, saveRun } from '../server/runner/state.ts';
 import { stubRepo, FREE_LOCK_SH, VALIDATE_OK_SH } from './fixtures/repo.ts';
 
 type Repo = { root: string; scripts: string; markDone: (phase: number) => void; cleanup: () => void };
@@ -202,5 +203,85 @@ test('AL-2: a new attempt booted 102 minutes after the last output is not silent
   assert.ok(cleared, 'the episode ends with the attempt that had it');
   assert.equal(cleared!.cleared, 'silent');
   assert.equal(cleared!.attempt, 2);
+  r.cleanup();
+});
+
+/**
+ * AL-3 (steady-console phase 23, N-14): a silent episode ends at the lane's
+ * first PRODUCTIVE output — at the event, with its own line — not at the next
+ * tick, and a retry burst does not end it.
+ */
+test('AL-3: a silent episode ends at the lane\'s first output with phase.liveness reason output — a retry does not end it', async () => {
+  const r = stubbedPlan();
+  const seen: Record<string, string | null> = {};
+  const { instance, events } = harness(r, (runner, clock) => async (request) => {
+    request.onPid?.(93_001);
+    request.onEvent?.({ kind: 'text', text: 'Starting the long build.' } as StreamEvent);
+    clock.ms += 12 * 60_000;
+    await runner.tickLiveness();
+    seen.raised = runner.current()!.phases['1'].stall?.signal ?? null;
+    request.onEvent?.({ kind: 'retry', attempt: 1, maxRetries: 10, delayMs: 1_000, category: 'rate_limit' } as unknown as StreamEvent);
+    seen.afterRetry = runner.current()!.phases['1'].stall?.signal ?? null;
+    request.onEvent?.({ kind: 'text', text: 'The build is through; on to the suite.' } as StreamEvent);
+    seen.afterOutput = runner.current()!.phases['1'].stall?.signal ?? null;
+    seen.snapshot = runner.current()!.phases['1'].liveness?.stall?.signal ?? null;
+    clock.ms += 60_000;
+    await runner.tickLiveness();
+    seen.afterTick = runner.current()!.phases['1'].stall?.signal ?? null;
+    r.markDone(1);
+    return ok();
+  });
+  await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going', onlyPhases: [1] } as Parameters<typeof instance.start>[0]);
+  await instance.wait();
+
+  assert.equal(seen.raised, 'silent', 'twelve quiet minutes are an episode — the detector works');
+  assert.equal(seen.afterRetry, 'silent', 'a retry is the CLI\'s watchdog, not the session: the episode stands');
+  assert.equal(seen.afterOutput, null, 'the first output ends it at once, not at the next tick');
+  assert.equal(seen.snapshot, null, 'and the record\'s snapshot moves with it');
+  assert.equal(seen.afterTick, null);
+  const clears = journalled(events, 'phase.liveness').filter((line) => line.cleared === 'silent');
+  assert.equal(clears.length, 1, 'one episode, one clear — the tick after it says nothing again');
+  assert.equal(clears[0].reason, 'output');
+  r.cleanup();
+});
+
+/**
+ * AL-4 (steady-console phase 23, N-14): a session that boards outside the
+ * attempt loop — a resume pressed on a phase that asked a person — starts its
+ * own liveness, and the stall an earlier session left ends at its boarding.
+ * Measured: tfw1 P22's resume of 2026-12-04 07:40Z read "silent for 8 h" on
+ * the clocks of the session that had ended at 00:04Z.
+ */
+test('AL-4: a resume\'s boarding ends the stall an earlier session left, and the record\'s snapshot is the new session\'s', async () => {
+  const r = stubbedPlan();
+  const boardAt = T0 + 8 * 60 * 60_000;
+  const state = newRun({ slug: 'demo', root: r.root });
+  state.status = 'paused';
+  const one = phaseRecord(state, 1);
+  one.status = 'interrupted';
+  one.attempts = 3;
+  one.sessionId = 'sess-earlier';
+  one.liveness = { phase: 1, lastOutputAt: new Date(T0).toISOString(), turnsSinceLastTool: 0, commitsSinceStart: 0, treeDirty: false };
+  one.stall = { signal: 'silent', since: new Date(T0).toISOString(), detail: 'no output for 10 min' };
+  saveRun(state);
+
+  let atSpawn: { stall: string | null; lastOutputAt?: string } | undefined;
+  const { instance, events, clock } = harness(r, (runner) => async (request) => {
+    request.onPid?.(94_001);
+    const record = runner.current()!.phases['1'];
+    atSpawn = { stall: record.stall?.signal ?? null, lastOutputAt: record.liveness?.lastOutputAt };
+    r.markDone(1);
+    return ok({ sessionId: 'sess-earlier' });
+  });
+  clock.ms = boardAt;
+  await instance.recover({ slug: 'demo', root: r.root, runId: state.id, phase: 1, mode: 'resume', instruction: 'carry on', by: 'operator' });
+  await instance.wait();
+
+  assert.ok(atSpawn, 'the resume boarded');
+  assert.equal(atSpawn!.stall, null, 'the earlier session\'s episode did not board with the new one');
+  assert.equal(atSpawn!.lastOutputAt, new Date(boardAt).toISOString(), 'the snapshot is the new lane\'s, not 8 h old');
+  const cleared = journalled(events, 'phase.liveness').find((line) => line.reason === 'new-attempt');
+  assert.ok(cleared, 'the episode ends at the boarding, on the record');
+  assert.equal(cleared!.cleared, 'silent');
   r.cleanup();
 });

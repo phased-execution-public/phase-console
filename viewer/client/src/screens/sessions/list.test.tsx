@@ -171,6 +171,7 @@ describe('the columns', () => {
       'status',
       'session',
       'detail',
+      'repos',
       'account',
       'model',
       'progress',

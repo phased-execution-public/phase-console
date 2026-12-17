@@ -321,6 +321,28 @@ describe('IC-7 the card draws one primary', () => {
     expect(within(act).getByRole('button', { name: "I'll do it myself" })).toBeTruthy();
   });
 
+  it('a plan bullet’s permission errand proven by a command: its yes is the check, Deny beside it (steady-console phase 25, #444)', () => {
+    const perform = vi.fn();
+    const check = STEP_ACTIONS.find((action) => action.verb === 'check')!;
+    wrap(
+      <ItemCard
+        item={item('permission', 'notified', {
+          why: 'permission',
+          proofType: 'grant',
+          source: 'plan',
+          actions: [check, DENY],
+        })}
+        perform={perform}
+      />,
+    );
+    const primary = screen.getByTestId('turn-primary');
+    expect(primary.textContent).toBe(CHECK_LABEL);
+    expect(within(screen.getByTestId('turn-act')).getByRole('button', { name: 'Deny' })).toBeTruthy();
+    fireEvent.click(primary);
+    expect(perform).toHaveBeenCalledTimes(1);
+    expect(perform.mock.calls[0]![1]).toBe(check);
+  });
+
   it('a flagged row action is drawn disabled with the flag that turns it on', () => {
     const flagged: InboxAction = {
       verb: 'recover',

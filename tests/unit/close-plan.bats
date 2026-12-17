@@ -144,6 +144,51 @@ landed_root() {
   grep -q '^status: abandoned' "$DOCS_ROOT/docs/plans/linear.md"
 }
 
+# ── #521 — the complete check visits NESTED submodules ───────────────────────
+# The hub's .gitmodules declares `sub`, and sub's declares `inner`: an unlanded
+# pe/<slug> branch and an open plan:<slug> issue living in the INNER repository
+# must refuse complete, and --force must close over both and say so.
+
+@test "close-plan: complete names an unlanded pe/<slug> and an open plan:<slug> issue in a NESTED submodule (#521)" {
+  landed_root
+  git -C "$DOCS_ROOT" merge -q pe/linear
+  git -C "$DOCS_ROOT" push -q origin main
+  subsrc="$BATS_TEST_TMPDIR/subsrc"
+  innersrc="$BATS_TEST_TMPDIR/innersrc"
+  mkdir -p "$subsrc" "$innersrc"
+  git -C "$subsrc" init -q; git -C "$subsrc" config user.email t@t.t; git -C "$subsrc" config user.name t
+  echo f > "$subsrc/f"; git -C "$subsrc" add -A; git -C "$subsrc" commit -qm init
+  git -C "$innersrc" init -q -b main; git -C "$innersrc" config user.email t@t.t; git -C "$innersrc" config user.name t
+  echo i > "$innersrc/i"; git -C "$innersrc" add -A; git -C "$innersrc" commit -qm init
+  git init -q -b main --bare "$BATS_TEST_TMPDIR/inner-origin.git"
+  git -C "$DOCS_ROOT" -c protocol.file.allow=always submodule add -q "$subsrc" sub >/dev/null 2>&1
+  git -C "$DOCS_ROOT/sub" config user.email t@t.t; git -C "$DOCS_ROOT/sub" config user.name t
+  git -C "$DOCS_ROOT/sub" -c protocol.file.allow=always submodule add -q "$innersrc" inner >/dev/null 2>&1
+  git -C "$DOCS_ROOT/sub" commit -qm inner
+  git -C "$DOCS_ROOT" add -A; git -C "$DOCS_ROOT" commit -qm sub
+  git -C "$DOCS_ROOT" push -q origin main
+  # The inner repository: an origin with a trunk, an unlanded pe/linear branch,
+  # and a GitHub-shaped remote so the open-issue search reads it.
+  git -C "$DOCS_ROOT/sub/inner" push -q "$BATS_TEST_TMPDIR/inner-origin.git" main
+  git -C "$DOCS_ROOT/sub/inner" remote set-url origin "$BATS_TEST_TMPDIR/inner-origin.git"
+  git -C "$DOCS_ROOT/sub/inner" fetch -q origin
+  git -C "$DOCS_ROOT/sub/inner" checkout -q -b pe/linear
+  echo w > "$DOCS_ROOT/sub/inner/w"; git -C "$DOCS_ROOT/sub/inner" add -A; git -C "$DOCS_ROOT/sub/inner" commit -qm work
+  git -C "$DOCS_ROOT/sub/inner" remote set-url origin https://github.com/acme/inner.git
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  printf '#!/bin/sh\necho "$*" >> "%s/gh.args"\necho "#77 the acceptance found this"\n' "$BATS_TEST_TMPDIR" > "$BATS_TEST_TMPDIR/bin/gh"
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run pe_close linear --status complete --reason "shipped"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "unlanded: pe/linear in sub/inner is not on origin/main"
+  assert_contains "$output" "open: acme/inner #77 the acceptance found this"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run pe_close linear --status complete --reason "shipped" --force
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "--force: closed complete over what is still open"
+  grep -q '^status: complete' "$DOCS_ROOT/docs/plans/linear.md"
+  grep -q '^closed_reason: shipped — closed complete with 2 item(s) open (--force)' "$DOCS_ROOT/docs/plans/linear.md"
+}
+
 # ── the plan's memory is history (measured-console phase 4) ──────────────────
 # `docs/memory/<slug>/index.md` holds dated, commit-cited claims; closing names
 # each claim that carries neither a date nor a commit, by line, and refuses nothing.
@@ -203,4 +248,46 @@ EOF
   run pe_close amended --status complete --reason "all done" --force
   [ "$status" -eq 0 ]
   grep -q '^status: complete' "$DOCS_ROOT/docs/plans/amended.md"
+}
+
+# ── #431: close-plan.sh takes the same slug rule as new-plan.sh ───────────────
+# A stray `docs/plans/--help.md` (status: active) was CLOSABLE by
+# `close-plan.sh --help --reason …`: the flag read as the slug. -h/--help print
+# the usage; any other leading dash, or a slug that is not kebab-case, exits 2
+# before the plan is read or written — the stray file is a person's to delete.
+split_run() {  # split_run <cmd…> → $status, $out (stdout), $err (stderr)
+  status=0
+  "$@" >"$BATS_TEST_TMPDIR/split.out" 2>"$BATS_TEST_TMPDIR/split.err" || status=$?
+  out="$(cat "$BATS_TEST_TMPDIR/split.out")"
+  err="$(cat "$BATS_TEST_TMPDIR/split.err")"
+}
+
+@test "close-plan: --help and -h print the usage on stdout and exit 0, even beside a plan named --help (#431)" {
+  setup_docs linear --help
+  cp "$DOCS_ROOT/docs/plans/--help.md" "$BATS_TEST_TMPDIR/before.md"
+  for flag in --help -h; do
+    split_run pe_close "$flag" --reason "a reason"
+    [ "$status" -eq 0 ]
+    assert_contains "$out" "usage: close-plan.sh <slug>"
+    assert_contains "$out" "--reopen"
+    [ -z "$err" ]
+  done
+  cmp -s "$BATS_TEST_TMPDIR/before.md" "$DOCS_ROOT/docs/plans/--help.md"
+}
+
+@test "close-plan: a leading dash or a non-kebab slug exits 2 and closes nothing, though a plan file has that name (#431)" {
+  setup_docs linear Bad_Slug
+  cp "$PE_DIR/tests/fixtures/plans/linear.md" "$DOCS_ROOT/docs/plans/-x.md"
+  cp "$DOCS_ROOT/docs/plans/-x.md" "$BATS_TEST_TMPDIR/before.md"
+  for arg in -x Bad_Slug; do
+    split_run pe_close "$arg" --status abandoned --reason "a reason"
+    [ "$status" -eq 2 ]
+    assert_contains "$err" "usage: close-plan.sh <slug>"
+    [ -z "$out" ]
+  done
+  cmp -s "$BATS_TEST_TMPDIR/before.md" "$DOCS_ROOT/docs/plans/-x.md"
+  cmp -s "$BATS_TEST_TMPDIR/before.md" "$DOCS_ROOT/docs/plans/Bad_Slug.md"
+  split_run pe_close
+  [ "$status" -eq 2 ]
+  assert_contains "$err" "usage: close-plan.sh <slug>"
 }

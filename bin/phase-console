@@ -84,7 +84,7 @@ esac
 # verb in BOTH trees. `viewer/test/fleet-refusal.test.ts` runs this very pattern
 # against every agent flag and every capability flag, so it cannot happen twice.
 case "${1:-}" in
-  list|open|stop|restart|status|log|logs|update|remove|autostart|profile|fleet|capability|accounts|--*install-agent|--agent-*)
+  list|open|stop|restart|status|log|logs|update|remove|autostart|profile|fleet|capability|accounts|install|--*install-agent|--agent-*)
     echo "phase-console: '$1' manages a fleet of consoles, which is Phase Console Pro." >&2
     echo "This build runs one console for one repository: phase-console [<repo>]" >&2
     exit 2

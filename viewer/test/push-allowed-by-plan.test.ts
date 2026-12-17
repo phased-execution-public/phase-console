@@ -33,11 +33,11 @@
 
 import '../e2e/fixture/steady-load.mjs';
 import './signed-in.ts';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const CONFIG_HOME = mkdtempSync(join(tmpdir(), 'pc-push-manifest-config-'));
 const STATE_HOME = mkdtempSync(join(tmpdir(), 'pc-push-manifest-state-'));
@@ -45,7 +45,7 @@ process.env.XDG_CONFIG_HOME = CONFIG_HOME;
 process.env.XDG_STATE_HOME = STATE_HOME;
 process.env.PHASE_CONSOLE_LOG = '';
 
-const { SKILL_DIR } = await import('../server/config.ts');
+const { INSTANCE_STATE_DIR, SKILL_DIR } = await import('../server/config.ts');
 const { Service } = await import('../server/service.ts');
 const { POLICY_PATH } = await import('../server/runner/approvals.ts');
 const { destructivePushBranches } = await import('../shared/policy-model.js');
@@ -258,6 +258,55 @@ test('AP-4 (#112): no automatic actor decides deny on a card the manifest answer
     assert.equal(expired.decision, 'deny');
     assert.equal(expired.by, 'timeout');
   } finally {
+    service.approvals.disarm();
+    service.close();
+  }
+});
+
+/** fleet-zero-2026-12's row, verbatim (steady-console phase 9, N-2): its run-branch push written before the verb. */
+const FLEET_ZERO_ROW = 'deny, except what `**May publish:**` names: the exact run-branch push, `gh pr create --draft` in Phase 23, `gh pr ready` and the bare `gh pr merge --squash` in Phases 24–28, the hub `main` push in Phases 24 and 28, `gh pr close` on folded PRs, the D-16 tag annotation in Phase 26, the pe-hub pushes in Phase 29, and `delete-proven.py`\'s deletions in Phase 30';
+
+test('AP-4 (steady-console phase 9, N-2): fleet-zero\'s run-branch push, carded before the fix and restored across a restart, settles at its timeout allow by manifest — nothing parks, no timeout deny is journalled; a person\'s deny stands', async () => {
+  // The cards the console raised under the old reading (`card mxb4pfjc-96`'s
+  // shape: the row answered nothing), on disk when the console restarts.
+  const raisedAt = Date.now() - 30 * 60_000;
+  const carded = (id: string, command: string) => ({
+    id, runId: 'r1', slug: 'fleet-zero-2026-12', phase: 13, kind: 'tool', title: `Bash: ${command}`,
+    detail: 'Phase 13 of fleet-zero-2026-12 wants to use Bash.', evidence: [], status: 'pending',
+    tool: { name: 'Bash', input: { command } }, matched: 'Bash(git push:*)',
+    manifest: { key: 'permission.destructive', rule: 'Bash(git push:*)', value: FLEET_ZERO_ROW.slice(0, 200), source: 'plan', answer: null, why: 'the row names no branch this plan may push to' },
+    createdAt: new Date(raisedAt).toISOString(), expiresAt: new Date(raisedAt + 3_580_000).toISOString(),
+  });
+  const pendingFile = join(INSTANCE_STATE_DIR, 'approvals', 'pending.json');
+  mkdirSync(dirname(pendingFile), { recursive: true });
+  writeFileSync(pendingFile, `${JSON.stringify([
+    carded('fz-timeout', 'git -C /abs/repo push origin pe/fleet-zero-2026-12'),
+    carded('fz-person', 'git push origin pe/fleet-zero-2026-12'),
+  ])}\n`, 'utf8');
+  const { service, noted, parked } = serviceOn({
+    ...CARVED, slug: 'fleet-zero-2026-12', activePhase: 13, manifest: manifestOf(FLEET_ZERO_ROW),
+  });
+  // Only the restored cards' clocks run on the test's clock.
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    // The console's boot verdict for a card whose session kept its token: answerable.
+    service.approvals.recover(() => ({ answerable: true }));
+    assert.deepEqual(service.approvals.pending().map((a) => a.id).sort(), ['fz-person', 'fz-timeout'], 'both cards are back, answerable');
+    // A person answers one: the manifest is a permission, not an order.
+    service.decideApproval('fz-person', 'deny', 'operator', undefined);
+    // Nobody answers the other, and its window runs out.
+    mock.timers.tick(3_600_000 + 1_000);
+    const settled = service.approvals.all().find((a) => a.id === 'fz-timeout');
+    assert.equal(settled?.status, 'allow', 'the timeout resolves to the manifest\'s answer');
+    assert.equal(settled?.decidedBy, 'manifest');
+    assert.deepEqual(parked, [], 'and the run is not parked');
+    const decided = noted.filter((n) => n.event === 'phase.approval-decided');
+    assert.ok(!decided.some((n) => n.data.decision === 'deny' && n.data.decidedBy === 'timeout'),
+      `no timeout deny is journalled: ${JSON.stringify(decided.map((n) => n.data))}`);
+    assert.equal(decided.find((n) => n.data.approvalId === 'fz-timeout')?.data.decidedBy, 'manifest');
+    assert.equal(service.approvals.all().find((a) => a.id === 'fz-person')?.status, 'deny', 'a person\'s deny stands');
+  } finally {
+    mock.timers.reset();
     service.approvals.disarm();
     service.close();
   }

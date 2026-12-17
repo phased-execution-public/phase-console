@@ -951,6 +951,54 @@ describe('waitLines — what holds a run up, in the record’s own words', () =>
     ]);
   });
 
+  it('says a phase withdrawn from the queue, how long ago and by whom — on a slim row and a whole one alike (#483)', () => {
+    const at = iso(NOW - 3 * 86_400_000 - 5 * MIN);
+    const slim = {
+      id: 'r-wd',
+      slug: 'atlases',
+      status: 'parked',
+      liveUsd: 0,
+      phases: { 1: 'done', 2: 'pending' },
+      withdrawn: [{ phase: 2, at, by: 'script', reason: 'docker is down' }],
+    } as unknown as RunLike;
+    const line = {
+      key: 'withdrawn:2',
+      kind: 'withdrawn',
+      text: 'P2 withdrawn from the queue 3 days ago by script (docker is down) — Re-queue it on the Queue page',
+    };
+    expect(waitLines(slim, [], undefined, NOW)).toEqual([line]);
+    const whole = record({ id: 'r-wd', slug: 'atlases', status: 'parked' } as never, [
+      { phase: 1, status: 'done' },
+      {
+        phase: 2,
+        status: 'pending',
+        queueControl: { withdrawn: { at, by: 'script', reason: 'docker is down' } },
+      } as never,
+    ]);
+    expect(waitLines(whole, [], undefined, NOW)).toEqual([line]);
+  });
+
+  it('says why a phase the board reads done stays failed, and names Re-check (steady-console phase 23, N-14)', () => {
+    const slim = {
+      id: 'r-red',
+      slug: 'deal-stage',
+      status: 'halted',
+      liveUsd: 0,
+      phases: { 14: 'done', 18: 'failed', 20: 'failed' },
+      records: {
+        18: { resumable: true, situation: null, redOnDone: true },
+        20: { resumable: false, situation: null },
+      },
+    } as unknown as RunLike;
+    expect(waitLines(slim, [], undefined, NOW)).toEqual([
+      {
+        key: 'red-on-done:18',
+        kind: 'red-on-done',
+        text: 'P18 reads done on the board, but its last §Verification was red — Re-check re-runs it',
+      },
+    ]);
+  });
+
   it('reads a scope fence and a folded errand off the whole record, in phase order', () => {
     const r = record(
       {

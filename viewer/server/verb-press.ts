@@ -58,8 +58,8 @@ export async function pressVerb(
 
   switch (row.name) {
     case 'pause': {
-      const run = service.pauseRun(slug, actor);
-      return run ? { ok: true, status: 200 } : refused(409, `nothing to pause: no run of ${slug} is driving`);
+      const answer = service.pauseRun(slug, actor);
+      return answer.ok ? { ok: true, status: 200, body: { paused: answer.paused } } : refused(answer.status, answer.error);
     }
     case 'resume': {
       const answer = await service.resumeRun(slug, actor);

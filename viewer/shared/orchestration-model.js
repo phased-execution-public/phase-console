@@ -120,11 +120,36 @@ export const FLEET_HOLDER = /** @type {const} */ ('fleet freeze');
  * The sentence every entry shows while the fleet is frozen. One function, for
  * the reason `chainReason` is one: the server writes it into the holder and the
  * client renders it, and two spellings of it would be a fourth vocabulary.
+ *
+ * A restart's hold is no freeze: its `by` is already the whole sentence — "a
+ * restart asked for by operator over api from local is waiting for the live
+ * sessions to finish" — so it is returned as it stands (steady-console phase
+ * 11, N-39). Wrapped, it read "the console is frozen by a restart by asked
+ * for by …" on every queued entry.
  * @param {string|undefined} by
+ * @param {string} [scope] - The hold's scope: `restart` for a restart's own hold.
+ * @param {{ owner?: { slug: string; phase: number } | null; until?: string | null; lapsed?: boolean }} [gates] - A release gate's hold (`kind: 'gates'`): its sentence names the gate's plan and phase.
  * @returns {string}
  */
-export function fleetFreezeReason(by) {
+export function fleetFreezeReason(by, scope, gates) {
+  if (gates) return gatesHoldReason(gates);
+  if (scope === 'restart') return by || 'a restart is waiting for the live sessions to finish';
   return by ? `the console is frozen by ${by}` : 'the console is frozen';
+}
+
+/**
+ * The sentence a queue entry or a heavy seat shows while a release gate's hold binds it (steady-console
+ * phase 21, #434): it names the gate's plan and phase, and what part of the hold is standing.
+ * @param {{ owner?: { slug: string; phase: number } | null; until?: string | null; lapsed?: boolean }} gates
+ * @returns {string}
+ */
+export function gatesHoldReason(gates) {
+  const gate = gates.owner
+    ? `the release gate of ${gates.owner.slug} phase ${gates.owner.phase}`
+    : 'a release gate';
+  if (gates.lapsed) return `${gate} holds plans that reach its repository`;
+  const until = gates.until ? ` until ${gates.until}` : '';
+  return `${gate} holds new lanes and heavy jobs for a quiet machine${until}`;
 }
 
 /**
@@ -152,7 +177,10 @@ export function fleetHoldSentence(hold) {
   const by = hold?.by ? ` by ${hold.by}` : '';
   const at = hold?.at ? ` at ${hold.at}` : '';
   if (hold?.scope === 'machine') return `held machine-wide${by}${at} — release the hold to continue`;
-  if (hold?.scope === 'restart') return `held${by}${at} — that hold lifts by itself once the restart is done`;
+  // A restart's `by` is a whole sentence (N-39): quoted as it stands.
+  if (hold?.scope === 'restart') {
+    return `${hold.by || 'held by a restart'}${hold.at ? ` (since ${hold.at})` : ''} — that hold lifts by itself once the restart is done`;
+  }
   return `frozen console-wide${by}${at} — thaw to continue`;
 }
 
@@ -292,7 +320,36 @@ export function bumpReason(mark) {
  * @returns {string}
  */
 export function withdrawnReason(mark) {
-  return `withdrawn from the queue${markWords(mark)}`;
+  return `withdrawn from the queue${markSince(mark)}${markWords(mark)}`;
+}
+
+/**
+ * When a mark was made, to the minute — " since 2026-10-28 22:26Z" — or
+ * nothing when it carries no moment (steady-console phase 22, #483: a
+ * three-day-old withdrawal read like one made a minute ago).
+ * @param {{ at?: string }|null|undefined} mark
+ * @returns {string}
+ */
+function markSince(mark) {
+  const at = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(typeof mark?.at === 'string' ? mark.at : '');
+  return at ? ` since ${at[1]} ${at[2]}Z` : '';
+}
+
+/**
+ * The refusal of a verb that would board a WITHDRAWN phase (steady-console
+ * phase 22, #483) — Retry, `resume-phase`, `board-at-boundary`. A withdrawal
+ * is somebody's deliberate word, so a press never lifts it by itself: the
+ * sentence says when, by whom and why, and the one call that does.
+ * @param {{ at?: string, by?: string, reason?: string }|null|undefined} mark
+ * @param {string} slug
+ * @param {number} phase
+ * @returns {string}
+ */
+export function withdrawnRefusal(mark, slug, phase) {
+  return (
+    `Phase ${phase} of ${slug} is ${withdrawnReason(mark)}, so nothing was done — a press never lifts a withdrawal. ` +
+    `Re-queue it first (Re-queue on the Queue page, or POST /api/queue/requeue {"slug":"${slug}","phase":${phase}}), then press again.`
+  );
 }
 
 /* ------------------------------------------------------------------ *
@@ -316,6 +373,11 @@ export function withdrawnReason(mark) {
  *   - `yield`         a live lane hands off at its next safe point and its
  *                     lane goes, reserved, to the named phase or the head of
  *                     the queue — no sibling re-board can take it in between;
+ *   - `unkeep`        a KEPT lane is let go (steady-console phase 14, #475):
+ *                     the phase's `keepsLane` — its own job still running, its
+ *                     uncommitted paths — stops holding its siblings off the
+ *                     tree; the phase itself stays queued or parked as it was
+ *                     (unlike `queue/withdraw`, whose landing boards nothing);
  *   - `isolate-phase` one phase runs in a worktree of its own (phase 90);
  *   - `isolate`       the run switches to isolation at its next boundary.
  *
@@ -325,7 +387,16 @@ export function withdrawnReason(mark) {
  * refused, so a pin never breaks `honestScopedFinish`.
  */
 export const LANE_VERBS = Object.freeze(
-  /** @type {const} */ (['pin', 'unpin', 'reserve', 'unreserve', 'yield', 'isolate-phase', 'isolate']),
+  /** @type {const} */ ([
+    'pin',
+    'unpin',
+    'reserve',
+    'unreserve',
+    'yield',
+    'unkeep',
+    'isolate-phase',
+    'isolate',
+  ]),
 );
 
 /** The lane verbs that are marks on a phase's record — applied by `applyQueueControl`, like phase 99's. */
@@ -342,6 +413,9 @@ export const RESERVATION_HOLDER = /** @type {const} */ ('lane reservation');
 
 /** The pseudo-holder `slug` every NEW admission waits on while the machine is loaded. */
 export const LOAD_HOLDER = /** @type {const} */ ('machine load');
+
+/** The pseudo-holder `slug` an admission waits on while every one of the console's sessions is busy. */
+export const SESSION_CAP_HOLDER = /** @type {const} */ ('session cap');
 
 /**
  * The sentence a run's other entry shows while one of its phases is pinned.
@@ -465,6 +539,38 @@ export function busyLimitOf(factor) {
 }
 
 /**
+ * What the supervisor does about load this console did not make (steady-console
+ * phase 21, N-11): `suggest` (the default) raises at most one suggestion per
+ * episode, `never` raises none. The guard itself — what holds this console's
+ * own lanes — is `loadGuardFactor`'s, whatever this says.
+ */
+export const CAPACITY_PAUSES = Object.freeze(/** @type {const} */ (['suggest', 'never']));
+
+/** @typedef {(typeof CAPACITY_PAUSES)[number]} CapacityPause */
+
+/** How a capacity-pause word is named in Settings, with what it does after a dash. */
+export const CAPACITY_PAUSE_LABELS = Object.freeze({
+  suggest: 'Suggest — the supervisor offers one hold per stretch of load this console did not make',
+  never: 'Never — the supervisor never suggests holding for load this console did not make',
+});
+
+export const DEFAULT_CAPACITY_PAUSE = /** @type {const} */ ('suggest');
+
+/**
+ * The stored `capacityPause`, or the default for anything else.
+ * @param {{ capacityPause?: unknown }|null|undefined} prefs
+ * @returns {CapacityPause}
+ */
+export function capacityPauseOf(prefs) {
+  return isCapacityPause(prefs?.capacityPause) ? prefs.capacityPause : DEFAULT_CAPACITY_PAUSE;
+}
+
+/** Is this word a capacity-pause word? @param {unknown} value @returns {value is CapacityPause} */
+export function isCapacityPause(value) {
+  return /** @type {readonly unknown[]} */ (CAPACITY_PAUSES).includes(value);
+}
+
+/**
  * One reading of the machine's load against the guard — what the scheduler
  * holds on, the supervisor's `machine-load` detector reads (#224) and the
  * queue page shows.
@@ -473,27 +579,67 @@ export function busyLimitOf(factor) {
  * samples exist — the ceiling alone then decides. `threshold` is the 5-minute
  * average's ceiling (its name kept for every reader written before phase 26).
  * `cause` names what is holding: `cpu`, `ceiling`, or null.
- * @param {{ avg5: number, cores: number, factor: number|null, busy?: number|null }} sample
+ *
+ * Since steady-console phase 21 (N-11) the guard counts the load THIS console
+ * made. `own` is the share of the machine its own process trees use (0–1),
+ * null when it could not be read: the machine-wide rule then stays in force —
+ * an unread figure is never a zero. Read, it holds on `cpu` when it reaches
+ * `busyLimit` and on `ceiling` when `avg5 × own / busy` passes the ceiling;
+ * `ownShare` is `own / busy`, the part of the busy machine that is this
+ * console's. `foreign` is true when the machine is over its line and the guard
+ * is not holding — the load somebody else made. `capacityPause` is echoed when
+ * the sample carries it.
+ * @param {{ avg5: number, cores: number, factor: number|null, busy?: number|null, own?: number|null,
+ *   capacityPause?: 'suggest'|'never' }} sample
  * @returns {{ avg5: number, cores: number, factor: number|null, threshold: number|null, busy: number|null,
- *   busyLimit: number|null, holding: boolean, cause: 'cpu'|'ceiling'|null }}
+ *   busyLimit: number|null, own: number|null, ownShare: number|null, foreign: boolean, holding: boolean,
+ *   cause: 'cpu'|'ceiling'|null, capacityPause?: 'suggest'|'never' }}
  */
 export function loadReading(sample) {
   const cores = Math.max(1, Math.round(sample.cores || 1));
   const avg5 = Math.round((Number(sample.avg5) || 0) * 100) / 100;
   const factor = sample.factor ?? null;
   const threshold = factor ? Math.round(factor * cores * LOAD_CEILING_RATIO * 100) / 100 : null;
-  const raw = sample.busy === null || sample.busy === undefined ? NaN : Number(sample.busy);
-  const busy = Number.isFinite(raw) ? Math.round(Math.min(1, Math.max(0, raw)) * 100) / 100 : null;
+  /** @param {unknown} value @returns {number|null} */
+  const share = (value) => {
+    const raw = value === null || value === undefined ? NaN : Number(value);
+    return Number.isFinite(raw) ? Math.round(Math.min(1, Math.max(0, raw)) * 100) / 100 : null;
+  };
+  const busy = share(sample.busy);
+  const own = share(sample.own);
+  const ownShare =
+    own !== null && busy !== null && busy > 0 ? Math.min(1, Math.round((own / busy) * 100) / 100) : null;
   const busyLimit = busyLimitOf(factor);
-  const cause =
-    threshold === null
-      ? null
-      : busy !== null && busyLimit !== null && busy >= busyLimit
-        ? 'cpu'
-        : avg5 > threshold
-          ? 'ceiling'
-          : null;
-  return { avg5, cores, factor, threshold, busy, busyLimit, holding: cause !== null, cause };
+  /** @type {'cpu'|'ceiling'|null} */
+  let cause = null;
+  let foreign = false;
+  if (threshold !== null) {
+    const machineCpu = busy !== null && busyLimit !== null && busy >= busyLimit;
+    const machineCeiling = avg5 > threshold;
+    if (own === null) {
+      cause = machineCpu ? 'cpu' : machineCeiling ? 'ceiling' : null;
+    } else {
+      // The ceiling the console's own load makes: its part of the average. With no
+      // busy figure to take a part of, the whole average is the best figure there is.
+      const ownAvg = busy === null ? avg5 : busy > 0 ? avg5 * Math.min(1, own / busy) : 0;
+      cause = busyLimit !== null && own >= busyLimit ? 'cpu' : ownAvg > threshold ? 'ceiling' : null;
+      foreign = cause === null && (machineCpu || machineCeiling);
+    }
+  }
+  return {
+    avg5,
+    cores,
+    factor,
+    threshold,
+    busy,
+    busyLimit,
+    own,
+    ownShare,
+    foreign,
+    holding: cause !== null,
+    cause,
+    ...(sample.capacityPause ? { capacityPause: sample.capacityPause } : {}),
+  };
 }
 
 /** A share as a whole percentage. @param {number} share */
@@ -505,16 +651,32 @@ function percent(share) {
  * The sentence every held admission shows while the machine is loaded — the
  * real CPU beside the load figure, so a hold can be judged at a glance (#243).
  * @param {{ avg5: number, cores: number, factor: number|null, threshold: number|null,
- *   busy?: number|null, busyLimit?: number|null, cause?: 'cpu'|'ceiling'|null }} reading
+ *   busy?: number|null, busyLimit?: number|null, cause?: 'cpu'|'ceiling'|null,
+ *   own?: number|null, foreign?: boolean }} reading
  * @returns {string}
  */
 export function loadReason(reading) {
   const cpu = reading.busy === null || reading.busy === undefined ? null : percent(reading.busy);
+  const own = reading.own === null || reading.own === undefined ? null : percent(reading.own);
+  const mine = own !== null ? `; this console's own trees ${own}` : '';
+  if (reading.foreign) {
+    const over =
+      cpu !== null &&
+      reading.busyLimit &&
+      reading.busy !== null &&
+      reading.busy !== undefined &&
+      reading.busy >= reading.busyLimit
+        ? `CPU ${cpu} over the last 30 s, over ${percent(reading.busyLimit)}`
+        : `5-min load ${reading.avg5} over its ceiling ${reading.threshold}${cpu !== null ? `; CPU ${cpu}` : ''}`;
+    return `the machine is busy with load this console did not make — ${over}${mine}; new work boards as usual`;
+  }
   const head =
-    reading.cause === 'cpu' && cpu !== null && reading.busyLimit
-      ? `the machine is busy — CPU ${cpu} over the last 30 s, over ${percent(reading.busyLimit)} (5-min load ${reading.avg5} on ${reading.cores} cores)`
+    reading.cause === 'cpu' && reading.busyLimit && (own !== null || cpu !== null)
+      ? own !== null && cpu !== null
+        ? `this console is busy — its own trees use CPU ${own} over the last 30 s, over ${percent(reading.busyLimit)} (the machine ${cpu}; 5-min load ${reading.avg5} on ${reading.cores} cores)`
+        : `the machine is busy — CPU ${cpu} over the last 30 s, over ${percent(reading.busyLimit)} (5-min load ${reading.avg5} on ${reading.cores} cores)`
       : `the machine is loaded — 5-min load ${reading.avg5} over its ceiling ${reading.threshold} ` +
-        `(${reading.factor} × ${reading.cores} cores × ${LOAD_CEILING_RATIO}${cpu !== null ? `; CPU ${cpu}` : ''})`;
+        `(${reading.factor} × ${reading.cores} cores × ${LOAD_CEILING_RATIO}${cpu !== null ? `; CPU ${cpu}` : ''}${mine})`;
   return `${head}; new work boards when it drops, and live lanes carry on`;
 }
 

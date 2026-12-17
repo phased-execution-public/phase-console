@@ -211,6 +211,24 @@ hold_setup() {
   assert_contains "$output" "holds app on pe/beta"
 }
 
+@test "hold: a PATH inside the root reaches the root repository alone, never a held submodule (steady-console phase 8, #573)" {
+  hold_setup
+  # The root's docs exist, so `docs` resolves — to the ROOT repository, which a
+  # superproject scope used to widen to every repository under it.
+  mkdir -p "$DOCS_ROOT/docs/plans" "$DOCS_ROOT/app/src"
+  printf '# x\n' >"$DOCS_ROOT/docs/plans/x.md"
+  run pe_lock alpha conflicts --scope docs --branch pe/alpha --worktree "$DOCS_ROOT"
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "CONFLICT"
+  run pe_lock alpha conflicts --scope docs/plans/x.md --branch pe/alpha --worktree "$DOCS_ROOT"
+  [ "$status" -eq 0 ]
+  refute_contains "$output" "CONFLICT"
+  # A path inside the held repository still reaches it, beside a root path or not.
+  run pe_lock alpha conflicts --scope "docs,app/src" --branch pe/alpha --worktree "$DOCS_ROOT"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "CONFLICT beta run r-beta — holds app on pe/beta"
+}
+
 @test "hold: an unqualified hand session collides; a checkout of its own and the holding run's own session do not" {
   hold_setup
   run pe_lock alpha conflicts --scope app
@@ -259,16 +277,16 @@ hold_setup() {
   tok="$(scope_root_token alpha)"
   scope_intersects "$tok" "docs"
   scope_intersects "$tok" "docs/handoffs"
-  ! scope_intersects "$tok" "$(scope_root_token beta)"
-  ! scope_intersects "$tok" "phased-execution"
-  ! scope_intersects "$tok" "docs/handoffs/alpha-two"
+  ! scope_intersects "$tok" "$(scope_root_token beta)" || false
+  ! scope_intersects "$tok" "phased-execution" || false
+  ! scope_intersects "$tok" "docs/handoffs/alpha-two" || false
 }
 
 @test "the root token never reaches a lock: a plan's own lanes on disjoint repos stay disjoint" {
   setup_docs scoped scoped
   run pe_lock scoped claim 1 --owner laneA --scope api-server
   [ "$status" -eq 0 ]
-  ! grep -q 'docs/handoffs' "$DOCS_ROOT/docs/handoffs/scoped/.locks/phase-01.lock"
+  ! grep -q 'docs/handoffs' "$DOCS_ROOT/docs/handoffs/scoped/.locks/phase-01.lock" || false
   run pe_lock scoped conflicts 2 --scope web-app --owner laneB
   [ "$status" -eq 0 ]
 }

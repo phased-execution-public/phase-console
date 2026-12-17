@@ -122,11 +122,19 @@ export class Store {
     for (const slug of slugs) {
       const previous = this.records.get(slug);
       const planPath = previous?.planPath ?? (this.root.plansDir ? join(this.root.plansDir, `${slug}.md`) : undefined);
-      const record = planPath && existsSync(planPath)
-        ? this.readPlan(slug, planPath)
-        : this.emptyRecord(slug, 'orphan-handoffs');
+      const hasPlan = Boolean(planPath && existsSync(planPath));
       const dir = this.root.handoffsDir ? join(this.root.handoffsDir, slug) : undefined;
-      if (dir && existsSync(dir)) this.attachHandoffs(record, dir);
+      const hasDir = Boolean(dir && existsSync(dir));
+      // A plan whose file is gone AND whose handoff folder is gone is nothing
+      // the console can show (steady-console phase 7, #555): it leaves the
+      // roster now, not at the next restart. One whose folder remains stays,
+      // as `orphan-handoffs` — the folder is still somebody's history.
+      if (!hasPlan && !hasDir) {
+        this.records.delete(slug);
+        continue;
+      }
+      const record = hasPlan ? this.readPlan(slug, planPath!) : this.emptyRecord(slug, 'orphan-handoffs');
+      if (hasDir) this.attachHandoffs(record, dir!);
       record.revision = ++this.revisionSeed;
       // …unless nothing about it actually moved. A watch event is a claim that
       // a path was written, not that its content differs — a `touch`, a lock
@@ -293,7 +301,10 @@ function isDir(path: string): boolean {
  * disagree — a name one of them rejects was a rescan on every write to it.
  */
 function isPlanFile(name: string): boolean {
-  return /^[^/\\]+\.md$/.test(name) && name !== 'README.md';
+  // A name that starts with `-` is a command-line flag that landed as a file
+  // (`docs/plans/--help.md`), never a plan: listed, it got a board read and a
+  // `runs/<instance>/--help/` folder (steady-console phase 7, N-39).
+  return /^[^/\\]+\.md$/.test(name) && name !== 'README.md' && !name.startsWith('-');
 }
 
 /**

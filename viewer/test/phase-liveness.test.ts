@@ -44,6 +44,19 @@ import { setPsReader, forgetPid, pidAlive, pidHoldsWork, type ProcessState } fro
 import { phaseLive } from '../server/service-core.ts';
 import { laneHref, phaseSessionHref, sessionsHref } from '../shared/routes.js';
 
+// Every module the admission tests need, loaded BEFORE the first test is
+// registered (steady-console phase 25). Under `--test-force-exit` the root
+// ends once every test it knows has finished: with these awaits in the middle
+// of the file, the eleven probe tests above them finished while the console's
+// modules were still loading, the root closed, and every test registered after
+// the awaits was cancelled mid-run ("Promise resolution is still pending").
+const { SKILL_DIR } = await import('../server/config.ts');
+const { Service, PhaseClaimedError } = await import('../server/service.ts');
+const { saveRun } = await import('../server/runner/state.ts');
+const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+const { tmpdir } = await import('node:os');
+const { join } = await import('node:path');
+
 /* ------------------------------------------------------------------ *
  * Probe harness — the same one `invariants.test.ts` uses, and for the
  * same reason: `processState` asks `kill(pid, 0)` BEFORE it consults the
@@ -319,12 +332,6 @@ function readClientRoutes(): string {
  * (b) Admission — the two doors a second session used to walk through
  * ================================================================== */
 
-const { SKILL_DIR } = await import('../server/config.ts');
-const { Service, PhaseClaimedError } = await import('../server/service.ts');
-const { saveRun } = await import('../server/runner/state.ts');
-const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
-const { tmpdir } = await import('node:os');
-const { join } = await import('node:path');
 
 const PLAN = `---
 slug: alpha

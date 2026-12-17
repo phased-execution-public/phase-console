@@ -17,6 +17,11 @@
  *     is thrown at once, as the first answer: a retry must never hide a
  *     defect, only a dropped socket.
  *
+ * And the answer asked for is always a whole one (#726): the page's
+ * `if-none-match` — the client's conditional read of what it holds — is not
+ * passed on. The handler reads or rewrites the body, a `304` has none, and the
+ * server's tag describes its own body, never the one a handler served.
+ *
  * `test/e2e-fetch.test.ts` holds every spec to it: a bare `route.fetch(`
  * outside this file fails the server suite.
  */
@@ -32,15 +37,25 @@ export function transient(error: unknown): boolean {
   return TRANSPORT.test(error instanceof Error ? error.message : String(error));
 }
 
-/** `route.fetch()`, asked again on a dropped connection (the rule above). */
+/** The options that ask the server for the whole answer: the page's `if-none-match` is left out. */
+function whole(route: Route, options?: Parameters<Route['fetch']>[0]): Parameters<Route['fetch']>[0] {
+  const headers = options?.headers ?? route.request().headers();
+  if (!('if-none-match' in headers)) return options;
+  const rest = { ...headers };
+  delete rest['if-none-match'];
+  return { ...options, headers: rest };
+}
+
+/** `route.fetch()`, asked again on a dropped connection, and for a whole answer (the rules above). */
 export async function passThrough(
   route: Route,
   options?: Parameters<Route['fetch']>[0],
 ): Promise<APIResponse> {
   const tries = IDEMPOTENT.has(route.request().method()) ? TRIES : 1;
+  const asked = whole(route, options);
   for (let attempt = 1; ; attempt++) {
     try {
-      return await route.fetch(options);
+      return await route.fetch(asked);
     } catch (error) {
       if (attempt >= tries || !transient(error)) throw error;
       await new Promise((r) => setTimeout(r, 150 * attempt));

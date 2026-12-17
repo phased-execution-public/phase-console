@@ -405,10 +405,11 @@ function repoTopSync(path: string, root: string): string | undefined {
 
 /**
  * Does a scope, under `root`, reach this repository? The synchronous twin of
- * `reposUnder` for one repository, and of `hold_in_scope` in `scripts/scope.sh`:
- * `all` or the root's own name reaches the root and every repository under
- * it; any other token reaches the repository its path is in and every one
- * under that — a superproject scope considers its submodules.
+ * `reposUnder` for one repository: `all` or the root's own name reaches the
+ * root and every repository under it; any other token reaches the repository
+ * its path is in and every one under that — a superproject scope considers
+ * its submodules. What a branch hold reaches is narrower: `holdReach` below,
+ * whose bash twin is `hold_in_scope` in `scripts/scope.sh`.
  */
 export function scopeReaches(root: string, scope: readonly string[], repo: string): boolean {
   const top = realish(root);
@@ -447,21 +448,38 @@ export function scopeReaches(root: string, scope: readonly string[], repo: strin
  * name reaches the ROOT repository alone; every other token reaches exactly
  * what it did (phase 40's admission stands for them), and `all` — the
  * undeclared scope — still reaches everything.
+ *
+ * The root rule (steady-console phase 8, #573): a token whose PATH's
+ * repository is the root itself — `docs`, `docs/plans/x.md`, `scripts` —
+ * reaches the root repository alone, exactly as the root's name does. Measured
+ * on hub 4123: a docs-only phase queued behind another run's hold on ten
+ * submodules it never stages. A token inside a submodule keeps reaching that
+ * submodule and every repository under it. `scopeReaches` — what a mirror
+ * mounts — is unchanged; `hold_in_scope` in `scripts/scope.sh` is the twin
+ * (`viewer/test/hold-reach-parity.test.ts` holds the two to one table).
  */
 export function holdReach(root: string, scope: readonly string[]): (repo: string) => boolean {
   const top = realish(root);
   const own = normalizeToken(basename(top));
   const tokens = scope.map((raw) => normalizeToken(raw)).filter(Boolean);
-  const named = own ? tokens.filter((token) => token !== own) : tokens;
+  const named = tokens.filter((token) => token !== own && (token === 'all' || tokenRepoSync(top, token) !== top));
   const rootNamed = named.length !== tokens.length;
   return (repo: string): boolean => {
     const target = realish(repo);
     if (rootNamed && target === top) return true;
-    // Only the root's name was given: nothing else is reached. (`scopeReaches`
-    // reads an EMPTY scope as `all`, which is exactly the widening undone here.)
+    // Only the root (its name, or a path inside it) was given: nothing else is
+    // reached. (`scopeReaches` reads an EMPTY scope as `all`, which is exactly
+    // the widening undone here.)
     if (!named.length) return !tokens.length && scopeReaches(top, [], target);
     return scopeReaches(top, named, target);
   };
+}
+
+/** The repository a token's path is in, as `scopeReaches` resolves it — undefined when the path is not there. */
+function tokenRepoSync(top: string, token: string): string | undefined {
+  const path = resolve(top, token);
+  if (!existsSync(path)) return undefined;
+  return repoTopSync(statSync(path).isDirectory() ? realish(path) : dirname(realish(path)), top);
 }
 
 /**

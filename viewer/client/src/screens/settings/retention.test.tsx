@@ -92,6 +92,7 @@ const REPORT: RetentionReport = {
     bytes: 4096,
     why: 'older than 30 days',
   })),
+  keptTrees: [],
 };
 
 /**

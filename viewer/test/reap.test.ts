@@ -20,6 +20,13 @@
  * reaper now records, at sample time, that a descendant was spawned BENEATH a
  * test runner, and reaps such an orphan too — the console's own e2e tour
  * (fixture console, vite) as much as any repository's.
+ *
+ * #503 (steady-console phase 15) — a session that recorded its outcome and
+ * outlived its input's close settles without it (`SpawnOutcome.lingering`), and
+ * the reaper owns its leader from there (`linger`): answered as its session's
+ * job, sampled on, ended through the ladder with its group once its ceiling
+ * passes or before its phase boards or verifies again (`endLingering`), and
+ * what it left judged as `ended` judges it — a parked session's spared.
  */
 
 import './state-sandbox.ts';
@@ -31,8 +38,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { REAP_SPARE_MS, SessionReaper, orphansOf } from '../server/runner/reap.ts';
+import { REAP_SAMPLE_MS, REAP_SPARE_MS, SessionReaper, liveJobs, orphansOf } from '../server/runner/reap.ts';
+import { recent } from '../server/log.ts';
 import type { ProcessRow } from '../server/pid.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const settle = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -150,7 +159,7 @@ test('RP-4: a checkpointed session\'s detached suite, watched by `cmd:"test -f �
     const pidFile = join(dir, `${name}.pid`);
     // The "session": a group leader whose one command detaches a suite the way
     // the plan teaches (`nohup … &`, its own group), then idles.
-    const leader = spawn('bash', ['-c', [
+    const leader = spawn(vettedBash(), ['-c', [
       'set -m',
       `nohup sh -c ${JSON.stringify(`node --test ${join(dir, 'slow.test.mjs')} > ${join(dir, `${name}.log`)} 2>&1; echo $? > ${done}`)} >/dev/null 2>&1 & echo $! > ${JSON.stringify(pidFile)}`,
       'sleep 120',
@@ -272,4 +281,159 @@ test('RP-5: the in-turn wait checkpoint on a detached job names that job to the 
     run.release();
     await run.instance.wait();
   } finally { run.cleanup(); }
+});
+
+test('RP-6: liveJobs, pure — a recorded descendant outside the leader\'s group, an orphan the samples missed that names the probed path, the top of each tree (steady-console phase 14, #451 #469 #475)', () => {
+  const t = Date.parse('2026-12-10T10:00:00Z');
+  const seen = new Map([
+    [201, { startedMs: t + 5_000, command: 'bash -c npm run build > /tmp/sc/build.log' }],
+    [202, { startedMs: t + 5_100, command: 'node build.mjs' }],
+    [203, { startedMs: t + 6_000, command: 'node mcp-server.mjs' }],
+    [204, { startedMs: t + 7_000, command: 'sleep 900' }],
+  ]);
+  const rows: ProcessRow[] = [
+    { pid: 201, ppid: 1, pgid: 201, startedMs: t + 5_000, command: 'bash -c npm run build > /tmp/sc/build.log' },
+    { pid: 202, ppid: 201, pgid: 201, startedMs: t + 5_100, command: 'node build.mjs' },
+    // In the leader's own group: it ends with the session.
+    { pid: 203, ppid: 100, pgid: 100, startedMs: t + 6_000, command: 'node mcp-server.mjs' },
+    // The pid came back as somebody else's process.
+    { pid: 204, ppid: 1, pgid: 204, startedMs: t + 60_000, command: 'sleep 900' },
+    // Never recorded — orphaned between two samples — and it names the probe's stem.
+    { pid: 301, ppid: 1, pgid: 301, startedMs: t + 20_000, command: 'node --test suite.ts --log /tmp/sc/vl.log' },
+    // Names the stem too, but started before the session: not its job.
+    { pid: 302, ppid: 1, pgid: 302, startedMs: t - 60_000, command: 'tail -f /tmp/sc/vl.log' },
+    // Started inside the window, names nothing the probe does.
+    { pid: 303, ppid: 1, pgid: 303, startedMs: t + 30_000, command: 'caffeinate -i' },
+  ];
+  const span = { leader: 100, from: t, to: t + 40_000 };
+  const jobs = liveJobs(rows, seen, span, ['cmd:test -f /tmp/sc/vl.rc']).map((row) => row.pid).sort();
+  assert.deepEqual(jobs, [201, 301], 'the recorded build (its node child folded into it) and the orphan the samples missed');
+  assert.deepEqual(liveJobs(rows, seen, span, []).map((row) => row.pid), [201], 'with no probe, only what was recorded');
+  assert.deepEqual(liveJobs(rows, seen, span, ['cmd:/usr/bin/curl -sf --unix-socket /var/run/docker.sock http://localhost/_ping'])
+    .map((row) => row.pid), [201], 'a probe of the machine names no job of the session');
+  assert.deepEqual(liveJobs(rows, seen, { leader: 100, from: t }, ['cmd:kill -0 303']).map((row) => row.pid).sort(), [201, 303],
+    'a probed pid started inside an open window is the session\'s');
+});
+
+test('RP-7: liveJobsOf answers every leader of the session id from one table at most a sample old; stillRunning reads a keep\'s jobs by pid and start time', async () => {
+  const { reaper, box, wind, at } = stubReaper();
+  let reads = 0;
+  const counting = new SessionReaper({
+    table: async () => { reads += 1; return box.table; }, now: () => at(), end: async () => 'exited',
+  });
+  const start = at();
+  box.table = [
+    { pid: 500, ppid: 1, pgid: 500, startedMs: start - 1_000, command: 'claude -p' },
+    { pid: 501, ppid: 500, pgid: 501, startedMs: start + 1_000, command: 'sleep 600' },
+  ];
+  counting.begin(500, { sessionId: 'sid-a' });
+  await counting.observe();
+  // The resume: another leader under the same session id.
+  counting.begin(510, { sessionId: 'sid-a' });
+  box.table = [{ pid: 501, ppid: 1, pgid: 501, startedMs: start + 1_000, command: 'sleep 600' }];
+  wind(REAP_SAMPLE_MS + 1);
+  const first = await counting.liveJobsOf('sid-a');
+  assert.deepEqual(first.map((job) => [job.pid, job.command]), [[501, 'sleep 600']]);
+  assert.equal(first[0]!.startedAt, new Date(start + 1_000).toISOString());
+  const readsBefore = reads;
+  assert.equal((await counting.liveJobsOf('sid-a')).length, 1);
+  assert.equal(reads, readsBefore, 'a table read inside the sample window is reused');
+  assert.deepEqual(await counting.liveJobsOf('sid-unknown'), [], 'a session the reaper never saw: nothing it can vouch for');
+  box.table = [];
+  assert.equal((await counting.stillRunning(first)).length, 1, 'inside the window the reading stands');
+  wind(REAP_SAMPLE_MS + 1);
+  assert.deepEqual(await counting.stillRunning(first), [], 'read afresh, the job is gone');
+  box.table = [{ pid: 501, ppid: 1, pgid: 501, startedMs: start + 90_000, command: 'sleep 600' }];
+  wind(REAP_SAMPLE_MS + 1);
+  assert.deepEqual(await counting.stillRunning(first), [], 'a recycled pid is not the job');
+  counting.stop();
+  reaper.stop();
+});
+
+/* ------------------------------------------------------------------ *
+ * RP-8 — a lingering leader (steady-console phase 15, #503)
+ * ------------------------------------------------------------------ */
+
+const dueLingerers = (reaper: SessionReaper): Promise<void> =>
+  (reaper as unknown as { endDueLingerers(): Promise<void> }).endDueLingerers();
+
+test('RP-8: a lingering leader is its session\'s job, and is ended with its group once its ceiling passes — session.reaped {when: lingered} (#503)', async () => {
+  const { reaper, box, ended, wind, at } = stubReaper();
+  const t = at();
+  const leader = { pid: 700, ppid: 1, pgid: 700, startedMs: t, command: 'claude -p --output-format stream-json' };
+  const shell = { pid: 701, ppid: 700, pgid: 700, startedMs: t + 1_000, command: 'bash -c npm run build' };
+  try {
+    reaper.begin(700, { sessionId: 'sid-linger', slug: 'demo', phase: 3 });
+    box.table = [leader, shell];
+    await reaper.observe();
+    assert.deepEqual(await reaper.liveJobsOf('sid-linger'), [], 'before it lingers: its group dies with it, so no job outlives it');
+    reaper.linger(700, t + 600_000);
+    wind(REAP_SAMPLE_MS + 1);
+    assert.deepEqual((await reaper.liveJobsOf('sid-linger')).map((job) => job.pid), [700],
+      'lingering: the leader is the job — the top, not the shell it waits on below it');
+    wind(300_000);
+    await dueLingerers(reaper);
+    assert.deepEqual(ended, [], 'inside its ceiling nothing is ended');
+    wind(300_000);
+    await dueLingerers(reaper);
+    assert.deepEqual(ended, [700], 'past its ceiling: the leader, through the ladder, with its group');
+    const said = recent(200).filter((entry) => entry.event === 'session.reaped' && entry.data?.leader === 700);
+    assert.deepEqual(said.map((entry) => [entry.data?.when, entry.data?.why]), [['lingered', 'ceiling']]);
+    assert.deepEqual(said[0]!.data?.pids, [700, 701]);
+    assert.deepEqual(await reaper.ended(700), [], 'the close that follows finds it judged once');
+    await dueLingerers(reaper);
+    assert.deepEqual(ended, [700], 'and the ceiling never ends it twice');
+  } finally { reaper.stop(); }
+});
+
+test('RP-8: endLingering before a boarding ends it now; one that never lingered, or already closed, is left alone (#503)', async () => {
+  const { reaper, box, ended, at } = stubReaper();
+  const t = at();
+  try {
+    reaper.begin(710, { sessionId: 'sid-board' });
+    box.table = [{ pid: 710, ppid: 1, pgid: 710, startedMs: t, command: 'claude -p' }];
+    await reaper.observe();
+    assert.deepEqual(await reaper.endLingering(710, 'boarding'), [], 'a session that never lingered is not the runner\'s to end');
+    assert.deepEqual(ended, []);
+    reaper.linger(710, t + 600_000);
+    const reaped = await reaper.endLingering(710, 'boarding');
+    assert.deepEqual([reaped.map((row) => row.pid), ended], [[710], [710]]);
+    const said = recent(200).filter((entry) => entry.event === 'session.reaped' && entry.data?.leader === 710);
+    assert.deepEqual(said.map((entry) => [entry.data?.when, entry.data?.why]), [['lingered', 'boarding']]);
+    // A leader that closed on its own before the boarding: the close judged it.
+    reaper.begin(720, { sessionId: 'sid-closed' });
+    box.table = [{ pid: 720, ppid: 1, pgid: 720, startedMs: t, command: 'claude -p' }];
+    reaper.linger(720, t + 600_000);
+    box.table = [];
+    await reaper.ended(720);
+    assert.deepEqual(await reaper.endLingering(720, 'verification'), []);
+    assert.deepEqual(ended, [710]);
+  } finally { reaper.stop(); }
+});
+
+test('RP-8: a lingering session that parked spares what it detached, as #409\'s rule spares it; one that did not loses its orphans (#503)', async () => {
+  for (const parked of [true, false]) {
+    const { reaper, box, ended, wind, at } = stubReaper();
+    const t = at();
+    const leader = { pid: 800, ppid: 1, pgid: 800, startedMs: t, command: 'claude -p' };
+    // A suite the session detached on purpose: its own group, under a shell of the session's.
+    const detached = { pid: 802, ppid: 801, pgid: 802, startedMs: t + 1_000, command: 'npx playwright test --reporter=line' };
+    try {
+      reaper.begin(800, { sessionId: `sid-park-${parked}` });
+      box.table = [leader, { pid: 801, ppid: 800, pgid: 800, startedMs: t + 500, command: 'zsh' }, detached];
+      await reaper.observe();
+      reaper.linger(800, t + 600_000, { spare: parked });
+      // Its shell went; the detached job is an orphan now.
+      box.table = [leader, { ...detached, ppid: 1 }];
+      wind(600_001);
+      await dueLingerers(reaper);
+      if (parked) {
+        assert.deepEqual(ended, [800], 'the leader ends at its ceiling; the job its park waits on is spared');
+        wind(60 * 60_000);
+        assert.deepEqual(await reaper.sweep(), [], 'and the sweep keeps sparing it inside the spare window');
+      } else {
+        assert.deepEqual(ended, [800, 802], 'no park: the orphaned suite is reaped with it');
+      }
+    } finally { reaper.stop(); }
+  }
 });

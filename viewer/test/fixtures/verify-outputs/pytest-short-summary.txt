@@ -1,0 +1,36 @@
+FF.E.                                                                    [100%]
+==================================== ERRORS ====================================
+___________________ ERROR at setup of test_reads_the_ledger ____________________
+
+    @pytest.fixture
+    def broken_db():
+>       raise RuntimeError("the database fixture could not start")
+E       RuntimeError: the database fixture could not start
+
+tests/test_orders.py:12: RuntimeError
+=================================== FAILURES ===================================
+______________________________ test_totals_add_up ______________________________
+
+    def test_totals_add_up():
+>       assert 1 + 1 == 3
+E       assert (1 + 1) == 3
+
+tests/test_orders.py:4: AssertionError
+______________________ test_region_is_known[eu-west - 1] _______________________
+
+region = 'eu-west - 1'
+
+    @pytest.mark.parametrize("region", ["eu-west - 1", "us"])
+    def test_region_is_known(region):
+>       assert region == "us"
+E       AssertionError: assert 'eu-west - 1' == 'us'
+E         
+E         - us
+E         + eu-west - 1
+
+tests/test_orders.py:8: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_orders.py::test_totals_add_up - assert (1 + 1) == 3
+FAILED tests/test_orders.py::test_region_is_known[eu-west - 1] - AssertionErr...
+ERROR tests/test_orders.py::test_reads_the_ledger - RuntimeError: the databas...
+2 failed, 2 passed, 1 error in 0.02s

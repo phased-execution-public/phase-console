@@ -181,6 +181,37 @@ test('plan parse reads the graph, phases, sizes, gates and budget', () => {
   assert.equal(plan.callouts.length, 2);
 });
 
+test('the Verification field is the bullet labelled Verification, never a longer directive that begins with the word (#577)', () => {
+  const plan = parsePlan(`# T
+
+## Phase graph
+
+| Phase | Title | Depends on |
+|---|---|---|
+| 1 | tier first | — |
+| 2 | annotated | 1 |
+
+## Phases
+
+### Phase 1 — tier first
+- **Verification tier:** full
+- **Verification:**
+  - \`npm test\`
+
+### Phase 2 — annotated
+- **Verification (90m):**
+  - \`make check\`
+`, 'tier-first', '/tmp/tier-first.md');
+  // The tier bullet sits ABOVE the Verification bullet: the field is the
+  // bullet labelled `Verification` itself, whatever the order inside the
+  // block — never the tier's body, which a prefix match reads first.
+  assert.equal(plan.phases[1].verificationTier, 'full');
+  assert.notEqual(plan.phases[1].verification, 'full');
+  assert.match(plan.phases[1].verification ?? '', /npm test/);
+  // An annotated label (`Verification (…)`) is the same field.
+  assert.match(plan.phases[2].verification ?? '', /make check/);
+});
+
 test('a heading that covers a range of phases keeps the graph title', () => {
   const plan = parsePlan(`# T
 

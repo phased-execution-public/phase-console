@@ -176,6 +176,13 @@ export async function runProbeSession(opts: ProbeSessionOptions): Promise<ProbeS
     let stderr = '';
     const said: string[] = [];
     const retryCategories: string[] = [];
+    // The API-error channel, kept as a phase's reader keeps it (#57, #455): the
+    // kind the CLI puts on a message that is the API speaking, that message's
+    // words, and the words that came WITH each kind. Without the kind the check
+    // answered "could not tell" on the very frames a phase is refused by.
+    const apiErrors: string[] = [];
+    const apiParts: string[] = [];
+    const apiSaid: Record<string, string> = {};
     let resultText: string | undefined;
     let subtype: string | undefined;
     let isError: boolean | undefined;
@@ -204,6 +211,9 @@ export async function runProbeSession(opts: ProbeSessionOptions): Promise<ProbeS
           ...(exitCode !== undefined ? { code: exitCode } : {}),
           text: textOf(),
           retryCategories: [...retryCategories],
+          ...(apiParts.length ? { apiText: apiParts.join('\n').slice(-MAX_TEXT) } : {}),
+          ...(apiErrors.length ? { apiErrors: [...apiErrors] } : {}),
+          ...(Object.keys(apiSaid).length ? { apiSaid: { ...apiSaid } } : {}),
           model: model ?? ENTITLEMENT_PROBE_MODEL,
           ...(isError !== undefined ? { isError } : {}),
           ...(terminalReason ? { terminalReason } : {}),
@@ -317,19 +327,33 @@ export async function runProbeSession(opts: ProbeSessionOptions): Promise<ProbeS
           const error = typeof message.error === 'string' ? message.error : '';
           if ((API_RETRY_ERRORS as readonly string[]).includes(error)) retryCategories.push(error);
           if (CREDENTIAL_RETRY_ERRORS.has(error)) {
-            const detail = typeof message.message === 'string' ? message.message : error;
-            said.push(detail);
+            const words = typeof message.message === 'string' && message.message ? message.message : undefined;
+            if (words) apiSaid[error] = words.slice(0, MAX_TEXT);
+            said.push(words ?? error);
             finish('refused-early');
             return;
           }
           continue;
         }
         if (type === 'assistant') {
+          // A message the CLI flags (`error`, `is_api_error_message`) is the
+          // API speaking, not the model.
+          const apiError = typeof message.error === 'string' && message.error ? message.error.slice(0, 60) : undefined;
+          const apiSpeaking = Boolean(apiError) || message.is_api_error_message === true;
+          const spoken: string[] = [];
           const content = (message.message as { content?: unknown } | undefined)?.content;
           if (Array.isArray(content)) {
             for (const block of content as { type?: unknown; text?: unknown }[]) {
-              if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) said.push(block.text.trim());
+              if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+                said.push(block.text.trim());
+                if (apiSpeaking) spoken.push(block.text.trim());
+              }
             }
+          }
+          if (apiSpeaking) {
+            if (apiError) apiErrors.push(apiError);
+            apiParts.push(...spoken);
+            if (apiError && spoken.length) apiSaid[apiError] = spoken.join('\n').slice(0, MAX_TEXT);
           }
           continue;
         }

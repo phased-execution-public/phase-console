@@ -24,12 +24,12 @@
 // console's state directory holds the operator's real push subscriptions.
 import './state-sandbox.ts';
 
-import { test } from 'node:test';
+import { test as nodeTest, type TestFn, type TestOptions } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -44,12 +44,26 @@ import {
   humanStepsFor, humanStepLine, waitCountFor,
   landFor, gitlinkFor, issuesFor, isolationFor, baseBranchOf, conflictPolicyOf, messagingOf, clashZonesOf,
   permissionModeFor, modelPolicyFor, phaseModelFor, phaseSection, type Plan,
-  subagentModelFor, fastGateFor, mayDeleteTestsFor,
+  subagentModelFor, fastGateFor, mayDeleteTestsFor, ciMarkOf,
 } from '../server/parse/plan.ts';
 import { mergeDecisions, formatDecisionsTsv, parseDecisionsTsv } from '../shared/decisions-model.js';
 import { readDecisions, readCredentials, readWaitBudget, readWaitsOn } from '../server/engine.ts';
 import { extractCommands } from '../server/runner/verify.ts';
 import { scopeOfRow, formatScope } from '../shared/scope.js';
+import { vettedBash } from '../server/vetted-bash.ts';
+
+/**
+ * Every test here asks the engine, most of them once per phase of every fixture plan:
+ * thousands of subprocesses. On a loaded machine (load 45–57, 2026-12-07) *landing,
+ * isolation and issues* took 931 s on the head and 930 s on the base, past the suite's
+ * 600 s `--test-timeout`. So each test in this file carries its own larger budget, and a
+ * test that hangs still ends.
+ */
+const ENGINE_HEAVY_TIMEOUT_MS = 1_800_000;
+function test(name: string, ...rest: [TestFn] | [TestOptions, TestFn]): void {
+  const [options, fn] = rest.length === 1 ? [{}, rest[0]] : rest;
+  void nodeTest(name, { timeout: ENGINE_HEAVY_TIMEOUT_MS, ...options }, fn);
+}
 
 const SCRIPTS = join(SKILL_DIR, 'scripts');
 const FIXTURES = join(SKILL_DIR, 'tests', 'fixtures', 'plans');
@@ -968,6 +982,71 @@ test('the two parsers agree about which commands a phase brings up with', async 
   });
 });
 
+test('the two parsers agree about which §Verification lines may take CI\'s verdict when the tier bullet comes first (#577)', async () => {
+  // The engine's reach re-anchors on the `Verification` bullet itself, so it
+  // reads the commands of a phase whose `- **Verification tier:**` bullet sits
+  // ABOVE its `- **Verification:**` bullet. The JS field must name the same
+  // bullet: a prefix match that took the tier's body for the whole field would
+  // drop every command, and the CI-marked set is where the two would disagree.
+  await forEachCorpus(async (corpus) => {
+    if (corpus.live) return; // the shipped fixtures carry the shape
+    const store = new Store(checkRoot(corpus.root));
+    store.scan();
+    const record = store.list().find((r) => r.slug === 'verification-tier');
+    const plan = record?.plan;
+    if (!plan) return;
+    const problems: string[] = [];
+    for (const row of plan.graph) {
+      const detail = plan.phases[row.phase];
+      if (detail?.verificationTier === undefined) continue;
+      const fromEngine = (await engine(
+        corpus, ['verification-tier', '--verify-ci', String(row.phase)], `p${row.phase} --verify-ci`))
+        .split('\n').filter(Boolean);
+      const fromJs = extractCommands(detail.verification, 'verify').commands
+        .map((command) => command.trimEnd())
+        .filter((command) => ciMarkOf(command) !== null)
+        .map((command) => `${ciMarkOf(command)}\t${command}`);
+      if (fromEngine.join(' | ') !== fromJs.join(' | ')) {
+        problems.push(`p${row.phase}: ci JS [${fromJs.join(', ')}] vs engine [${fromEngine.join(', ')}]`);
+      }
+    }
+    assert.deepEqual(problems, [], `verification-tier CI mismatches:\n  ${problems.join('\n  ')}`);
+  });
+});
+
+test('the two parsers agree about which §Verification lines may take CI\'s verdict, and from which check (#699)', async () => {
+  // Steady-console phase 47: a line ending `# ci: <check>` may take CI's
+  // concluded verdict at the phase's head. The engine's `--verify-ci` is what
+  // a person and a boot prompt read; `ciMarkOf` over the runtime's commands is
+  // what the console acts on — one grammar, or a line the plan marked would be
+  // judged by CI on one side and run on the other.
+  let marked = 0;
+  await forEachCorpus(async (corpus) => {
+    const problems: string[] = [];
+    await forEachPhase(everyPhase(corpus), async ({ slug, plan, phase }) => {
+      const fromEngine = (await engine(
+        corpus, [slug, '--verify-ci', String(phase)], `${slug} p${phase} --verify-ci`))
+        .split('\n').filter(Boolean);
+      const fromJs = extractCommands(plan.phases[phase]?.verification, 'verify').commands
+        .map((command) => command.trimEnd())
+        .filter((command) => ciMarkOf(command) !== null)
+        .map((command) => `${ciMarkOf(command)}\t${command}`);
+      if (!corpus.live) marked += fromJs.length;
+      if (fromEngine.join(' | ') !== fromJs.join(' | ')) {
+        problems.push(`${slug} p${phase}: ci JS [${fromJs.join(', ')}] vs engine [${fromEngine.join(', ')}]`);
+      }
+    });
+    assert.deepEqual(problems, [], `${corpus.name} ci-mark mismatches:\n  ${problems.join('\n  ')}`);
+  });
+  // The ci-verdict fixture's two marked lines, its unmarked one and its quoted
+  // `#ci:` — proven on both sides — plus verification-tier's phase 5 (#577).
+  assert.equal(marked, 3, 'the two fixtures\' three marked lines were read');
+  assert.equal(ciMarkOf('task verify:local # ci: required-checks'), 'required-checks');
+  assert.equal(ciMarkOf('npm run build # heavy # ci: CI / build ubuntu  '), 'CI / build ubuntu');
+  assert.equal(ciMarkOf('echo "#ci:not-a-mark"'), null);
+  assert.equal(ciMarkOf('npm test'), null);
+});
+
 test('the two parsers agree about a phase\'s QA regime', async () => {
   await forEachCorpus(async (corpus) => {
     const problems: string[] = [];
@@ -1535,7 +1614,7 @@ test('the engine reads the nbsp fixture the same under LANG=C and LC_ALL=en_US.U
       const env: Record<string, string | undefined> = { ...process.env, DOCS_ROOT: fixtures.root, ...locale };
       if (!('LC_ALL' in locale)) delete env.LC_ALL;
       delete env.LC_CTYPE;
-      const r = spawnSync('bash', [join(SCRIPTS, 'phase-graph.sh'), 'nbsp-fence', ...args], { env, encoding: 'utf8' });
+      const r = spawnSync(vettedBash(), [join(SCRIPTS, 'phase-graph.sh'), 'nbsp-fence', ...args], { env, encoding: 'utf8' });
       return `${r.status}\n${r.stdout}\n${r.stderr}`;
     };
     for (const args of [['--memory-block'], ['--lint'], ['--verify-timeout', '1'], ['--model-policy', '2'], ['--size', '1'], ['--section', '1']]) {
@@ -1546,6 +1625,72 @@ test('the engine reads the nbsp fixture the same under LANG=C and LC_ALL=en_US.U
     assert.equal(verifyTimeoutFor(plan, 1), undefined);
     assert.equal(modelPolicyFor(plan, 2), undefined);
     assert.equal(under({ LC_ALL: 'en_US.UTF-8' }, ['--verify-timeout', '1']), '0\n\n');
+  } finally {
+    fixtures.cleanup();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * One engine, two bashes (steady-console phase 48, #647)
+ * ------------------------------------------------------------------ */
+
+/**
+ * The console runs the engine under `/bin/bash` on darwin — 3.2, the reference
+ * shell — while a session or a person runs it under whatever `bash` their PATH
+ * finds: Homebrew's 5 on most Macs. #647 made the paths that were slow under
+ * 3.2 linear instead of vetting a bash 5 for the engine, on one condition: no
+ * output changes. This holds the two shells to the same bytes — out, err and
+ * exit — for the reads the console takes off a board, on every fixture plan,
+ * so every parity this file proves under one bash holds under the other. A
+ * machine with one bash (Linux, whose /bin/bash is already 5) has nothing to
+ * compare.
+ */
+function secondBash(): string | null {
+  for (const candidate of ['/opt/homebrew/bin/bash', '/usr/local/bin/bash']) {
+    if (existsSync(candidate) && candidate !== vettedBash()) return candidate;
+  }
+  return null;
+}
+
+/** Each read delimited; stderr captured apart, since a pipeline's two streams interleave by timing. */
+const BOTH_BASHES_SCRIPT = [
+  'S="$1"; shift; err="$(mktemp)"',
+  'for slug in "$@"; do',
+  '  for mode in board --memory-block --lint --deps; do',
+  '    if [ "$mode" = board ]; then set -- "$slug"; else set -- "$slug" "$mode"; fi',
+  '    out="$("$BASH" "$S/phase-graph.sh" "$@" 2>"$err")"; st=$?',
+  '    printf "@@ read %s %s\\n%s\\n@@ stderr\\n" "$slug" "$mode" "$out"; cat "$err"; printf "@@ exit %s\\n" "$st"',
+  '  done',
+  'done',
+  'rm -f "$err"',
+].join('\n');
+
+test('the engine answers byte for byte the same under /bin/bash 3.2 and a bash 5 (#647)', {
+  skip: secondBash() ? false : 'one bash on this machine',
+}, async () => {
+  const fixtures = fixtureCorpus();
+  try {
+    const env: Record<string, string | undefined> = { ...process.env, DOCS_ROOT: fixtures.root, LANG: 'C' };
+    delete env.LC_ALL;
+    const part = (bash: string, slugs: string[]): Promise<string> => new Promise((resolve, reject) => {
+      const child = spawn(bash, ['-c', BOTH_BASHES_SCRIPT, 'both-bashes', SCRIPTS, ...slugs], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+      const chunks: Buffer[] = [];
+      child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+      child.on('error', reject);
+      child.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    });
+    // Four shells a bash, each a quarter of the corpus: ~250 engine starts a
+    // bash run one by one took 4–5 minutes on a loaded machine.
+    const quarters = [0, 1, 2, 3].map((q) => fixtures.slugs.filter((_, i) => i % 4 === q));
+    const transcript = async (bash: string) => (await Promise.all(quarters.map((slugs) => part(bash, slugs)))).join('');
+    const [reference, five] = await Promise.all([transcript(vettedBash()), transcript(secondBash()!)]);
+    const sections = (text: string) => text.split(/^(?=@@ read \S+ \S+\n)/m);
+    const a = sections(reference);
+    const b = sections(five);
+    assert.equal(a.length, fixtures.slugs.length * 4, 'one section per plan and read');
+    for (let i = 0; i < a.length; i++) {
+      assert.equal(b[i], a[i], `${a[i].split('\n')[0]}: differs between ${vettedBash()} and ${secondBash()}`);
+    }
   } finally {
     fixtures.cleanup();
   }

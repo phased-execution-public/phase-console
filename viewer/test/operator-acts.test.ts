@@ -28,6 +28,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { HumanStepLedger, declareHumanStep, dueHumanStep, nextReminderAt, parkOnStep, stepProofOf, tickHumanSteps, windowEndOf } =
   await import('../server/human-steps.ts');
@@ -61,7 +62,7 @@ test('OA-1 — `--act --due-when` reaches the ledger as an upcoming operator act
   try {
     // The door: bash writes the step, the runner's reader keeps it.
     const out = join(s.dir, 'outcome.json');
-    const run = spawnSync('bash', [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'demo', '7', 'needs-human',
+    const run = spawnSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'demo', '7', 'needs-human',
       '--needs', 'external', '--act', '--title', ACT.title, '--open-command', ACT.open_command,
       '--proof', ACT.proof, '--due-when', ACT.due_when], {
       encoding: 'utf8',
@@ -299,7 +300,7 @@ test('OA-3 — a frozen console asks nothing; a due-when the clock refuses makes
     const own = svc as unknown as { fleetHold: () => unknown };
     const realHold = own.fleetHold;
     own.fleetHold = () => ({ at: new Date().toISOString(), by: 'operator' });
-    assert.deepEqual(await svc.humanStepDuePass(), { due: [], proven: [] }, 'a frozen console asks nothing');
+    assert.deepEqual(await svc.humanStepDuePass(), { due: [], proven: [], released: [] }, 'a frozen console asks nothing');
     assert.equal(svc.humanStepsNow().get(dated.id)?.state, 'upcoming');
     own.fleetHold = realHold;
 
@@ -392,5 +393,67 @@ test('OA-4 — a due: ref is judged by its scheme\'s SHAPE, the same in the pars
   for (const good of ['date:2026-10-06T09:00:00Z', 'phase:operator-acts/2', 'unit:build-box/nightly-build.service',
     'gh:acme/app#run/42', 'gh:acme/app#pr/7', 'cmd:"curl -sf http://127.0.0.1:4123/api/state"', 'lock:demo/3', 'verify:demo/3']) {
     assert.equal(dueRefOk(good), true, good);
+  }
+});
+
+/**
+ * OA-486 (steady-console phase 23, #486) — the plan's `operator-act · Press
+ * Start on the console run (E-2) · window: 2d · why: permission · unblocks: 7`
+ * on phase 6, where phase 7 depends on 5 and 6: the console's pass keeps it
+ * upcoming while 5 or 6 is open, and makes it due with ONE push the pass the
+ * board reads both done. The board is the service's own read, stubbed here.
+ */
+test('OA-486 — an unblocks: act stays upcoming while 5 or 6 is open, and comes due with ONE push when the board reads both done', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pc-operator-acts-486-'));
+  mkdirSync(join(root, 'docs', 'plans'), { recursive: true });
+  const svc = new Service({
+    port: 0, host: '127.0.0.1', open: false, allowWrites: true, allowRun: true,
+    scriptsDir: join(SKILL_DIR, 'scripts'), logFile: null,
+  } as never);
+  const pushed: Array<{ category: string; message: Record<string, unknown> }> = [];
+  svc.push.announce = ((category: string, message: Record<string, unknown>) => {
+    pushed.push({ category, message });
+    return null;
+  }) as never;
+  let done = [1, 2];
+  const boards: string[] = [];
+  (svc as unknown as { board: (slug: string) => Promise<unknown> }).board = async (slug: string) => {
+    boards.push(slug);
+    return { phased: true, done: [...done], ready: [], waiting: [], inProgress: [], stuck: [], states: {} };
+  };
+  try {
+    assert.equal(svc.open(root).ok, true);
+    const step = svc.recordHumanStep({
+      slug: 'demo', phase: 6, birth: 'plan',
+      step: {
+        kind: 'operator-act', title: 'Press Start on the console run (E-2)', open_command: 'phase-console run start demo',
+        windowMinutes: 2 * 24 * 60, why: 'permission', unblocks: ['7'], due_after: [5, 6],
+      },
+    })!;
+    assert.equal(step.state, 'upcoming');
+    const mine = () => pushed.filter((p) => (p.message.step as { id?: string } | undefined)?.id === step.id);
+    assert.equal(mine().length, 0, 'told to nobody at launch');
+
+    await svc.humanStepDuePass();
+    assert.equal(svc.humanStepsNow().get(step.id)?.state, 'upcoming', 'phases 5 and 6 are open');
+    done = [1, 2, 3, 5];
+    await svc.humanStepDuePass();
+    assert.equal(svc.humanStepsNow().get(step.id)?.state, 'upcoming', 'phase 6 is still open');
+    assert.equal(mine().length, 0);
+
+    done = [1, 2, 3, 5, 6];
+    const before = Date.now();
+    const pass = await svc.humanStepDuePass();
+    assert.deepEqual(pass.due, [step.id]);
+    const now = svc.humanStepsNow().get(step.id)!;
+    assert.equal(now.state, 'notified', 'phase 7 is next: due');
+    assert.equal(mine().length, 1, 'ONE push, at the moment it became due');
+    const until = Date.parse(now.until!);
+    assert.ok(until >= before + 2 * 24 * 3_600_000 - 5_000, 'its two days run from the due moment, not the launch');
+    await svc.humanStepDuePass();
+    assert.equal(mine().length, 1, 'due once, pushed once');
+    assert.ok(boards.every((slug) => slug === 'demo'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

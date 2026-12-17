@@ -21,13 +21,20 @@ import type { EndedBy } from '../../shared/run-lifecycle.js';
 import type { CredentialClass, CredentialEvidenceSource } from '../../shared/ops-vocab.js';
 import { MODELS_ENV_FALLBACK, modelFamily } from './models.ts';
 import { envCarrier } from '../trace.ts';
+import { withVettedShell } from '../vetted-bash.ts';
 import { DEFAULT_BASH_MAX_OUTPUT, cacheTtlOfEnv } from '../../shared/run-settings.js';
+import { redactSecrets } from '../../shared/human-step-model.js';
 
 export type Disposition =
   /** Transient; try the same phase again shortly. */
   | { kind: 'retry'; afterMs: number; reason: string }
-  /** A plan window is exhausted. Sleep until it reopens, then retry. */
-  | { kind: 'wait-until'; at: Date; reason: string }
+  /**
+   * A plan window is exhausted. Sleep until it reopens, then retry. `bucket`
+   * names the window in the registry's key vocabulary (`five_hour`,
+   * `seven_day`) — read off the text, or off the `limits` event that said
+   * `rejected` (steady-console phase 10, #490).
+   */
+  | { kind: 'wait-until'; at: Date; reason: string; bucket?: string }
   /**
    * Only this model is exhausted or at capacity — the run continues on
    * another. A QUOTA hit also names its window (`bucket`, in the registry's
@@ -65,6 +72,8 @@ export type Disposition =
      */
     cause?: 'usage-window';
     at?: Date;
+    /** `usage-window` only: the window, as `wait-until` names it (#490). */
+    bucket?: string;
   }
   /**
    * The API refused the run's OWN credential: an organisation policy, an
@@ -111,6 +120,14 @@ export type StopSignal = {
   text?: string;
   /** Error categories seen on `system/api_retry` events during the run. */
   retryCategories?: string[];
+  /**
+   * The session's LAST `rate_limit_event` (steady-console phase 10, #490): the
+   * CLI's own word on the account's window as the session ended. `rejected` is
+   * a window that refuses requests, and a session that ended after one met
+   * that window's limit, whatever its text said — unless `usingOverage` says
+   * the CLI was paying past it on credit, which the live wall reads the same way.
+   */
+  limits?: { status: string; window?: string; resetsAt?: number; usingOverage?: boolean };
   /** The model the run used, so a switch can be proposed sensibly. */
   model?: string;
   /**
@@ -153,6 +170,14 @@ export type StopSignal = {
    * — data the API returned, the same standing as an `api_retry` category.
    */
   apiErrors?: string[];
+  /**
+   * The words the API returned WITH each kind (#455): the text of the message
+   * the CLI flagged with it, or a retry event's own message, keyed by the kind
+   * and the newest kept. Measured 2026-10-27: the organisation's kind arrived
+   * on a message whose text named a past-due payment, and only the kind was
+   * kept — so the console said "policy" over an answer that said "bill".
+   */
+  apiSaid?: Record<string, string>;
 };
 
 /**
@@ -162,7 +187,12 @@ export type StopSignal = {
  * account view, so a person can see why a credential was retired — and that a
  * later probe contradicts it.
  */
-export type CredentialEvidence = { source: CredentialEvidenceSource; matched: string };
+export type CredentialEvidence = {
+  source: CredentialEvidenceSource;
+  matched: string;
+  /** `api` only: the API's own sentence beside the kind it returned (#455) — one bounded line, absent when the kind came bare. */
+  said?: string;
+};
 
 /**
  * A retirement's evidence as the breaker keeps it: what the verdict stood on,
@@ -172,6 +202,12 @@ export type RetirementEvidence = CredentialEvidence & { session?: string; phase?
 
 /** The longest `matched` a verdict carries — the line, never a log. */
 export const EVIDENCE_MATCH_MAX = 200;
+
+/** The longest sentence a verdict keeps beside its kind (#455) — a line, never a log. */
+export const EVIDENCE_SAID_MAX = 300;
+
+/** The one reason a billing refusal carries, whichever channel named it. */
+const BILLING_REASON = 'billing or credit balance needs attention';
 
 /**
  * Turns that count as a session having worked. Two, not one: the CLI books a
@@ -253,7 +289,26 @@ function structuredVerdict(kinds: string[]): { reason: string; class: Credential
   }
   if (kinds.includes('authentication_failed')) return { reason: AUTH_REFUSED, class: 'auth', kind: 'authentication_failed' };
   const billing = kinds.find((kind) => kind === 'billing_error' || kind === 'account_on_hold');
-  return billing ? { reason: 'billing or credit balance needs attention', class: 'billing', kind: billing } : null;
+  return billing ? { reason: BILLING_REASON, class: 'billing', kind: billing } : null;
+}
+
+/**
+ * The words the API returned WITH a kind (#455): one line, bounded. Nothing
+ * when the kind arrived bare — stderr and the result text sit on the same
+ * channel, and guessing that one of their lines is the API's answer would put
+ * a stranger's sentence in the API's mouth.
+ *
+ * These words are kept — in the machine's learned store, on the halt, in a
+ * notice — so anything secret-shaped in them is taken out here, where they are
+ * minted: a refusal that quoted the credential it refused must not be the way
+ * that credential reaches a journal. A plain number is left alone (a status, a
+ * request count), as the transcript sink leaves it.
+ */
+function saidWith(signal: StopSignal, kind: string): string | undefined {
+  const words = signal.apiSaid?.[kind];
+  if (typeof words !== 'string') return undefined;
+  const line = words.split('\n').map((part) => part.trim()).find(Boolean);
+  return line ? redactSecrets(line, { codes: false }).slice(0, EVIDENCE_SAID_MAX) : undefined;
 }
 
 /**
@@ -320,7 +375,9 @@ export function parseResetTime(text: string, now = new Date()): Date | null {
   }
 
   // "… (America/Santiago)" — an explicit zone, so resolve the clock time there.
-  const zoned = /reset at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\(([A-Za-z_]+\/[A-Za-z_+-]+)\)/i.exec(text);
+  // `resets 12:40pm (Europe/Istanbul)` is the same form (#490): read in this
+  // machine's zone instead, it was hours off wherever the two zones differ.
+  const zoned = /resets?(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*\(([A-Za-z_]+\/[A-Za-z_+-]+)\)/i.exec(text);
   if (zoned) {
     const at = nextClockTime({
       hour: Number(zoned[1]),
@@ -370,13 +427,48 @@ export function parseResetTime(text: string, now = new Date()): Date | null {
  * endpoint's bucket names, so a learned wall and a measured one file under the
  * same key), `five_hour` / `seven_day` for the shared windows. The epoch form
  * names no window at all and files as `five_hour` — the conservative reading,
- * and the one the runner has always taken.
+ * and the one the runner has always taken. The `<N>-hour` form names the
+ * rolling window by its length (#490), so it is `five_hour` by name.
  */
 export function limitBucket(text: string): string {
   const model = /you'?ve hit your (opus|sonnet|haiku|fable)/i.exec(text);
   if (model) return `seven_day_${model[1].toLowerCase()}`;
   if (/weekly limit/i.test(text)) return 'seven_day';
+  if (/\b\d+[- ]hour limit/i.test(text)) return 'five_hour';
   return 'five_hour';
+}
+
+/**
+ * The plan-limit disposition for a window that reopens at `at` (null: no
+ * reset was told) — shared by the CLI's sentence and its `rejected` limits
+ * event (#490), so the two read one wall the same way.
+ */
+function planLimitDisposition(at: Date | null, now: Date, bucket: string, said: string): Disposition {
+  if (at) {
+    const waitMs = at.getTime() - now.getTime() + RESET_MARGIN_MS;
+    if (waitMs > MAX_AUTO_WAIT_MS) {
+      return {
+        kind: 'needs-human',
+        cause: 'usage-window',
+        at,
+        bucket,
+        reason: `${said}: it resets ${at.toISOString()}, which is more than 12h away — parking rather than sleeping on it`,
+      };
+    }
+    return {
+      kind: 'wait-until',
+      at: new Date(at.getTime() + RESET_MARGIN_MS),
+      bucket,
+      reason: `${said}; resumes at ${at.toLocaleString()}`,
+    };
+  }
+  // A limit we could not time. Wait a conservative hour rather than guess.
+  return {
+    kind: 'wait-until',
+    at: new Date(now.getTime() + 60 * 60 * 1000),
+    bucket,
+    reason: `${said} with no parseable reset time — retrying in 1h`,
+  };
 }
 
 /**
@@ -519,7 +611,8 @@ const CERT_TOKEN = 'self.signed certificate|certificate (?:verify|verification|v
 
 const RE = {
   // Shared across every model — switching model does NOT help, only time does.
-  planLimit: /you'?ve hit your (session|weekly) limit|usage limit reached|claude ai usage limit/i,
+  // `You've hit your 5-hour limit` names the window by its length (#490).
+  planLimit: /you'?ve hit your (session|weekly|\d+[- ]hour) limit|usage limit reached|claude ai usage limit/i,
   // Model-specific — the run continues immediately on another model.
   modelLimit: /you'?ve hit your (opus|sonnet|haiku|fable)[a-z0-9. -]* limit/i,
   overloaded: /api error:?\s*529|\b529\b[^\n]{0,24}overload|overloaded[_ ]error|overloaded errors|api is at capacity|is currently overloaded/i,
@@ -527,7 +620,9 @@ const RE = {
   // `login expired` is anchored to the start of a line or clause: the CLI leads
   // with the condition, prose embeds it ("tests for the login expired path").
   auth: /please run \/login|not logged in|invalid api key|invalid x-api-key|oauth (token|session) (expired|revoked|invalid)|failed to authenticate|could not be refreshed|(^|[·|\n]\s*)login expired|authentication_error|could not resolve authentication|api error:?\s*401|401 unauthorized/i,
-  billing: /credit balance is too low|insufficient credits|usage credits required|billing (error|issue|problem)|spend limit (reached|exceeded)|payment (required|method)/i,
+  // `payment is past due` and `pay or renew at` are the CLI's sentence for a
+  // subscription the API cannot bill (#455, measured 2026-10-27 on both consoles).
+  billing: /credit balance is too low|insufficient credits|usage credits required|billing (error|issue|problem)|spend limit (reached|exceeded)|payment (required|method)|payment is past due|pay or renew at/i,
   orgPolicy: /organization has (been )?disabled|oauth_org_not_allowed|disabled api key authentication|disabled claude subscription/i,
   // A TLS interception (a corporate proxy, an MITM appliance) between this
   // machine and the API — BEHIND the CLI's own framing, on the same line, like
@@ -591,9 +686,18 @@ export function classify(signal: StopSignal, now = new Date()): Disposition {
   // everything below, success included.
   const structured = structuredVerdict(apiKinds(signal));
   if (structured) {
+    const said = saidWith(signal, structured.kind);
+    // The organisation's kind is also what the API returns for a subscription
+    // it cannot bill (#455): its own sentence beside the kind named the
+    // payment, and the remedy is the bill — not a policy, not a sign-in. Only
+    // that kind is re-read, and only on the words that came with it. Both
+    // classes speak of the organisation, so the breaker's reach is the same.
+    const unbilled = structured.kind === 'oauth_org_not_allowed' && Boolean(said) && RE.billing.test(said!);
     return {
-      kind: 'credential-refused', reason: structured.reason, class: structured.class,
-      evidence: { source: 'api', matched: structured.kind },
+      kind: 'credential-refused',
+      reason: unbilled ? BILLING_REASON : structured.reason,
+      class: unbilled ? 'billing' : structured.class,
+      evidence: { source: 'api', matched: structured.kind, ...(said ? { said } : {}) },
     };
   }
 
@@ -658,7 +762,7 @@ export function classify(signal: StopSignal, now = new Date()): Disposition {
     const brokenCredentials: { reason: string; class: CredentialClass; evidence?: CredentialEvidence } | null =
       org ? { reason: 'organization policy blocks this credential', class: 'org-policy', evidence: { source: 'text', matched: org } }
         : auth ? { reason: AUTH_REFUSED, class: 'auth', evidence: { source: 'text', matched: auth } }
-          : bill ? { reason: 'billing or credit balance needs attention', class: 'billing', evidence: { source: 'text', matched: bill } }
+          : bill ? { reason: BILLING_REASON, class: 'billing', evidence: { source: 'text', matched: bill } }
             : RE.certificate.test(text)
               // Framed, and with no connect sentence in front of it: a
               // standing interception rather than a blip. Still not the
@@ -735,29 +839,29 @@ export function classify(signal: StopSignal, now = new Date()): Disposition {
 
   // Plan window exhausted — shared across models, so only time fixes it.
   if (RE.planLimit.test(text)) {
-    const at = parseResetTime(text, now);
-    if (at) {
-      const waitMs = at.getTime() - now.getTime() + RESET_MARGIN_MS;
-      if (waitMs > MAX_AUTO_WAIT_MS) {
-        return {
-          kind: 'needs-human',
-          cause: 'usage-window',
-          at,
-          reason: `usage limit resets ${at.toISOString()}, which is more than 12h away — parking rather than sleeping on it`,
-        };
-      }
+    return planLimitDisposition(parseResetTime(text, now), now, limitBucket(text), 'usage limit reached');
+  }
+
+  // The CLI's own word on the window (#490): its last `rate_limit_event` read
+  // `rejected`, so the session ended against that window whatever its text
+  // says — steady-console's phase 1 met a `rejected` five_hour event and then
+  // an `api_error` that named nothing, read as an unknown failure. A model's
+  // own window is that model's limit, so another model carries on; the shared
+  // windows are the plan limit, timed by the reset the event carried.
+  const limits = signal.limits;
+  if (limits?.status === 'rejected' && limits.usingOverage !== true) {
+    const reset = typeof limits.resetsAt === 'number' && Number.isFinite(limits.resetsAt) && limits.resetsAt > 0
+      ? new Date(limits.resetsAt * 1000) : null;
+    if (limits.window && /^seven_day_(opus|sonnet|haiku|fable)/i.test(limits.window)) {
       return {
-        kind: 'wait-until',
-        at: new Date(at.getTime() + RESET_MARGIN_MS),
-        reason: `usage limit reached; resumes at ${at.toLocaleString()}`,
+        kind: 'switch-model',
+        reason: `${signal.model ?? 'this model'} met its own window (${limits.window} read rejected); the window is per-model`,
+        bucket: limits.window,
+        ...(reset ? { at: reset } : {}),
       };
     }
-    // A limit we could not time. Wait a conservative hour rather than guess.
-    return {
-      kind: 'wait-until',
-      at: new Date(now.getTime() + 60 * 60 * 1000),
-      reason: 'usage limit reached with no parseable reset time — retrying in 1h',
-    };
+    return planLimitDisposition(reset, now, limits.window ?? 'five_hour',
+      `the ${limits.window ?? 'usage'} window read rejected`);
   }
 
   // Capacity, not quota. Per-model, so another model may be free right now.
@@ -910,7 +1014,11 @@ export function compactionEnv(arm: 'console' | 'native', window: number): NodeJS
  */
 export function childEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const decided = childEnvDecisions(base);
-  return {
+  // A named locale when the session's environment has none (steady-console
+  // phase 2, #509): every bash the session and its hooks start — whichever one
+  // their own PATH finds, which this never reorders — then restores `LANG=C`
+  // rather than asking CoreFoundation, the restore Homebrew's libintl bash died in.
+  return withVettedShell({
     ...base,
     CLAUDE_CODE_RETRY_WATCHDOG: '1',
     // The watchdog governs 429/529; this covers everything else it does not.
@@ -932,7 +1040,7 @@ export function childEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
     // `TRACEPARENT` rather than handing a stranger's trace to a two-hour
     // session.
     ...envCarrier(),
-  };
+  });
 }
 
 /**

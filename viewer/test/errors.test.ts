@@ -19,7 +19,7 @@ import {
   classify, lostResume, parseResetTime, childEnv, childEnvDecisions, nextModel, resetWaitUntil,
   API_RETRY_ERRORS, BG_WAIT_CEILING_MS, RESET_MARGIN_MS, MAX_AUTO_WAIT_MS, type StopSignal,
   credentialChannel, spentNothing, EVIDENCE_MATCH_MAX, WORKED_TURNS,
-  CONNECTIVITY_BACKOFF_MS, connectivityBackoffMs, isTransportFailure,
+  CONNECTIVITY_BACKOFF_MS, connectivityBackoffMs, isTransportFailure, limitBucket,
 } from '../server/runner/errors.ts';
 import { CONNECTIVITY_PROBE_MS } from '../server/connectivity-probe.ts';
 
@@ -608,4 +608,81 @@ test('OR: the probe looks at least as often as the backstop\'s first step, so no
   assert.equal(connectivityBackoffMs(99), 900_000, 'the last step repeats');
   const total = CONNECTIVITY_BACKOFF_MS.reduce((sum, ms) => sum + ms, 0);
   assert.ok(total < MAX_AUTO_WAIT_MS, 'the half-day bound is reached by repeats of the last step, not by the climb');
+});
+
+/* ------------------------------------------------------------------ *
+ * #490 — the 5-hour limit is an account limit (steady-console phase 10)
+ *
+ * deal-stage-v2 phase 7, attempt 4: the session finished the phase, and its
+ * next call came back with the CLI's 5-hour sentence, `terminal_reason:
+ * api_error`. Nothing here knew the `<N>-hour` form, so the console filed it
+ * `phase-failed` ("an error the console does not recognise") and re-boarded the
+ * done phase. Phase 1 of this plan met the other shape: the window's `limits`
+ * event read `rejected`, and the session then ended in an `api_error`.
+ *
+ * ⚠️ Assembled, as above: this file's own text reaches the classifier when a
+ * session reads it.
+ * ------------------------------------------------------------------ */
+
+const HIT = `You've hit your 5-h${'our'} limit`;
+
+test('#490: the 5-hour sentence is the plan-limit disposition — bucket five_hour, and the reset read in the zone it names', () => {
+  // 08:38 in Istanbul (UTC+3 all year), as the measured session ended.
+  const now = at('2026-10-31T05:38:13Z');
+  for (const text of [`${HIT} · resets 12:40pm (Europe/Istanbul)`, `${HIT}, resets 12:40pm (Europe/Istanbul)`]) {
+    const d = classify(stop({
+      subtype: 'success', isError: true, terminalReason: 'api_error', code: 1, text, turns: 40, costUsd: 5,
+    }), now);
+    assert.equal(d.kind, 'wait-until', `read as ${d.kind}: ${'reason' in d ? d.reason : ''}`);
+    if (d.kind !== 'wait-until') continue;
+    assert.equal(d.at.getTime(), at('2026-10-31T09:40:00Z').getTime() + RESET_MARGIN_MS,
+      '12:40 in Istanbul, plus the margin — whatever zone this machine is in');
+    assert.equal(d.bucket, 'five_hour');
+    assert.equal(limitBucket(text), 'five_hour');
+  }
+  // Any `<N>-hour` form, and a zone this machine is unlikely to share.
+  const tokyo = parseResetTime(`You've hit your 8-h${'our'} limit · resets 3pm (Asia/Tokyo)`, at('2026-08-02T20:00:00Z'));
+  assert.ok(tokyo);
+  assert.equal(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', hour: 'numeric', hour12: false }).format(tokyo!), '15');
+  assert.equal(limitBucket(`You've hit your 8-h${'our'} limit`), 'five_hour');
+  // …never a model's limit: the model arm reads a model's name, not a number.
+  assert.equal(classify(stop({ text: `${HIT} · resets 3:45pm` }), at('2026-08-02T10:00:00')).kind, 'wait-until');
+});
+
+test('#490: a session whose last limits event reads rejected met that window\'s limit, whatever its text said', () => {
+  const now = at('2026-12-05T01:00:00Z');
+  const in1h = Math.floor(at('2026-12-05T02:00:00Z').getTime() / 1000);
+  const ended = (limits: StopSignal['limits']) => classify(stop({
+    subtype: 'success', isError: true, terminalReason: 'api_error', code: 1, text: 'unexpected end of stream',
+    turns: 30, costUsd: 4, limits,
+  }), now);
+
+  const five = ended({ status: 'rejected', window: 'five_hour', resetsAt: in1h });
+  assert.equal(five.kind, 'wait-until');
+  if (five.kind === 'wait-until') {
+    assert.equal(five.at.getTime(), in1h * 1000 + RESET_MARGIN_MS, 'the reset the CLI reported, plus the margin');
+    assert.equal(five.bucket, 'five_hour');
+  }
+  // The weekly window, days out: the plan-limit disposition's own long-wall park.
+  const week = ended({ status: 'rejected', window: 'seven_day', resetsAt: Math.floor(at('2026-12-08T00:00:00Z').getTime() / 1000) });
+  assert.equal(week.kind, 'needs-human');
+  if (week.kind === 'needs-human') {
+    assert.equal(week.cause, 'usage-window');
+    assert.equal(week.bucket, 'seven_day');
+  }
+  // A model's own window is that model's limit: another model carries on.
+  const opus = ended({ status: 'rejected', window: 'seven_day_opus', resetsAt: in1h });
+  assert.equal(opus.kind, 'switch-model');
+  if (opus.kind === 'switch-model') {
+    assert.equal(opus.bucket, 'seven_day_opus');
+    assert.equal(opus.at?.getTime(), in1h * 1000);
+  }
+  // No reset reported: the conservative hour, as the text form with no time.
+  const untimed = ended({ status: 'rejected', window: 'five_hour' });
+  assert.equal(untimed.kind, 'wait-until');
+  // A warning is no wall, nor a window the CLI was paying past on credit (the
+  // live wall reads it the same way), and a success the session reported stands.
+  assert.equal(ended({ status: 'allowed_warning', window: 'five_hour', resetsAt: in1h }).kind, 'phase-failed');
+  assert.equal(ended({ status: 'rejected', window: 'five_hour', resetsAt: in1h, usingOverage: true }).kind, 'phase-failed');
+  assert.equal(classify(stop({ subtype: 'success', code: 0, limits: { status: 'rejected', window: 'five_hour', resetsAt: in1h } }), now).kind, 'ok');
 });

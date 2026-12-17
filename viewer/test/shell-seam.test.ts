@@ -163,6 +163,28 @@ test('an UNEXPECTED failure is written at the default level; an expected one is 
     'a failure the caller declared ordinary stays at debug');
 });
 
+test('a command that DIED — a signal, or an exit above 128 — is written at warn with its tail, though its caller expected a failure (steady-console phase 2, N-53)', async () => {
+  // #509's crashes printed nothing and exited 139 under callers that expect a
+  // non-zero exit (`--closed`'s `open`, a lock `status`): the expected-failure
+  // rule kept every one of them at debug, so a machine crashing one bash in
+  // fifteen wrote no line anybody saw.
+  const read = capture('');
+  await shell('node', ['-e', 'process.stderr.write("last words\\n"); process.kill(process.pid, "SIGSEGV")'],
+    { channel: 'engine', intent: 'phase-graph.sh', expectFailure: true });
+  await shell('node', ['-e', 'process.exit(139)'], { channel: 'engine', intent: 'phase-graph.sh', expectFailure: true });
+  await shell('node', ['-e', 'process.exit(1)'], { channel: 'engine', intent: 'phase-graph.sh', expectFailure: true });
+  const lines = read().filter((e) => e.event === 'engine.command');
+  assert.equal(lines.length, 2, `the two deaths surface; the ordinary expected failure does not: ${JSON.stringify(lines.map((e) => e.data?.code))}`);
+  for (const line of lines) assert.equal(line.level, 'warn');
+  assert.equal(lines[0].data?.signal, 'SIGSEGV');
+  assert.match(String(lines[0].data?.tail ?? ''), /last words/);
+  assert.equal(lines[1].data?.code, 139);
+  // 128 itself is git's exit for every fatal error — a declared, ordinary failure, not a death.
+  const quiet = capture('');
+  await shell('node', ['-e', 'process.exit(128)'], { channel: 'git', intent: 'rev-parse', expectFailure: true });
+  assert.deepEqual(quiet().filter((e) => e.event === 'git.command'), []);
+});
+
 test('the output tail rides the line, bounded well below the log line budget', async () => {
   const read = capture('git');
   await shell('node', ['-e', 'process.stderr.write("y".repeat(20000)); process.exit(1)'], {
@@ -230,7 +252,7 @@ test('the adapters are real: gitPorcelain over a repository writes one git.comma
   const { gitPorcelain } = await import('../server/service-core.ts');
   const porcelain = await gitPorcelain(repo);
 
-  assert.equal(porcelain, '', 'a fresh repository is clean');
+  assert.deepEqual(porcelain, { kind: 'ok', text: '' }, 'a fresh repository is clean');
   const lines = read().filter((e) => e.event === 'git.command');
   assert.equal(lines.length, before + 1, 'the helper went through the seam, not around it');
   assert.deepEqual(lines.at(-1)?.data?.argv, ['git', 'status', '--porcelain']);

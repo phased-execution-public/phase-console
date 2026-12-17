@@ -35,10 +35,11 @@ import { flagReason, type InboxAction } from '@/data/api/inbox';
 import type { StepEvidenceInput } from '@/data/human-steps';
 import type { HeldView } from '@/data/undo-window';
 import { cn } from '@/lib/cn';
+import { noteChars } from '@/lib/plain-text';
 import { Button, Input } from '@/ui';
 import { Textarea } from '@/ui/textarea';
 import { stamp } from './step-words';
-import { MOVE_LABEL } from './moves';
+import { HOLD_HELP, MOVE_LABEL, holdRefFrom } from './moves';
 
 /**
  * A pinned bar's room: the foot of the scroller, over the card's own padding,
@@ -213,6 +214,120 @@ export function FlaggedActions({ actions }: { actions: readonly InboxAction[] })
 }
 
 /** The one press while a check runs. */
+/**
+ * *Hold until…* (steady-console phase 25, N-27): a date and time, a pull
+ * request or CI run link, or a phase of the item's plan — the item waits under
+ * Coming up, unreminded, and comes back with ONE notification when it lands.
+ */
+export function HoldForm({
+  slug,
+  busy,
+  onHold,
+  onError,
+}: {
+  slug?: string | undefined;
+  busy: boolean;
+  onHold: (ref: string) => void;
+  onError: (words: string) => void;
+}) {
+  const id = useId();
+  const [until, setUntil] = useState('');
+  return (
+    <form
+      aria-label="Hold until"
+      className="flex flex-wrap items-center gap-1.5"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const ref = holdRefFrom(until, slug);
+        if (!ref) return onError(HOLD_HELP);
+        onHold(ref);
+        setUntil('');
+      }}
+    >
+      <label htmlFor={id} className="text-meta text-ink-muted">
+        Hold until…
+      </label>
+      <Input
+        id={id}
+        data-testid="turn-hold-until"
+        className="min-w-0 flex-1"
+        value={until}
+        placeholder="2026-12-14 09:00, a PR or CI run link, or phase 7"
+        onChange={(event) => setUntil(event.target.value)}
+      />
+      <Button size="sm" type="submit" data-testid="turn-hold" disabled={busy || !until.trim()}>
+        Hold
+      </Button>
+    </form>
+  );
+}
+
+/** *Hold until…* folded under a ledger decision — a decision a person holds until something lands (N-27). */
+export function HoldFold(props: Parameters<typeof HoldForm>[0]) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="flex flex-col gap-1.5" data-print="hide">
+      <div>
+        <Button
+          variant="ghost"
+          data-testid="turn-hold-fold"
+          aria-expanded={open}
+          onClick={() => setOpen((was) => !was)}
+        >
+          Hold until…
+        </Button>
+      </div>
+      {open && (
+        <HoldForm
+          {...props}
+          onHold={(ref) => {
+            props.onHold(ref);
+            setOpen(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * A ledger item a person snoozed or held (steady-console phase 25, N-27): NOT
+ * YET by their say — its *when* is the card's head — and the one press is
+ * *Take it back now*.
+ */
+export function TakeBackAct({
+  held,
+  busy,
+  onTakeBack,
+  pinned = false,
+}: {
+  held: boolean;
+  busy: boolean;
+  onTakeBack: () => void;
+  pinned?: boolean;
+}) {
+  return (
+    <div data-testid="turn-act" data-type="put-off" className={formBox(pinned, 'gap-2')} data-print="hide">
+      <p className="max-w-(--measure) text-meta text-ink-muted">
+        {held
+          ? 'You held it: it comes back by itself when that happens, with one notification.'
+          : 'You snoozed it: it comes back by itself, with no reminder before then.'}
+      </p>
+      <ActBar pinned={pinned}>
+        <Button
+          variant="primary"
+          data-testid="turn-primary"
+          data-move="take-back"
+          disabled={busy}
+          onClick={onTakeBack}
+        >
+          {MOVE_LABEL.takeBack}
+        </Button>
+      </ActBar>
+    </div>
+  );
+}
+
 export function UndoAct({
   busy,
   onUndo,
@@ -282,6 +397,8 @@ export function ApprovalAct({
   noteLabel = 'A note, if you want to say why. It goes with your answer.',
   noteHint,
   noteRequired = false,
+  noteMultiline = false,
+  noteMax,
   more,
   pinned = false,
   children,
@@ -298,6 +415,13 @@ export function ApprovalAct({
   noteHint?: string | undefined;
   /** Approve needs the note (a raise of money is the amount). */
   noteRequired?: boolean;
+  /**
+   * The note is a brief of paragraphs, kept whole (steady-console phase 26,
+   * #568): a textarea, sent as typed, with a visible count against `noteMax`.
+   */
+  noteMultiline?: boolean;
+  /** The one limit (`GATE_NOTE_MAX`): over it Approve is off and the count says why — a note is never cut. */
+  noteMax?: number | undefined;
   /** The item's other row actions, drawn after Deny — never a second primary. */
   more?: ReactNode;
   /** The act bar holds to the foot of the panel's scroller. */
@@ -306,20 +430,44 @@ export function ApprovalAct({
 }) {
   const id = useId();
   const [note, setNote] = useState('');
-  const said = note.trim() || undefined;
+  // A multi-line note goes as typed — its paragraphs are the person's — and a
+  // one-line note trimmed, as before.
+  const said = note.trim() ? (noteMultiline ? note : note.trim()) : undefined;
+  const chars = noteChars(note);
+  const over = noteMax !== undefined && chars > noteMax;
   return (
     <div data-testid="turn-act" data-type="approve" className={formBox(pinned)} data-print="hide">
       {children}
       {noteLabel && (
         <label htmlFor={id} className="flex max-w-(--measure) flex-col gap-1 text-meta text-ink-muted">
           {noteLabel}
-          <Input
-            id={id}
-            block
-            value={note}
-            disabled={busy}
-            onChange={(event) => setNote(event.target.value)}
-          />
+          {noteMultiline ? (
+            <Textarea
+              id={id}
+              data-testid="turn-note-box"
+              rows={5}
+              block
+              value={note}
+              disabled={busy}
+              aria-invalid={over || undefined}
+              onChange={(event) => setNote(event.target.value)}
+            />
+          ) : (
+            <Input
+              id={id}
+              block
+              value={note}
+              disabled={busy}
+              onChange={(event) => setNote(event.target.value)}
+            />
+          )}
+          {noteMax !== undefined && (
+            <span data-testid="turn-note-count" className={over ? 'text-danger' : 'text-ink-muted'}>
+              {over
+                ? `${chars.toLocaleString()} of ${noteMax.toLocaleString()} characters — ${(chars - noteMax).toLocaleString()} over the limit. Shorten it to approve: a note is never cut.`
+                : `${chars.toLocaleString()} of ${noteMax.toLocaleString()} characters`}
+            </span>
+          )}
           {noteHint && (
             <span data-testid="turn-note-hint" className="text-ink">
               {noteHint}
@@ -333,7 +481,7 @@ export function ApprovalAct({
             variant="primary"
             data-testid="turn-primary"
             data-move="approve"
-            disabled={busy || sending || (noteRequired && !said)}
+            disabled={busy || sending || (noteRequired && !said) || over}
             onClick={() => onApprove(said)}
           >
             {sending ? 'Sending…' : approveLabel}
@@ -393,6 +541,8 @@ export const SNOOZE_OPTIONS = Object.freeze([
 export interface TaskVerbs {
   check: (note?: string) => void;
   snooze: (minutes?: number) => void;
+  /** *Hold until…* a watch ref (steady-console phase 25, N-27). */
+  hold?: (until: string) => void;
   cannot: (reason: string) => void;
   decline: (reason: string) => void;
   ask: (text: string) => Promise<unknown>;
@@ -431,6 +581,7 @@ export function TaskAct({
   opener,
   cannotHere = true,
   pinned = false,
+  slug,
   onError,
 }: {
   redo: boolean;
@@ -448,6 +599,8 @@ export function TaskAct({
   cannotHere?: boolean;
   /** The act bar holds to the foot of the panel's scroller. */
   pinned?: boolean;
+  /** The item's plan — *Hold until…* takes one of its phases. */
+  slug?: string | undefined;
   onError: (words: string) => void;
 }) {
   const id = useId();
@@ -571,6 +724,17 @@ export function TaskAct({
           Hand it back
         </Button>
       </div>
+      {fold === 'snooze' && verbs.hold && (
+        <HoldForm
+          slug={slug}
+          busy={busy.snooze}
+          onHold={(ref) => {
+            verbs.hold?.(ref);
+            setFold(null);
+          }}
+          onError={onError}
+        />
+      )}
       {fold === 'snooze' && (
         <div role="group" aria-label="Snooze for" className="flex flex-wrap items-center gap-1.5">
           <span className="text-meta text-ink-muted">No reminder for</span>

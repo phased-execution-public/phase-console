@@ -22,8 +22,11 @@
  */
 
 import { outlivesRun } from '../../shared/turn-model.js';
+import { pausedWaitOf } from '../../shared/run-lifecycle.js';
+import { isLiveStatus } from '../../shared/status-vocab.js';
 import { runStillLive, supersededBy, supersededReason, type SupersedeFacts } from '../runner/supersede.ts';
 import type { RunState } from '../runner/state.ts';
+import { SESSION_PROMPT_SOURCE } from '../human-steps.ts';
 
 /** One lane of an item: the plan, phase and run it parks under. */
 export type StaleLane = { slug: string; phase: number; runId?: string };
@@ -48,6 +51,8 @@ export type StaleFacts = {
   holdsWork?: SupersedeFacts['holdsWork'];
   /** Is a run's errand on this phase, of this situation, still standing? */
   errandStands: (run: RunState, phase: number, situation: string) => boolean;
+  /** Is this MCP server marked *Not used here* (steady-console phase 27, N-26)? Absent reads no. */
+  mcpNotUsed?: (serverId: string) => boolean;
   /** The pass's clock, and how old an item must be before its cause may read gone (a raise races its errand's write). */
   now: number;
   graceMs: number;
@@ -71,8 +76,14 @@ const lanesOf = (item: StaleItem): StaleLane[] => {
 
 /** One lane's verdict. */
 export function staleLane(item: StaleItem, lane: StaleLane, facts: StaleFacts): LaneVerdict {
+  // A session's prompt stands until that session moves (steady-console phase 29): its
+  // phase done or its run over says nothing of the terminal still asking.
+  if (item.source?.kind === SESSION_PROMPT_SOURCE) return { keep: true };
   const board = facts.board(lane.slug);
   if (board?.[lane.phase] === 'done') return { close: `phase ${lane.phase} is done on the board` };
+  // An MCP sign-in whose server a person marked not used here (steady-console phase 27, N-26).
+  const server = item.kind === 'mcp-login' && item.source?.ref?.startsWith('mcp:') ? item.source.ref.slice(4) : null;
+  if (server && facts.mcpNotUsed?.(server)) return { close: `the MCP server ${server} is marked not used here` };
   if (!lane.runId) return { keep: true };
   const run = facts.run(lane.slug, lane.runId);
   if (!run) return { keep: true };
@@ -90,6 +101,13 @@ export function staleLane(item: StaleItem, lane: StaleLane, facts: StaleFacts): 
   }
   if (run.status === 'finished') return { close: `run ${run.id} finished` };
   if (run.resolved) return { close: `run ${run.id} is resolved — ${run.resolved.reason}` };
+  // An MCP sign-in whose run is neither live nor waiting (steady-console phase 27, #546) — on its
+  // own clock, or parked at the MCP preflight on this very sign-in — past the raise's grace.
+  if (server && facts.now - Date.parse(item.declaredAt) > facts.graceMs
+    && !isLiveStatus(run.status) && !pausedWaitOf(run as never) && run.halt?.kind !== 'mcp-preflight'
+    && !runStillLive(run, { live: facts.live, ...(facts.holdsWork ? { holdsWork: facts.holdsWork } : {}) })) {
+    return { close: `run ${run.id} is no longer live or waiting` };
+  }
   if (item.birth === 'console' && item.source?.kind === 'errand' && item.source.ref
     && facts.now - Date.parse(item.declaredAt) > facts.graceMs
     && !runStillLive(run, { live: facts.live, ...(facts.holdsWork ? { holdsWork: facts.holdsWork } : {}) })

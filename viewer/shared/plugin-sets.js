@@ -43,6 +43,31 @@ export const UNATTENDED_WORDS = Object.freeze(
 export const PLUGIN_EDITIONS = Object.freeze(/** @type {const} */ (['free', 'pro']));
 
 /**
+ * The shape of a skill name (steady-console phase 31, #518): lowercase
+ * kebab-case of at most `SKILL_NAME_MAX` characters — one or more `[a-z0-9]`
+ * segments joined by `-` — optionally prefixed by a plugin name of the same
+ * shape and a colon (`plugin:skill`). A token off this shape is prose, never a
+ * skill, wherever a plan or a handoff names skills: the phase's
+ * `- **Skills:**` bullet (its wrapped lines included), the plan's
+ * `**Skills (every session):**` line, and a handoff's `suggested_skills:`.
+ * `scripts/plugin-sets.env` carries the bash twin (`SKILL_NAME_ERE`,
+ * `SKILL_NAME_MAX`), held equal by `test/plugin-sets.test.ts`.
+ */
+export const SKILL_NAME_MAX = 64;
+const SKILL_SEGMENT = '[a-z0-9]+(?:-[a-z0-9]+)*';
+export const SKILL_NAME_RE = new RegExp(`^(?:${SKILL_SEGMENT}:)?${SKILL_SEGMENT}$`);
+
+/**
+ * @param {string | undefined} word
+ * @returns {boolean} — whether `word` is shaped like a skill name, each
+ * `:`-separated part within `SKILL_NAME_MAX` characters.
+ */
+export function isSkillName(word) {
+  if (typeof word !== 'string' || !SKILL_NAME_RE.test(word)) return false;
+  return word.split(':').every((part) => part.length <= SKILL_NAME_MAX);
+}
+
+/**
  * Why an entry of a phase's set did not load, in `phase.plugins`' `set.missing`.
  *
  * `not-installed`     — neither the seed nor the console's config dir carries its plugin.

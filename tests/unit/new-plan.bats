@@ -98,3 +98,47 @@ setup() {
   run pe_newplan thing-p4-more
   [ "$status" -eq 0 ]
 }
+
+# ── #431 (with #427 and #458): a flag is never a slug ─────────────────────────
+# `new-plan.sh --help` scaffolded docs/plans/--help.md — line 7 read $1 as the
+# slug with no check — and the stray plan read `status: active` to every scan of
+# open plans. -h/--help print the usage; any other leading dash, or a slug that
+# is not kebab-case, is refused before anything is read or written.
+split_run() {  # split_run <cmd…> → $status, $out (stdout), $err (stderr)
+  status=0
+  "$@" >"$BATS_TEST_TMPDIR/split.out" 2>"$BATS_TEST_TMPDIR/split.err" || status=$?
+  out="$(cat "$BATS_TEST_TMPDIR/split.out")"
+  err="$(cat "$BATS_TEST_TMPDIR/split.err")"
+}
+
+@test "new-plan: --help and -h print the usage on stdout, exit 0 and write nothing (#431)" {
+  for flag in --help -h; do
+    split_run pe_newplan "$flag"
+    [ "$status" -eq 0 ]
+    assert_contains "$out" "usage: new-plan.sh <slug>"
+    assert_contains "$out" "^[a-z0-9][a-z0-9-]*\$"
+    [ -z "$err" ]
+  done
+  [ -z "$(ls -A "$DOCS_ROOT/docs/plans")" ]
+}
+
+@test "new-plan: any other leading dash, or a slug that is not kebab-case, exits 2 and writes nothing (#431)" {
+  for arg in -x --status Bad_Slug UPPER 'two words' .hidden; do
+    split_run pe_newplan "$arg"
+    [ "$status" -eq 2 ]
+    assert_contains "$err" "usage: new-plan.sh <slug>"
+    [ -z "$out" ]
+  done
+  [ -z "$(ls -A "$DOCS_ROOT/docs/plans")" ]
+}
+
+@test "new-plan: the slug is checked before anything is read — no docs/ is never the answer to -x (#431)" {
+  export DOCS_ROOT="$BATS_TEST_TMPDIR/nodocs"
+  mkdir -p "$DOCS_ROOT"
+  split_run pe_newplan -x
+  [ "$status" -eq 2 ]
+  refute_contains "$err" "docs/ not found"
+  split_run pe_newplan
+  [ "$status" -eq 2 ]
+  assert_contains "$err" "usage: new-plan.sh <slug>"
+}

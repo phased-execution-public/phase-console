@@ -241,10 +241,22 @@ export const OPERATOR_VERBS = Object.freeze([
     cli: cli(['slug', 'phase'], { '--to': 'to', ...WHY }),
     summary: 'hand a live lane over at its next safe point, to --to <slug>/<N> or the head of the queue',
   }),
+  verb('unkeep', 'act', 'POST /api/lane/unkeep', {
+    method: 'unkeepLane',
+    cli: cli(['slug', 'phase'], WHY),
+    summary: 'let a kept lane go: its siblings board in the tree, and the phase waits on as before',
+  }),
   verb('queue-policy', 'act', 'POST /api/queue/policy', {
     method: 'setSchedulingPolicy',
-    cli: cli([], { '--policy': 'policy', '--slug': 'slug', '--load-factor': 'loadFactor', ...WHY }),
-    summary: "choose the scheduling policy (the console's, or --slug one plan's) and the load guard's factor",
+    cli: cli([], {
+      '--policy': 'policy',
+      '--slug': 'slug',
+      '--load-factor': 'loadFactor',
+      '--capacity-pause': 'capacityPause',
+      ...WHY,
+    }),
+    summary:
+      "choose the scheduling policy (the console's, or --slug one plan's), the load guard's factor and what the supervisor does about load this console did not make",
   }),
   verb('raise-budget', 'act', 'POST /api/run/:slug/raise-budget', {
     method: 'raiseBudget',
@@ -353,6 +365,18 @@ export const OPERATOR_VERBS = Object.freeze([
     method: 'errandTree',
     cli: cli(['slug', 'phase']),
     summary: "a checkout at the pushed run branch for a phase's errand, which no prune takes",
+  }),
+  verb('tree-config', 'act', 'POST /api/run/:slug/tree-config', {
+    actor: 'press',
+    method: 'treeConfig',
+    summary:
+      'remove the git configuration a session planted, or confirm it is yours, and board the phase again',
+  }),
+  verb('tree-lock', 'act', 'POST /api/run/:slug/tree-lock', {
+    actor: 'press',
+    method: 'treeLock',
+    summary:
+      "move aside an orphaned index.lock nothing holds that is older than this console's boot, and board the phase again (#682)",
   }),
   verb('delegate', 'act', 'POST /api/run/:slug/delegate', { actor: 'press', method: 'delegatePhase' }),
   verb('verify-waive', 'act', 'POST /api/run/:slug/verify-waive', {

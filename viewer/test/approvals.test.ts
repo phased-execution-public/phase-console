@@ -13,7 +13,7 @@ import '../e2e/fixture/steady-load.mjs';
 import './signed-in.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, statSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,6 +28,8 @@ process.env.PHASE_CONSOLE_LOG = '';
 // seed, which an operator-config session would then appear to carry.
 delete process.env.CLAUDE_CODE_PLUGIN_SEED_DIR;
 
+// The vetted bash (#509) — after the redirect above, as every server module here is.
+const { vettedBash } = await import('../server/vetted-bash.ts');
 const approvalsModule = await import('../server/runner/approvals.ts');
 const {
   Approvals, buildSettings, writeSettingsFile, loadPolicy, classifyTool, ruleMatches,
@@ -554,13 +556,73 @@ test('the policy file adds to the defaults and can never subtract from them', as
   assert.deepEqual(extras.allow, [], 'nothing widened what a session may do');
 });
 
-test('a malformed rule is dropped rather than written into the policy', async () => {
-  const { addPolicyRules } = await import('../server/runner/approvals.ts');
+test('#559: a malformed rule is refused by name, never written, and nothing else of its edit lands', async () => {
+  const { addPolicyRules, policyExtras, PolicyRuleError, NOT_A_RULE_NOTE } = await import('../server/runner/approvals.ts');
   const file = join(STATE_HOME, 'autopilot-junk.json');
-  const written = addPolicyRules({
-    deny: ['Bash(ok:*)', '', '   ', 'not a rule at all', '../../etc/passwd', 'x'.repeat(300)],
-  }, file);
+  // Dropping these answered 200 with nothing written — a deny the operator
+  // believed in force. Each is named; the good rule beside them waits with them.
+  const junk = ['not a rule at all', '../../etc/passwd', 'x'.repeat(300)];
+  assert.throws(
+    () => addPolicyRules({ deny: ['Bash(ok:*)', '', '   ', ...junk] }, file),
+    (error: unknown) => error instanceof PolicyRuleError
+      && JSON.stringify(error.rules.map((r) => r.raw)) === JSON.stringify(junk)
+      && error.rules.every((r) => r.note === NOT_A_RULE_NOTE)
+      && /3 entries are not a rule the policy syntax accepts/.test(error.message),
+  );
+  assert.deepEqual(policyExtras(file).deny, [], 'nothing of the refused edit was written');
+  // A blank entry names nothing, and is passed over.
+  const written = addPolicyRules({ deny: ['Bash(ok:*)', '', '   '] }, file);
   assert.deepEqual(written.deny, ['Bash(ok:*)']);
+});
+
+test('#559: a rule naming a hyphenated MCP server parses, and a hyphen is read only after mcp__', async () => {
+  const { parseRule, ruleMatches: matches, editPolicy, policyExtras, PolicyRuleError, NOT_A_RULE_NOTE } =
+    await import('../server/runner/approvals.ts');
+  // `mcp__chrome-devtools` returned null and the editor dropped it: the
+  // allow (or the deny) never reached a file, and the answer was 200.
+  for (const rule of ['mcp__chrome-devtools', 'mcp__chrome-devtools__click', 'mcp__a-b_c']) {
+    assert.equal(parseRule(rule)?.support, 'cli-only', rule);
+    assert.equal(parseRule(rule)?.tool, rule, rule);
+  }
+  assert.equal(parseRule('mcp__chrome-devtools__*')?.tool, 'mcp__chrome-devtools__*');
+  // A server's rule covers that server's tools, and nobody else's.
+  assert.equal(matches('mcp__chrome-devtools', 'mcp__chrome-devtools__list_pages', {}), true);
+  assert.equal(matches('mcp__chrome-devtools__*', 'mcp__chrome-devtools__click', {}), true);
+  assert.equal(matches('mcp__chrome-devtools', 'mcp__chrome__list_pages', {}), false);
+  // Never in a built-in tool's name, nor as a server's first character.
+  for (const rule of ['Web-Fetch', 'Bash-x(ls:*)', 'chrome-devtools', 'mcp__-x', 'Bash(', 'foo bar']) {
+    assert.equal(parseRule(rule), null, rule);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'pc-mcp-rule-'));
+  const listed = (list: 'allow' | 'ask' | 'deny', rules: string[]) =>
+    (list === 'allow' ? { allow: rules } : list === 'ask' ? { ask: rules } : { deny: rules });
+  // The editor writes them to the file, in allow and in deny…
+  for (const list of ['allow', 'deny'] as const) {
+    const file = join(dir, `${list}.json`);
+    editPolicy({ add: listed(list, ['mcp__chrome-devtools', 'mcp__obs']), by: 'tester' }, file);
+    assert.deepEqual(policyExtras(file)[list], ['mcp__chrome-devtools', 'mcp__obs'], list);
+    // …and a removal of a string no list holds stays a no-op.
+    const before = readFileSync(file, 'utf8');
+    editPolicy({ remove: listed(list, ['foo bar', 'mcp__never-added']), by: 'tester' }, file);
+    assert.deepEqual(policyExtras(file)[list], ['mcp__chrome-devtools', 'mcp__obs'], `${list}: the removal changed no rule`);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8'))[list], JSON.parse(before)[list]);
+  }
+  // …and refuses an entry that parses to nothing, by name, in every list alike, writing nothing.
+  for (const list of ['allow', 'ask', 'deny'] as const) {
+    const file = join(dir, `junk-${list}.json`);
+    for (const junk of ['Bash(', 'foo bar']) {
+      assert.throws(
+        () => editPolicy({ add: listed(list, ['mcp__a-b_c', junk]), by: 'tester' }, file),
+        (error: unknown) => error instanceof PolicyRuleError
+          && error.rules.length === 1 && error.rules[0].raw === junk && error.rules[0].note === NOT_A_RULE_NOTE
+          && error.message.includes(JSON.stringify(junk)),
+        `${list}: ${junk}`,
+      );
+      assert.equal(existsSync(file), false, `${list}: ${junk} — nothing was written`);
+    }
+  }
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('WebSearch is asked about, like the sibling it was always shown beside', () => {
@@ -675,7 +737,7 @@ test('a rule about a tool the hook never sees is labelled, not pretended about',
 });
 
 test('TRS-12: an empty prefix and a tool the CLI does not provide are inert, and the editor refuses them', async () => {
-  const { parseRule, inertRules, editPolicy, PolicyRuleError, loadPolicyFor, ruleMatches: matches } =
+  const { parseRule, inertRules, editPolicy, PolicyRuleError, loadPolicyFor, policyExtras, ruleMatches: matches } =
     await import('../server/runner/approvals.ts');
   // `Bash(:*)` tests `subject === '' || subject.startsWith(' ')` — no real
   // command satisfies it — and `git(:*)` names a COMMAND where a tool goes.
@@ -708,9 +770,16 @@ test('TRS-12: an empty prefix and a tool the CLI does not provide are inert, and
       && /would never match/.test(error.message),
   );
   assert.ok(!loadPolicyFor(null, globalFile, dir).allow.includes('Bash(:*)'));
-  // …while junk the syntax rejects is still dropped, as the earlier case pins.
-  editPolicy({ add: { deny: ['Bash(git push:*)', 'not a rule ('] }, by: 'tester' }, globalFile);
-  assert.ok(loadPolicyFor(null, globalFile, dir).deny.includes('Bash(git push:*)'));
+  // …and junk the syntax does not read is refused by name too (#559), where it used to be dropped.
+  assert.throws(
+    () => editPolicy({ add: { deny: ['Bash(task deploy:*)', 'not a rule ('] }, by: 'tester' }, globalFile),
+    (error: unknown) => error instanceof PolicyRuleError
+      && error.rules.map((r) => r.raw).join(',') === 'not a rule ('
+      && /not a rule the policy syntax accepts/.test(error.message),
+  );
+  assert.ok(!policyExtras(globalFile).deny.includes('Bash(task deploy:*)'), 'nothing of a refused edit is written');
+  editPolicy({ add: { deny: ['Bash(task deploy:*)'] }, by: 'tester' }, globalFile);
+  assert.ok(policyExtras(globalFile).deny.includes('Bash(task deploy:*)'));
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -2338,20 +2407,31 @@ test('the protected files: a baseline is never writable by a session, a test is 
       assert.match(protectedFileCall(tool, input, { mayDeleteTests }) ?? '', /the console protects/, `${tool} ${JSON.stringify(input)} — never, lifted or not`);
     }
   }
+  // What a directory or a glob reaches is the listing's (steady-console phase
+  // 24, #433): the tracked files `trackedPaths` answered for the call.
+  const tracked = { files: ['viewer/test/foo.test.ts', 'viewer/test/foo.spec.js', 'a.spec.js'], tops: [] };
   const deletions: [string, unknown][] = [
     ['Bash', { command: 'rm viewer/test/foo.test.ts' }],
     ['Bash', { command: 'git rm -q viewer/test/foo.test.ts' }],
     ['Bash', { command: 'git -C viewer rm test/foo.spec.js' }],
     ['Bash', { command: "bash -c 'rm -f src/foo.test.tsx'" }],
     ['Bash', { command: 'cd viewer && rm -rf test/foo.test.ts' }],
-    ['Bash', { command: "find . -name '*.test.ts' -delete" }],
+    ['Bash', { command: "find viewer -name '*.test.ts' -delete" }],
     ['Bash', { command: 'rm -rf viewer/test/' }],
     ['Bash', { command: 'rm *.spec.js' }],
   ];
   for (const [tool, input] of deletions) {
-    assert.match(protectedFileCall(tool, input) ?? '', /deletes the test (?:file|directory) .*May delete tests/, JSON.stringify(input));
-    assert.equal(protectedFileCall(tool, input, { mayDeleteTests: true }), null, `lifted: ${JSON.stringify(input)}`);
+    assert.match(protectedFileCall(tool, input, { tracked }) ?? '', /deletes the test (?:file|directory) .*May delete tests/, JSON.stringify(input));
+    assert.equal(protectedFileCall(tool, input, { mayDeleteTests: true, tracked }), null, `lifted: ${JSON.stringify(input)}`);
   }
+  // The whole tree, a pathspec magic and a selector no listing resolves are
+  // refused before any listing, lifted or not (#433).
+  for (const command of ["find . -name '*.test.ts' -delete", 'rm -rf .', 'git restore --source HEAD~1 :/', "find viewer -path '*x*' -delete"]) {
+    for (const mayDeleteTests of [false, true]) assert.ok(protectedFileCall('Bash', { command }, { mayDeleteTests, tracked }), `${command} (${mayDeleteTests})`);
+  }
+  // A listing that cannot be read is never an answer.
+  assert.match(protectedFileCall('Bash', { command: 'rm -rf viewer/dist' }, { tracked: 'unreadable' }) ?? '', /could not list/);
+  assert.match(protectedFileCall('Bash', { command: 'rm -rf viewer/dist' }) ?? '', /could not list/, 'no listing handed: unreadable');
   const allowed: [string, unknown][] = [
     ['Bash', { command: 'cat viewer/e2e/baseline.json' }],
     ['Bash', { command: 'node --test viewer/test/foo.test.ts' }],
@@ -2362,7 +2442,7 @@ test('the protected files: a baseline is never writable by a session, a test is 
     ['Edit', { file_path: 'viewer/test/foo.test.ts' }],
     ['Read', { file_path: 'viewer/e2e/baseline.json' }],
   ];
-  for (const [tool, input] of allowed) assert.equal(protectedFileCall(tool, input), null, `${tool} ${JSON.stringify(input)}`);
+  for (const [tool, input] of allowed) assert.equal(protectedFileCall(tool, input, { tracked }), null, `${tool} ${JSON.stringify(input)}`);
 });
 
 test('the guard hook and the HTTP hook answer the same deny, and the guard says nothing about the rest', async () => {
@@ -2379,7 +2459,7 @@ test('the guard hook and the HTTP hook answer the same deny, and the guard says 
     });
     const body = (command: string) => ({ session_id: 'sess-g', tool_name: 'Bash', tool_input: { command } });
     const http = await svc.decideToolUse(body('rm viewer/test/foo.test.ts'), 'r-guard') as { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string } };
-    const local = guardAnswer(JSON.stringify(body('rm viewer/test/foo.test.ts')), {}) as typeof http;
+    const local = await guardAnswer(JSON.stringify(body('rm viewer/test/foo.test.ts')), {}) as typeof http;
     assert.equal(http.hookSpecificOutput.permissionDecision, 'deny');
     assert.equal(local.hookSpecificOutput.permissionDecision, 'deny');
     assert.equal(local.hookSpecificOutput.permissionDecisionReason, http.hookSpecificOutput.permissionDecisionReason);
@@ -2389,13 +2469,13 @@ test('the guard hook and the HTTP hook answer the same deny, and the guard says 
     mayDelete = true;
     const lifted = await svc.decideToolUse(body('rm viewer/test/foo.test.ts'), 'r-guard') as { hookSpecificOutput?: { permissionDecision?: string } };
     assert.notEqual(lifted.hookSpecificOutput?.permissionDecision, 'deny');
-    assert.deepEqual(guardAnswer(JSON.stringify(body('rm viewer/test/foo.test.ts')), { PE_MAY_DELETE_TESTS: 'yes' }), {});
+    assert.deepEqual(await guardAnswer(JSON.stringify(body('rm viewer/test/foo.test.ts')), { PE_MAY_DELETE_TESTS: 'yes' }), {});
     // A baseline is not lifted by anything.
-    const baseline = guardAnswer(JSON.stringify({ tool_name: 'Write', tool_input: { file_path: 'viewer/e2e/baseline.json' } }), { PE_MAY_DELETE_TESTS: 'yes' }) as typeof http;
+    const baseline = await guardAnswer(JSON.stringify({ tool_name: 'Write', tool_input: { file_path: 'viewer/e2e/baseline.json' } }), { PE_MAY_DELETE_TESTS: 'yes' }) as typeof http;
     assert.equal(baseline.hookSpecificOutput.permissionDecision, 'deny');
     // Everything else is the HTTP hook's to decide; input it cannot read is a deny.
-    assert.deepEqual(guardAnswer(JSON.stringify(body('git status')), {}), {});
-    assert.equal((guardAnswer('not json', {}) as typeof http).hookSpecificOutput.permissionDecision, 'deny');
+    assert.deepEqual(await guardAnswer(JSON.stringify(body('git status')), {}), {});
+    assert.equal((await guardAnswer('not json', {}) as typeof http).hookSpecificOutput.permissionDecision, 'deny');
   } finally {
     svc.close();
   }
@@ -2430,7 +2510,11 @@ test('Stop: red fast lines hold a session ending its work ONCE, naming the ids; 
     const first = await svc.decideStop({ session_id: 'sess-s', stop_hook_active: false }, 'r-stop') as { decision?: string; reason?: string };
     assert.equal(first.decision, 'block');
     assert.match(first.reason ?? '', /`npm test` — failing: test\/a\.test\.ts, b is red/);
-    assert.match(first.reason ?? '', /phase-outcome\.sh demo 2 partial/);
+    // steady-console phase 17 (#686): the hold never says "declare partial" —
+    // a partial resumed onto the same red looped; fast-gate-inherited.test.ts
+    // holds the words for a line the baseline has not recorded yet.
+    assert.match(first.reason ?? '', /Fix them and finish the closeout\. This hold comes once/);
+    assert.doesNotMatch(first.reason ?? '', /partial/);
     // Not twice for the same session.
     assert.deepEqual(await svc.decideStop({ session_id: 'sess-s', stop_hook_active: false }, 'r-stop'), {});
     assert.equal(gateCalls, 1, 'the gate runs once per session');
@@ -2738,7 +2822,7 @@ test('B2: under defer the needs-human call is DEFERRED, the item is raised from 
     const { spawnSync } = await import('node:child_process');
     const { SKILL_DIR } = await import('../server/config.ts');
     rmSync(b.file, { force: true });
-    const ran = spawnSync('/bin/bash', ['-c', again.hookSpecificOutput.updatedInput.command], {
+    const ran = spawnSync(vettedBash(), ['-c', again.hookSpecificOutput.updatedInput.command], {
       cwd: b.dir, encoding: 'utf8', env: { ...process.env, PE_SCRIPTS: join(SKILL_DIR, 'scripts'), PE_OUTCOME_FILE: b.file },
     });
     assert.equal(ran.status, 0);

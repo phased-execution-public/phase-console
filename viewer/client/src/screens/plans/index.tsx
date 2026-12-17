@@ -34,7 +34,7 @@ import type { PlanSummaryFull } from '@/data/api';
 import { useAccounts } from '@/data/accounts';
 import { useConsoleState, usePrefsWrite } from '@/data/console';
 import { useAttentionInbox } from '@/data/inbox';
-import { usePlans } from '@/data/plans';
+import { usePlans, usePlanVisibility } from '@/data/plans';
 import { useRunList } from '@/data/runs';
 import { usePrefs } from '@/lib/prefs';
 import { plural } from '@/lib/format';
@@ -55,6 +55,7 @@ import {
   layoutOf,
   repoOptions,
   rowTotals,
+  splitHidden,
   statusOptions,
   toRows,
   workSentence,
@@ -65,14 +66,16 @@ import {
 } from './model';
 import { NewPlanMenu } from './new-plan';
 import { ConcernLines, NextUpLinks } from './row';
-import { PlansToolbar } from './toolbar';
+import { HiddenPlansNote, PlansToolbar } from './toolbar';
 
 /** The per-visit filters — a repository, a status, the words. */
 type Local = Pick<Filters, 'query' | 'repo' | 'status'>;
 const NO_LOCAL: Local = { query: '', repo: '', status: '' };
 
 export default function PlansLibrary(_props: { route: Route }) {
-  const plansQuery = usePlans();
+  // Every plan, the ones this console hides too, each marked `hidden: true`: the toolbar's *N hidden*.
+  const plansQuery = usePlans(true, true);
+  const { mutate: setVisibility } = usePlanVisibility();
   const { data: state } = useConsoleState();
   const [prefs, setPrefs] = usePrefs();
   const { mutate: writePrefs } = usePrefsWrite();
@@ -86,7 +89,13 @@ export default function PlansLibrary(_props: { route: Route }) {
   // Who pays for each plan's newest run, named as the account names itself.
   const { data: accounts } = useAccounts();
 
-  const summaries = useMemo(() => (plansQuery.data ?? []) as unknown as PlanSummaryFull[], [plansQuery.data]);
+  const split = useMemo(
+    () => splitHidden((plansQuery.data ?? []) as unknown as PlanSummaryFull[]),
+    [plansQuery.data],
+  );
+  const summaries = split.shown;
+  const hiddenPlans = split.hidden;
+  const onUnhide = useCallback((slug: string) => setVisibility({ slug, hidden: false }), [setVisibility]);
   const all = useMemo(
     () => toRows(summaries, runs ?? [], Date.now(), inbox?.items ?? [], accounts?.accounts),
     [summaries, runs, inbox, accounts],
@@ -174,7 +183,15 @@ export default function PlansLibrary(_props: { route: Route }) {
   if (!all.length) {
     return (
       <Page title="Plans" actions={actions} data-testid="plans-library">
-        <Empty title="No plans in this source yet. A plan is a markdown file under docs/plans/ with a phase table." />
+        {hiddenPlans.length > 0 ? (
+          // Every plan is hidden here: the one way back is the list of them.
+          <Empty
+            title="Every plan in this source is hidden from this console."
+            action={<HiddenPlansNote plans={hiddenPlans} onUnhide={onUnhide} />}
+          />
+        ) : (
+          <Empty title="No plans in this source yet. A plan is a markdown file under docs/plans/ with a phase table." />
+        )}
       </Page>
     );
   }
@@ -222,6 +239,8 @@ export default function PlansLibrary(_props: { route: Route }) {
         repos={repos}
         statuses={statuses}
         hiddenBy={hiddenBy}
+        hiddenPlans={hiddenPlans}
+        onUnhide={onUnhide}
         shown={estate.list.length}
         onClear={clear}
       />

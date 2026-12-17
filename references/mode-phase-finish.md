@@ -125,6 +125,14 @@ Check `scripts/phase-graph.sh <slug> --qa-mode`:
   declaration into the console's inbox, `runs/<instance>/<slug>/outcomes/phase-NN-<stamp>.json`; a
   running Phase Console with `--allow-run` parks the phase and resumes THAT session at the window.
   Plans avoid the park by splitting build ∥ verify-later behind a Gate-check (`references/plan-format.md`).
+- **A long job of the session's own** (a full suite, a build, a soak): start it with `bash
+  scripts/phase-job.sh run --heavy --sentinel <file> -- <command>` — THE way a session starts one. It
+  returns at once, printing the job id, the wrapper's pid, the sentinel and the log; a detached wrapper
+  takes a seat in the machine's heavy-job budget (waiting for one, a waiting line on the Queue page),
+  runs the command, releases the seat and writes its exit code to `<file>` last. Then declare `bash
+  scripts/phase-outcome.sh <slug> <N> waiting-external --watch cmd:"test -f <file>" …` and stop; read
+  the code in the sentinel when you resume. Never a bare `&` or `nohup`: it holds no seat, and the
+  console counts nothing it cannot see. `--sentinel` names a file that does not exist yet.
 - **Out of budget or context, work still left**: (1) commit what is done; (2) write the handoff
   `in-progress` with **Outstanding** naming exactly what remains; (3) declare `bash
   scripts/phase-outcome.sh <slug> <N> partial --reason <budget|context|other>`; (4) stop. The supervisor

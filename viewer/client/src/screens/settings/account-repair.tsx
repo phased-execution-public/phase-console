@@ -26,21 +26,50 @@ import { failureWords } from './setting';
 /** The command that signs the machine login in again, as a person types it. */
 export const MACHINE_LOGIN_COMMAND = 'claude auth login';
 
-/** Does this account's diagnosis call for a repair: not signed in, expired, signed out, or a meter that cannot read it? */
+/**
+ * Does this account's diagnosis call for a repair: not signed in, expired,
+ * signed out, about to end with nothing to renew it, or a meter that cannot
+ * read it? Judged on the login's OWN word — `authState` reads `unusable` over
+ * it while the breaker holds the account, and a login in its last days is
+ * offered its sign-in either way. `expiring` is offered early on purpose: the
+ * days before the end are the only ones a person can use.
+ */
 export function needsRepair(account: AccountView): boolean {
+  const login = account.loginState ?? account.authState;
   return (
     (account.kind === 'profile' && account.signedIn === false) ||
-    account.authState === 'expired' ||
-    account.authState === 'signed-out' ||
+    login === 'expired' ||
+    login === 'signed-out' ||
+    login === 'expiring' ||
     Boolean(account.usage?.unsupported) ||
-    account.meter === 'broken'
+    (account.meter === 'broken' && !heldPastSignIn(account))
+  );
+}
+
+/**
+ * Is the account set aside for a refusal a new sign-in does not mend (#541)?
+ * A meter reads `broken` under the breaker's `unusable` too, and "Sign in
+ * again" beside a login that works sent its reader round a loop: the refusal
+ * was about a policy, a bill or the network path, and its remedies are the
+ * check and the clearance under Entitlement. An `auth` refusal IS mended by a
+ * new login or token, and a refusal of no recorded class keeps the offer.
+ */
+export function heldPastSignIn(account: AccountView): boolean {
+  const cls = account.entitlement?.class;
+  return (
+    account.authState === 'unusable' && (cls === 'org-policy' || cls === 'billing' || cls === 'certificate')
   );
 }
 
 /** What a started sign-in did, said — and where it went. */
 export function loginStarted(started: AccountLoginStart): void {
   if (started.mode === 'embedded' && started.terminal) {
-    toast('Sign in inside the terminal that just opened.', 'info');
+    toast(
+      started.reused
+        ? 'Back to the sign-in that was already open.'
+        : 'Sign in inside the terminal that just opened.',
+      'info',
+    );
     navigate(sessionsHref(started.terminal.sessionId));
   } else if (started.mode === 'external') {
     toast('A terminal opened — finish claude auth login there, then refresh.', 'info');
@@ -49,17 +78,17 @@ export function loginStarted(started: AccountLoginStart): void {
   }
 }
 
-export function AccountRepair({ account, allowed }: { account: AccountView; allowed: boolean }) {
+/**
+ * One sign-in, wherever it is pressed — the strip's door and the Login fold
+ * (steady-console phase 28): the server may warn first (a machine login a run
+ * pays on, #131), ask for a new token instead, or open the sign-in.
+ */
+export function useSignIn(account: AccountView, onReplaceToken: () => void) {
   const cache = useAccountsCache();
-  const [replacing, setReplacing] = useState(false);
-  const [token, setToken] = useState('');
   const [warning, setWarning] = useState<string | null>(null);
-  const [busy, setBusy] = useState<'sign-in' | 'replace' | null>(null);
-  const needsFlag = allowed ? undefined : 'Start the console with --allow-accounts to repair an account.';
-  const name = account.name ?? account.email ?? account.id;
-
+  const [busy, setBusy] = useState(false);
   const signIn = async (confirm?: string) => {
-    setBusy('sign-in');
+    setBusy(true);
     try {
       const started = await api.accountLogin({ accountId: account.id, ...(confirm ? { confirm } : {}) });
       if (started.mode === 'warn') {
@@ -67,7 +96,7 @@ export function AccountRepair({ account, allowed }: { account: AccountView; allo
         return;
       }
       if (started.mode === 'replace-token') {
-        setReplacing(true);
+        onReplaceToken();
         return;
       }
       void cache.reread();
@@ -75,7 +104,46 @@ export function AccountRepair({ account, allowed }: { account: AccountView; allo
     } catch (error) {
       toast(failureWords(error), 'error');
     } finally {
+      setBusy(false);
+    }
+  };
+  const dialog = (
+    <ConfirmDialog
+      open={warning !== null}
+      onOpenChange={(open) => (open ? null : setWarning(null))}
+      title="Sign the machine login in again?"
+      description={warning ?? ''}
+      confirmLabel="Sign in again"
+      cancelLabel="Leave it signed in"
+      destructive
+      onConfirm={() => {
+        setWarning(null);
+        void signIn(RELOGIN_CONFIRM);
+      }}
+    />
+  );
+  return { signIn, busy, dialog };
+}
+
+export function AccountRepair({ account, allowed }: { account: AccountView; allowed: boolean }) {
+  const cache = useAccountsCache();
+  const [replacing, setReplacing] = useState(false);
+  const [token, setToken] = useState('');
+  const [busy, setBusy] = useState<'replace' | 'cancel' | null>(null);
+  const login = useSignIn(account, () => setReplacing(true));
+  const needsFlag = allowed ? undefined : 'Start the console with --allow-accounts to repair an account.';
+  const name = account.name ?? account.email ?? account.id;
+
+  const cancelSignIn = async (sessionId: string) => {
+    setBusy('cancel');
+    try {
+      await api.terminalClose(sessionId);
+      toast('Sign-in closed. Whatever it finished is read back.', 'info');
+    } catch (error) {
+      toast(failureWords(error), 'error');
+    } finally {
       setBusy(null);
+      void cache.reread();
     }
   };
 
@@ -133,16 +201,38 @@ export function AccountRepair({ account, allowed }: { account: AccountView; allo
     );
   }
 
+  // A sign-in already open is the one to finish (#543): the row leads back to
+  // it and can end it, and offers no button that would start a second.
+  const open = account.signingIn;
+  if (open) {
+    return (
+      <>
+        <Button size="sm" variant="ghost" onClick={() => navigate(sessionsHref(open.sessionId))}>
+          Continue sign-in
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={!allowed || busy !== null}
+          {...(needsFlag ? { title: needsFlag } : {})}
+          onClick={() => void cancelSignIn(open.sessionId)}
+        >
+          {busy === 'cancel' ? 'Closing…' : 'Cancel sign-in'}
+        </Button>
+      </>
+    );
+  }
+
   return (
     <>
       <Button
         size="sm"
         variant="ghost"
-        disabled={!allowed || busy !== null}
+        disabled={!allowed || busy !== null || login.busy}
         {...(needsFlag ? { title: needsFlag } : {})}
-        onClick={() => void signIn()}
+        onClick={() => void login.signIn()}
       >
-        {busy === 'sign-in'
+        {login.busy
           ? 'Opening…'
           : account.kind === 'profile' && account.signedIn === false
             ? 'Sign in'
@@ -159,19 +249,7 @@ export function AccountRepair({ account, allowed }: { account: AccountView; allo
           Copy the command
         </Button>
       )}
-      <ConfirmDialog
-        open={warning !== null}
-        onOpenChange={(open) => (open ? null : setWarning(null))}
-        title="Sign the machine login in again?"
-        description={warning ?? ''}
-        confirmLabel="Sign in again"
-        cancelLabel="Leave it signed in"
-        destructive
-        onConfirm={() => {
-          setWarning(null);
-          void signIn(RELOGIN_CONFIRM);
-        }}
-      />
+      {login.dialog}
     </>
   );
 }

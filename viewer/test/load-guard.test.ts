@@ -48,7 +48,7 @@ test('LP-6: the guard is on by default at 1.5 × cores; 0 switches it off; anyth
   assert.equal(loadGuardFactor({ loadGuardFactor: 0 }), null, 'zero is off, like the start ceiling\'s limits');
   assert.equal(loadGuardFactor({ loadGuardFactor: 'lots' }), 1.5);
   assert.deepEqual(loadReading({ avg5: 44.4, cores: 14, factor: 1.5 }), {
-    avg5: 44.4, cores: 14, factor: 1.5, threshold: 42, busy: null, busyLimit: 0.85, holding: true, cause: 'ceiling',
+    avg5: 44.4, cores: 14, factor: 1.5, threshold: 42, busy: null, busyLimit: 0.85, own: null, ownShare: null, foreign: false, holding: true, cause: 'ceiling',
   });
   assert.equal(loadReading({ avg5: 42, cores: 14, factor: 1.5 }).holding, false, 'AT the ceiling is not over it');
   assert.equal(loadReading({ avg5: 22.4, cores: 14, factor: 1.5, busy: 0.3 }).holding, false, 'the old threshold, with the CPU idle: admits (#243)');
@@ -156,5 +156,54 @@ test('LP-6: the console reads this machine\'s load against its cores, shows it o
   } finally {
     svc.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('LP-8 (N-11): with the CPU at 97 % and this console\'s own trees at 12 % the guard does not hold — a person\'s e2e run is not its load; at 90 % it holds; ps failing holds as today', async () => {
+  const { OwnLoadSampler } = await import('../server/load-reading.ts');
+  const { setCpuTableReader } = await import('../server/pid.ts');
+  const { loadReason } = await import('../shared/orchestration-model.js');
+  const me = process.pid;
+  // 10 cores. This console: 120 % of one core (12 % of the machine) beside an e2e run of 850 %.
+  let table: { pid: number; ppid: number; pgid: number; pcpu: number }[] | null = [
+    { pid: me, ppid: 1, pgid: me, pcpu: 20 },
+    { pid: 7001, ppid: me, pgid: me, pcpu: 100 },
+    { pid: 8000, ppid: 1, pgid: 8000, pcpu: 0 },
+    { pid: 8001, ppid: 8000, pgid: 8000, pcpu: 850 },
+  ];
+  const told: string[] = [];
+  const previous = setCpuTableReader(() => table);
+  const sampler = new OwnLoadSampler({ roots: () => ({ pids: [], groups: [] }), cores: () => 10, intervalMs: 3_600_000, onUnread: (why) => told.push(why) });
+  const sample = () => ({ avg5: 20, cores: 10, factor: 1.5 as number | null, busy: 0.97, own: sampler.own() });
+  const scheduler = new Scheduler({ max: 4, load: sample });
+  try {
+    await sampler.sample();
+    const reading = loadReading(sample());
+    assert.equal(reading.holding, false, 'the machine is over its line, the console is not the cause');
+    assert.equal(reading.foreign, true);
+    assert.match(loadReason(reading), /CPU 97 %.*this console's own trees 12 %/, 'both figures in the sentence');
+    const live = await scheduler.admit({ slug: 'alpha', phase: 1, runId: 'aaaa', scope: ['app'] });
+    assert.equal(live.slug, 'alpha', 'a lane boards at once under a foreign load');
+
+    table = [{ pid: me, ppid: 1, pgid: me, pcpu: 20 }, { pid: 7001, ppid: me, pgid: me, pcpu: 880 }];
+    await sampler.sample();
+    const mine = loadReading(sample());
+    assert.deepEqual([mine.holding, mine.cause, mine.foreign], [true, 'cpu', false], 'its own trees at 90 %: held on cpu');
+    const fresh = scheduler.admit({ slug: 'beta', phase: 2, runId: 'bbbb', scope: ['docs'] });
+    for (let i = 0; i < 5; i++) await tick();
+    assert.equal(scheduler.snapshot().entries[0]?.waitingOn[0]?.slug, LOAD_HOLDER, 'a new admission waits');
+    void fresh;
+
+    table = null;
+    await sampler.sample();
+    const unread = loadReading(sample());
+    assert.deepEqual([unread.holding, unread.cause, unread.own], [true, 'cpu', null], 'ps failing: the machine-wide rule, as today');
+    assert.deepEqual(told, ['ps could not answer'], 'load.own-unread, once');
+    await sampler.sample();
+    assert.equal(told.length, 1, 'and not again within the minute');
+  } finally {
+    sampler.stop();
+    scheduler.close();
+    setCpuTableReader(previous);
   }
 });

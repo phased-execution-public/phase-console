@@ -29,7 +29,7 @@ import {
 } from '../../shared/turn-model.js';
 import { recommendedOption } from '../../shared/relay-model.js';
 import { parseInboxItemId } from '../../shared/attention-model.js';
-import { cardWordsOf, ledgerTurn, type CardWords, type TurnView } from './fold.ts';
+import { cardWordsOf, ledgerTurn, rowState, type CardWords, type TurnView } from './fold.ts';
 import type { InboxAction, InboxItem } from '../inbox.ts';
 import { requestView, type AuthorityRequest, type AuthorityRequestView } from '../owner/requests.ts';
 import type { HandledRow } from './handled.ts';
@@ -474,12 +474,17 @@ export function turnView(
     if (held) {
       held.rows.push(row.id);
       // The step's own row leads: its verbs are the item's — and none of the
-      // other row's options, approval or ASK words ride along.
-      if (row.kind === 'human-step') {
+      // other row's options, approval or ASK words ride along. A gate's row
+      // leads over the errand a run parked on that gate raised (steady-console
+      // phase 25, N-27): one gate is one item, approved through the gate.
+      const gateLeads = row.kind === 'gate' && !held.rows[0]?.startsWith('human-step:');
+      if (row.kind === 'human-step' || gateLeads) {
         delete held.options;
         delete held.approval;
         delete held.ask;
-        Object.assign(held, leadOf(row, turn), { rows: held.rows });
+        // The gate's row is the item's first row too: what reads `rows[0]` reads the gate.
+        const rows = gateLeads ? [row.id, ...held.rows.filter((id) => id !== row.id)] : held.rows;
+        Object.assign(held, leadOf(row, turn), { rows });
       }
       continue;
     }
@@ -646,11 +651,14 @@ function withCardWords(item: Draft, step: HumanStep | undefined, edition: 'free'
   return {
     ...item,
     ...cardWordsOf(item, {
-      state: step?.state ?? null,
+      state: step?.state ?? rowState(item.humanStep),
       birth: step?.birth ?? null,
       waiters: step?.waiters ?? null,
       phase: step?.phase ?? item.phase ?? null,
       dueWhen: step?.dueWhen ?? item.humanStep?.dueWhen ?? null,
+      // A person's snooze and hold (steady-console phase 25, #561 and N-27).
+      snoozeUntil: step?.snoozeUntil ?? null,
+      heldUntil: step?.heldUntil ?? null,
       verdict: step?.verdict?.state ?? null,
       hasOptions: Boolean(item.step?.options?.length ?? step?.options?.length) || Boolean(item.options?.length),
       hasApproval: Boolean(item.approval),

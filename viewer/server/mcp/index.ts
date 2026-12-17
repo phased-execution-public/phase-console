@@ -50,6 +50,8 @@ export type McpServerView = {
   /** stdio only, as a display string — `npx -y @playwright/mcp@latest`. */
   command?: string;
   enabled: boolean;
+  /** A person marked it *Not used here* (steady-console phase 27, N-26): it raises no sign-in item. */
+  notUsed?: { at: string; by: string };
   /** How this server authenticates, and whether it currently can. */
   auth: {
     kind: 'none' | 'oauth' | 'header' | 'env';
@@ -115,6 +117,12 @@ export type McpOptions = {
   /** Injected in tests so no suite ever spawns a real CLI. */
   probeFn?: typeof probeMcp;
   /**
+   * The machine's load against the load guard's factor (`Service.loadSample`):
+   * a probe waits while `avg5 / cores` is above `factor` — the machine has one
+   * idea of "too busy" (steady-console phase 7, N-62). Absent: never busy.
+   */
+  load?: () => { avg5: number; cores: number; factor: number | null };
+  /**
    * The instance's start ceiling (`start-ceiling.ts`): the probe is one of
    * the fourteen automatic `claude` starts, so it asks before it spawns and
    * charges after. Absent (a harness): no ceiling.
@@ -135,11 +143,17 @@ export type McpOptions = {
 export const HEALTH_TTL_MS = 5 * 60_000;
 
 /**
- * The health clock's longest wait while nobody reads its answers (#73): the
- * five-minute cadence doubles per unread probe up to this, and a single read —
- * a browser, a Refresh, a boarding — puts it back to `HEALTH_TTL_MS`.
+ * The health clock's pace (steady-console phase 7, N-62, #640): the clock
+ * ticks hourly and probes only when the last probe is an hour old. A probe is
+ * a full `claude` and every registered server, and at five minutes it was
+ * 1,635 starts on one console, each up to 183 s under load. Between probes the
+ * answer is renewed where it is needed: when the MCP page opens on an answer
+ * older than `HEALTH_TTL_MS`, and before a boarding that names a stale server.
  */
-export const HEALTH_IDLE_MAX_MS = 60 * 60_000;
+export const HEALTH_CLOCK_MS = 60 * 60_000;
+
+/** A timer fires a few ms early or late; an hour-old probe is due when it is within this of the hour. */
+const HEALTH_CLOCK_SLACK_MS = 5_000;
 
 export class Mcp {
   private readonly store = new McpStore();
@@ -156,10 +170,6 @@ export class Mcp {
   private inFlight: Promise<{ probed: boolean }> | null = null;
   /** What the last probe answered about ITSELF — for a preflight reading a cache the probe could not fill. */
   private lastProbe: { at: number; error?: string } | null = null;
-  /** When a reader last asked for the health answer (`consumed`). */
-  private consumedAt = Number.NEGATIVE_INFINITY;
-  /** Probes in a row the clock ran with the previous answer unread — the back-off's exponent. */
-  private idleProbes = 0;
 
   constructor(opts: McpOptions = {}) {
     this.opts = opts;
@@ -404,6 +414,20 @@ export class Mcp {
     return ok;
   }
 
+  /** Is the server marked *Not used here* (steady-console phase 27, N-26)? */
+  isNotUsed(id: string): boolean {
+    return Boolean(this.store.get(id)?.notUsed);
+  }
+
+  /** Set or clear *Not used here* (N-26) — a person's press, journalled; false for an unknown id. */
+  markNotUsed(id: string, on: boolean, by: string): boolean {
+    const meta = this.store.update(id, { notUsed: on ? { at: new Date().toISOString(), by } : undefined });
+    if (!meta) return false;
+    this.changed();
+    log.info('mcp.not-used', { server: id, on, by });
+    return true;
+  }
+
   async remove(id: string): Promise<boolean> {
     const gone = this.store.remove(id);
     if (!gone) return false;
@@ -430,7 +454,7 @@ export class Mcp {
    * Single-flight: concurrent callers share one probe. A caller that needs the
    * truth right now (the operator pressed Refresh) passes `force`.
    */
-  async refresh(opts: { force?: boolean; cwd?: string; door?: StartDoor } = {}): Promise<{ probed: boolean }> {
+  async refresh(opts: { force?: boolean; cwd?: string; door?: StartDoor; via?: 'timer' | 'event' } = {}): Promise<{ probed: boolean }> {
     // A probe already in flight is shared, and it is the OTHER caller's start:
     // this one waits for the answer and spawned nothing.
     if (this.inFlight) return this.inFlight.then(() => ({ probed: false }));
@@ -438,41 +462,35 @@ export class Mcp {
     if (!ids.length) return { probed: false };
     if (!opts.force && ids.every((id) => this.fresh(id))) return { probed: false };
     const door = opts.door ?? 'mcp-health-probe';
+    const via = opts.via ?? (door === 'mcp-health-probe' ? 'timer' : 'event');
     if (door === 'mcp-health-probe' && !opts.force) {
-      if (!this.idleDue()) return { probed: false };
-      // The answer this probe replaces went unread: the next one waits longer.
-      if (this.unread()) this.idleProbes += 1;
+      // The clock's own question (via timer): is the last probe an hour old?
+      // A page open (via event) was already told by `fresh` above that the
+      // answer is older than the TTL.
+      if (via === 'timer' && this.lastProbe && this.now() - this.lastProbe.at < HEALTH_CLOCK_MS - HEALTH_CLOCK_SLACK_MS) {
+        return { probed: false };
+      }
+      if (this.busy(door, via)) return { probed: false };
     }
 
-    this.inFlight = this.runProbe(ids, opts.cwd, door).finally(() => { this.inFlight = null; });
+    this.inFlight = this.runProbe(ids, opts.cwd, door, via).finally(() => { this.inFlight = null; });
     return this.inFlight;
   }
 
   /**
-   * Somebody READ the health answer — a browser asking for the MCP list, an
-   * operator's Refresh, a boarding preflight. The clock's pace follows it.
+   * Is the machine too busy for a probe? The load guard's own factor, so the
+   * console has one idea of "too busy"; the skip is journalled, and a clock
+   * tick skipped here is not a probe made, so the next tick asks again.
    */
-  consumed(): void {
-    this.consumedAt = this.now();
-    this.idleProbes = 0;
-  }
-
-  /**
-   * The health clock's own question: is a probe due? Every `HEALTH_TTL_MS`
-   * while somebody reads the answers; while nobody has read the last one, the
-   * wait doubles with each unread probe, up to `HEALTH_IDLE_MAX_MS` (#73). The
-   * clock used to spawn a `claude` every five minutes for a week with nothing
-   * reading it — 1,689 of them, each charged to the start ceiling.
-   */
-  private idleDue(): boolean {
-    if (!this.lastProbe || !this.unread()) return true;
-    const wait = Math.min(HEALTH_TTL_MS * 2 ** this.idleProbes, HEALTH_IDLE_MAX_MS);
-    return this.now() - this.lastProbe.at >= wait;
-  }
-
-  /** Nobody has read the last answer since it was written. */
-  private unread(): boolean {
-    return this.lastProbe != null && this.consumedAt <= this.lastProbe.at;
+  private busy(door: StartDoor, via: 'timer' | 'event'): boolean {
+    const sample = this.opts.load?.();
+    if (!sample || sample.factor == null) return false;
+    const perCore = sample.avg5 / Math.max(1, sample.cores);
+    if (perCore <= sample.factor) return false;
+    log.info('mcp.probe.skipped', {
+      reason: 'load', load: Math.round(sample.avg5 * 100) / 100, cores: sample.cores, factor: sample.factor, door, via,
+    });
+    return true;
   }
 
   /**
@@ -503,9 +521,6 @@ export class Mcp {
     if (!servers.length) {
       return { ok: settled, rows: [], blocking: [], unknown, disabled, unconfigured, probes: 0 };
     }
-    // A boarding is a reader of the health answer — the clock keeps its pace.
-    this.consumed();
-
     // The clock's cache, its TTL and its single flight — not a probe of this
     // preflight's own (SLF-3). `preflight` used to call `this.probe` bare, so
     // a phase naming a resolvable server started a full server tree at every
@@ -572,14 +587,14 @@ export class Mcp {
     return Boolean(held && this.now() - held.at < HEALTH_TTL_MS);
   }
 
-  private async runProbe(ids: string[], cwd: string | undefined, door: StartDoor): Promise<{ probed: boolean }> {
+  private async runProbe(ids: string[], cwd: string | undefined, door: StartDoor, via: 'timer' | 'event'): Promise<{ probed: boolean }> {
     const { servers } = this.resolve(ids);
     if (!servers.length) return { probed: false };
     // One of the fourteen automatic starts: it names its door, asks the
     // ceiling, and its cadence is on the record (SLF-2 ii) — `session.start`
     // before, `mcp.probe.ran` with the milliseconds after.
     const actor = doorActor(door, {
-      by: 'console', via: door === 'mcp-health-probe' ? 'timer' : 'event', origin: 'mcp',
+      by: 'console', via, origin: 'mcp',
       trigger: servers.map((meta) => meta.id).join(','), guard: 'fresh,!inFlight', counter: `HEALTH_TTL_MS:${HEALTH_TTL_MS}`,
     });
     const verdict = this.opts.ceiling?.admit(actor) ?? { ok: true };
@@ -590,21 +605,33 @@ export class Mcp {
     this.opts.ceiling?.charge(actor);
     // Its own event (control-tower phase 100, #73): a probe is not a session start.
     log.info('mcp.probe.start', { ...actor, servers: servers.length });
+    // The age the hourly clock counts from is the REQUEST's, not the answer's:
+    // a probe that takes a minute must not push the next one to the 61st.
+    const requestedAt = this.now();
     const doc = await buildMcpConfig(servers, this.creds);
     const started = this.now();
     const probe = await this.probe(doc, cwd ? { cwd } : {});
     log.info('mcp.probe.ran', {
-      door, ms: Math.max(0, this.now() - started), servers: servers.length,
+      door, via, ms: Math.max(0, this.now() - started), servers: servers.length,
       ...(probe.probeError ? { error: probe.probeError } : {}),
     });
-    this.lastProbe = { at: this.now(), ...(probe.probeError ? { error: probe.probeError } : {}) };
+    this.lastProbe = { at: requestedAt, ...(probe.probeError ? { error: probe.probeError } : {}) };
     if (probe.probeError) {
       log.warn('mcp.probe.failed', { error: probe.probeError });
       return { probed: true };   // keep the last known answer, with its age
     }
+    const before = this.signature();
     await this.absorb(probe);
-    this.changed();
+    // Only a different answer is news (steady-console phase 7, N-62): a probe
+    // that found every server as it was moves no `mcp` event and no inbox.
+    if (this.signature() !== before) this.changed();
     return { probed: true };
+  }
+
+  /** Every server's status and tool list — what a probe can change that anybody sees. */
+  private signature(): string {
+    return JSON.stringify([...this.health].sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([id, held]) => [id, held.row.status, [...held.row.tools].sort()]));
   }
 
   /** Fold a probe into the cache, raising the two alarms it can raise. */
@@ -665,6 +692,7 @@ export class Mcp {
       ...(meta.url ? { url: meta.url } : {}),
       ...(meta.command ? { command: [meta.command, ...(meta.args ?? [])].join(' ') } : {}),
       enabled: this.store.isEnabled(meta.id),
+      ...(meta.notUsed ? { notUsed: meta.notUsed } : {}),
       auth: { kind: authKind(meta), secrets },
       status: held?.row.status ?? 'unknown',
       ...(held ? { checkedAt: new Date(held.at).toISOString() } : {}),

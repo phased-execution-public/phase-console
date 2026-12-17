@@ -17,6 +17,7 @@ import '../e2e/fixture/steady-load.mjs';
 import './signed-in.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -231,6 +232,8 @@ function serviceForStop(over: {
   phases?: Record<string, { phase: number; sessionId?: string; startedAt?: string }>;
   /** The phase's QA regime, as `qaMode`/`qaVerdict` answer it; absent = off. */
   qa?: { mode: string; verdict?: string; throws?: boolean };
+  /** The runner's handoff lint (steady-console phase 4, #496); absent = a runner without one. */
+  handoffLint?: () => Promise<string[] | null>;
 } = {}): InstanceType<typeof Service> {
   const service = new Service(flags as never);
   const state = {
@@ -244,6 +247,7 @@ function serviceForStop(over: {
     // The usage poller's clock asks every runner this too — see `serviceOn`.
     // It landed inside these Stop tests in a full gate run (control-tower phase 9).
     isSpending: () => false,
+    ...(over.handoffLint ? { stopHandoffLint: over.handoffLint } : {}),
   });
   (service as unknown as { root: unknown }).root = { ok: true, path: '/tmp/nowhere' };
   // The board, as the one reader answers it (`board(slug)` — `boardStates` was
@@ -268,6 +272,22 @@ test('Stop: a phase whose board reads done may end its turn', async () => {
   const service = serviceForStop({ boardState: 'done' });
   const decision = await service.decideStop({ session_id: 'sess-stop' }, 'r1');
   assert.deepEqual(decision, {});
+});
+
+test('Stop: a done board whose own handoff fails the handoff lint is held ONCE, and a lint that throws lets it go (#496)', async () => {
+  let asked = 0;
+  const service = serviceForStop({
+    boardState: 'done',
+    handoffLint: async () => { asked += 1; return ['✗ phase-02-beta.md: missing the \'▶ Start next phase(s)\' boot section']; },
+  });
+  const first = await service.decideStop({ session_id: 'sess-stop' }, 'r1') as { decision?: string; reason?: string };
+  assert.equal(first.decision, 'block');
+  assert.match(first.reason ?? '', /phase-02-beta\.md: missing the '▶ Start next phase\(s\)' boot section/);
+  assert.match(first.reason ?? '', /validate\.sh demo --phase 2/);
+  assert.deepEqual(await service.decideStop({ session_id: 'sess-stop' }, 'r1'), {}, 'once per session');
+  assert.equal(asked, 1);
+  const throwing = serviceForStop({ boardState: 'done', handoffLint: async () => { throw new Error('the engine is gone'); } });
+  assert.deepEqual(await throwing.decideStop({ session_id: 'sess-stop' }, 'r1'), {}, 'a lint that could not run fails open');
 });
 
 test('Stop: a done board with an owed QA verdict blocks, naming the brief and the recorder', async () => {
@@ -936,3 +956,49 @@ test('a live grant is read BEFORE the deny reply — the granted call answered i
   assert.match(after.permissionDecisionReason, /rule: Bash\(terraform apply:\*\)/);
 });
 
+
+test('#537: the HTTP hook lets a session rm the untracked probe test it wrote after its phase boarded — and refuses one born before, a tracked one, and any path git cannot list (steady-console phase 24)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pc-hook-probe-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'h', GIT_AUTHOR_EMAIL: 'h@example.invalid', GIT_COMMITTER_NAME: 'h', GIT_COMMITTER_EMAIL: 'h@example.invalid', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const git = (...args: string[]) => assert.equal(spawnSync('git', args, { cwd: root, env, encoding: 'utf8' }).status, 0, args.join(' '));
+  mkdirSync(join(root, 'src/__tests__'), { recursive: true });
+  writeFileSync(join(root, 'src/a.test.ts'), 'tracked\n');
+  git('init', '-q');
+  git('add', '-A');
+  git('commit', '-qm', 'one');
+  const startedAt = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(join(root, 'src/__tests__/zz-probe.test.tsx'), 'probe\n');
+  const broken = mkdtempSync(join(tmpdir(), 'pc-hook-broken-'));
+  writeFileSync(join(broken, '.git'), 'gitdir: /pc-hook-no-such-gitdir\n');
+  mkdirSync(join(broken, 'src/__tests__'), { recursive: true });
+  writeFileSync(join(broken, 'src/__tests__/zz-probe.test.tsx'), 'probe\n');
+  try {
+    let phaseStartedAt = startedAt;
+    const service = new Service(flags as never);
+    const noted: Noted[] = [];
+    (service as unknown as { runners: Map<string, unknown> }).runners.set('demo', {
+      busy: () => true,
+      current: () => ({ id: 'r1', slug: 'demo', root, activePhase: 2, permissionProfile: 'bypass', phases: { 2: { phase: 2, sessionId: 'sess-p', startedAt: phaseStartedAt } } }),
+      note: (event: string, data: Record<string, unknown>, phase?: number) => noted.push({ event, data, phase }),
+      park: () => {},
+      isSpending: () => false,
+      mayDeleteTests: () => false,
+    });
+    const ask = async (command: string, cwd = root) => decision(await service.decideToolUse(
+      { session_id: 'sess-p', cwd, tool_name: 'Bash', tool_input: { command } }, 'r1'));
+    try {
+      assert.notEqual((await ask('rm src/__tests__/zz-probe.test.tsx')).permissionDecision, 'deny', 'its own probe');
+      assert.equal((await ask('rm src/a.test.ts')).permissionDecision, 'deny', 'a tracked test');
+      assert.equal((await ask('rm src/__tests__/zz-probe.test.tsx', broken)).permissionDecision, 'deny', 'git cannot list the tree');
+      assert.match((await ask('rm -rf src')).permissionDecisionReason, /rule: protected-file.*a\.test\.ts/, 'a directory holding a tracked test');
+      phaseStartedAt = new Date(Date.now() + 60_000).toISOString();
+      assert.equal((await ask('rm src/__tests__/zz-probe.test.tsx')).permissionDecision, 'deny', 'born before the phase boarded');
+      assert.ok(noted.some((n) => n.event === 'phase.guard-denied'));
+    } finally {
+      service.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(broken, { recursive: true, force: true });
+  }
+});

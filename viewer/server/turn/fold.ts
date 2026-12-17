@@ -81,12 +81,18 @@ const STEP_SOURCES: Readonly<Record<string, TurnSource>> = Object.freeze({
   // (control-tower phase 135): the session's lane met it, so it is the session's.
   wall: 'session',
   convert: 'session',
+  // A session stopped at a prompt past its clock (steady-console phase 29, N-6):
+  // the item of the ask the session-ask channel pushes.
+  'session-prompt': 'session-ask',
   // A phase's run request (turn-by-turn phase 6): the run's to take.
   'run-request': 'run-request',
   // What a session's closing words asked a person (measured-console phase 29):
   // its prose questions, a pack's gate — the session's ask, read by the console.
   'prose-question': 'session',
   pack: 'session',
+  // A recovery terminal's closing question (steady-console phase 25, N-22):
+  // the session asked it, the console read it at the session's `Stop`.
+  'terminal-question': 'session',
   // A console-raised step with no source of its own is a converted stall
   // reading — the one console birth before this phase.
   console: 'stall',
@@ -101,6 +107,9 @@ const PROJECTED: Readonly<Record<string, { source: TurnSource; kind: HumanStepKi
     question: { source: 'question', kind: HUMAN_STEP_FOLDS.question, why: 'decision', proofType: 'answer' },
     'session-ask': { source: 'session-ask', kind: HUMAN_STEP_FOLDS.question, why: 'decision', proofType: 'answer' },
     'sign-in': { source: 'sign-in', kind: HUMAN_STEP_FOLDS['sign-in'], why: 'identity', proofType: 'probe' },
+    // A retired or quarantined account (steady-console phase 27, #546): the sign-in source's
+    // item (an account a person must act on), its act an operator's, proven by a probe.
+    account: { source: 'sign-in', kind: HUMAN_STEP_FOLDS.account, why: 'identity', proofType: 'probe' },
     'mcp-auth': { source: 'mcp-auth', kind: HUMAN_STEP_FOLDS['mcp-auth'], why: 'identity', proofType: 'probe' },
     conflict: { source: 'conflict', kind: HUMAN_STEP_FOLDS.conflict, why: 'decision', proofType: 'answer' },
     supervisor: { source: 'supervisor', kind: HUMAN_STEP_FOLDS.supervisor, why: 'reserved', proofType: 'attest' },
@@ -147,6 +156,15 @@ export function ledgerTurn(step: FoldStep): TurnView {
     item: step.id, record: 'ledger', source, kind, why, proofType, group: groupOf({ state: step.state, kind, proofType, source, record: 'ledger' }),
     ...(kind === 'permission' && step.permission ? { permission: step.permission as PermissionDetail } : {}),
   };
+}
+
+/**
+ * The state a PROJECTED row carries into its card (steady-console phase 27, #546): `upcoming` when
+ * its row says the act is not due yet — an account item no live run needs sits under Coming up and
+ * reads NOT YET — and nothing otherwise, as before.
+ */
+export function rowState(humanStep: { state?: string | null } | undefined): 'upcoming' | null {
+  return humanStep?.state === 'upcoming' ? 'upcoming' : null;
 }
 
 /** A projected item's view: the row's own id, the fold's kind, reason and proof type. */
@@ -217,6 +235,8 @@ export function turnOf(
   row: FoldRow, id: string, stepOf: (stepId: string) => FoldStep | undefined,
   /** The open permission item whose Grant presses this card (control-tower phase 135), if one does. */
   itemOfCard?: (cardId: string) => FoldStep | undefined,
+  /** The open item raised for this session's wait (steady-console phase 29), if there is one. */
+  itemOfSession?: (sessionId: string) => FoldStep | undefined,
 ): TurnView | undefined {
   if (row.turn) return row.turn;
   if ((BELL_KINDS as readonly string[]).includes(row.kind) || row.kind === 'issue-draft') return undefined;
@@ -228,6 +248,11 @@ export function turnOf(
   // own: the card's row folds into the ledger item (one thing to do).
   if (row.kind === 'approval' && row.subject && itemOfCard) {
     const step = itemOfCard(row.subject);
+    if (step) return ledgerTurn(step);
+  }
+  // A session's ask past its clock is the item raised for that wait: one thing to do.
+  if (row.kind === 'session-ask' && row.subject && itemOfSession) {
+    const step = itemOfSession(row.subject);
     if (step) return ledgerTurn(step);
   }
   const view = row.humanStep;
@@ -249,7 +274,7 @@ export function turnOf(
   }
   const fold = PROJECTED[row.kind];
   if (!fold) return undefined;
-  const item = projected(id, fold);
+  const item = projected(id, fold, rowState(row.humanStep));
   return row.kind === 'approval' && row.permission ? { ...item, permission: row.permission } : item;
 }
 
@@ -273,6 +298,9 @@ export function cardWordsOf(view: Pick<TurnView, 'kind' | 'source' | 'record' | 
   phase?: number | null;
   dueWhen?: string | null;
   startAt?: string | null;
+  /** A person's snooze, and a person's hold (steady-console phase 25, #561 and N-27). */
+  snoozeUntil?: string | null;
+  heldUntil?: string | null;
   verdict?: string | null;
   hasOptions?: boolean;
   /** The item carries an approval block (turn-by-turn phase 4) — a yes or a no. */
@@ -288,7 +316,10 @@ export function cardWordsOf(view: Pick<TurnView, 'kind' | 'source' | 'record' | 
       hasApproval: Boolean(facts.hasApproval), ...(facts.bound === false ? { bound: false } : {}),
     }),
     personStatus: personStatusOf({ state: facts.state ?? null, verdict: facts.verdict ?? null, record: view.record }),
-    readiness: readinessOf({ state: facts.state ?? null, dueWhen: facts.dueWhen ?? null, startAt: facts.startAt ?? null, now: facts.now }),
+    readiness: readinessOf({
+      state: facts.state ?? null, dueWhen: facts.dueWhen ?? null, startAt: facts.startAt ?? null,
+      snoozeUntil: facts.snoozeUntil ?? null, heldUntil: facts.heldUntil ?? null, now: facts.now,
+    }),
     route: routeOf({
       birth: facts.birth ?? null, source: view.source, record: view.record, waiters: facts.waiters ?? null,
       phase: facts.phase ?? null, edition: facts.edition,
@@ -309,6 +340,9 @@ export function cardWordsOf(view: Pick<TurnView, 'kind' | 'source' | 'record' | 
 export function withRowWords(view: TurnView, facts: {
   state?: string | null;
   dueWhen?: string | null;
+  snoozeUntil?: string | null;
+  heldUntil?: string | null;
+  heldFor?: string | null;
   hasOptions?: boolean;
   hasApproval?: boolean;
   now: number;
@@ -317,12 +351,31 @@ export function withRowWords(view: TurnView, facts: {
     kind: view.kind, source: view.source, record: view.record, proofType: view.proofType,
     hasOptions: Boolean(facts.hasOptions), hasApproval: Boolean(facts.hasApproval),
   });
-  const readiness = readinessOf({ state: facts.state ?? null, dueWhen: facts.dueWhen ?? null, now: facts.now });
+  const readiness = readinessOf({
+    state: facts.state ?? null, dueWhen: facts.dueWhen ?? null, snoozeUntil: facts.snoozeUntil ?? null, heldUntil: facts.heldUntil ?? null,
+    now: facts.now,
+  });
   const group = view.group === 'upcoming' || view.group === 'checking' || view.group === 'done'
     ? view.group
     : groupOf({ state: facts.state ?? null, type, readiness });
   return {
     ...view, type, readiness, group,
-    ...(readiness === 'not-yet' && facts.dueWhen ? { startWhen: whenWords(facts.dueWhen) } : {}),
+    ...(readiness === 'not-yet' ? startWordsOf(facts) : {}),
   };
+}
+
+/**
+ * NOT YET's *when*, in words: the ref a stateless item waits on, a person's
+ * hold — its ref said, never written (steady-console phase 25, N-27) — or a
+ * snooze's end. Empty when it says none.
+ */
+export function startWordsOf(facts: { dueWhen?: string | null; snoozeUntil?: string | null; heldUntil?: string | null; heldFor?: string | null }): { startWhen?: string } {
+  // A decision held for the session that records it (#692) says whom it waits for.
+  if (facts.heldUntil && facts.heldFor) return { startWhen: `waiting for ${facts.heldFor}` };
+  if (facts.heldUntil) return { startWhen: whenWords(facts.heldUntil) };
+  if (facts.dueWhen) return { startWhen: whenWords(facts.dueWhen) };
+  if (facts.snoozeUntil && Number.isFinite(Date.parse(facts.snoozeUntil))) {
+    return { startWhen: `snoozed — back ${whenWords(`date:${new Date(Date.parse(facts.snoozeUntil)).toISOString()}`)}` };
+  }
+  return {};
 }

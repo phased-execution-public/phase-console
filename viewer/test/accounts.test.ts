@@ -1807,6 +1807,44 @@ test('BA-5: …then clears it — the contradiction standing half an hour, a che
   }
 });
 
+test('BA-5: proof clears the organisation\'s classifier word from under a login a person retired — and the clearance is WRITTEN', async () => {
+  // Two words can hold one login: its organisation's, written by the
+  // classifier, and its own, written by a person. Proof answers the first and
+  // leaves the second — so the word that SHOWS is `retired` before and after,
+  // and a write that was made only "when the word moved" threw the clearance
+  // away. Every other login of the organisation stayed retired with it.
+  let now = Date.parse('2026-09-23T00:26:03Z');
+  const learnedFile = join(STATE_SANDBOX, 'learned-ba5-org.json');
+  const accounts = makeAccounts({ now: () => now, learnedFile, registryDir: join(STATE_SANDBOX, 'reg-ba5-org') });
+  const held = await accounts.addToken('ba5-held', 'sk-ant-oat01-ba5held0000000000000000');
+  const refused = await accounts.addToken('ba5-refused', 'sk-ant-oat01-ba5refused0000000000000');
+  const third = await accounts.addToken('ba5-third', 'sk-ant-oat01-ba5third000000000000000');
+  const [fpHeld, fpThird] = [held.id, third.id].map((id) => accounts.fingerprintOf(id));
+  try {
+    accounts.retire(held.id, undefined, 'retired by hand', 'operator');
+    accounts.learned.noteIdentity(fpHeld, { label: held.id, orgId: 'org-ba5' });
+    accounts.learned.noteIdentity(fpThird, { label: third.id, orgId: 'org-ba5' });
+    // A sibling's refusal closes the organisation for all three.
+    accounts.retire(refused.id, 'org-ba5', BILLING_REASON, 'classifier', 'billing');
+    assert.equal(accounts.entitlementOf(held.id, now).via, 'org');
+    assert.equal(accounts.entitlementOf(third.id, now).state, 'retired', 'a login with no word of its own is out with its organisation');
+
+    now += 60_000;
+    assert.equal(
+      accounts.learned.noteProof(fpHeld, { at: iso(now), by: 'probe', reason: 'a one-turn check the API took' }), null,
+      'this login\'s own word did not move — a person retired it, and a person clears it',
+    );
+    const own = accounts.entitlementOf(held.id, now);
+    assert.deepEqual({ state: own.state, by: own.by, via: own.via }, { state: 'retired', by: 'operator', via: 'credential' });
+    assert.notEqual(accounts.entitlementOf(third.id, now).state, 'retired', 'the organisation\'s word is gone for its other logins');
+    const stored = JSON.parse(readFileSync(learnedFile, 'utf8')) as { orgs: Record<string, unknown> };
+    assert.equal(stored.orgs['org-ba5'], undefined, 'and gone from the file every console of this machine reads');
+  } finally {
+    for (const id of [held.id, refused.id, third.id]) await accounts.remove(id);
+    accounts.stop();
+  }
+});
+
 test('BA-5: a green one-turn check clears a classifier\'s retirement at once — demoted and cleared in one write', async () => {
   const { accounts, id } = await probeHarness('BA5 Probe');
   try {

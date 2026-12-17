@@ -19,7 +19,7 @@
 import { phaseClocks } from '../shared/phase-clocks.js';
 import { runLifecycle, undrivenPhases } from '../shared/run-lifecycle.js';
 import type { LaneLiveness } from './runner/liveness.ts';
-import type { RunState } from './runner/state.ts';
+import { childrenOf, closesOnBoard, type ChildRef, type RunState } from './runner/state.ts';
 import type { RunFacts } from './triggers.ts';
 
 /**
@@ -32,6 +32,13 @@ import type { RunFacts } from './triggers.ts';
 export type SlimPhaseFacts = {
   resumable: boolean;
   situation: { key: string } | null;
+  /**
+   * The board reads the phase done, but this run's own §Verification of it ran
+   * red, so the record stays `failed` (steady-console phase 23, N-14): the
+   * row's wait line says so and names Re-check, which re-runs it. Absent
+   * otherwise.
+   */
+  redOnDone?: true;
 };
 
 export type SlimRun = {
@@ -56,9 +63,18 @@ export type SlimRun = {
    * with no session. Only this process's — one a dead console left is over.
    */
   verifying: NonNullable<RunState['verifying']>;
+  /**
+   * The lanes holding their place without a session, by phase (steady-console
+   * phase 47, #677): "verifying, no session" — not one of the console's seats.
+   */
+  places: NonNullable<RunState['places']>;
   /** Every live lane: last output, last tool call, the open tool, the stall episode. */
   liveness: LaneLiveness[];
-  /** One word per phase record. */
+  /**
+   * One word per phase record — `done` for a record the board reads done and
+   * the next reconcile closes (`closesOnBoard`, steady-console phase 23, N-14),
+   * so a row never says `failed` over a board that has moved on.
+   */
   phases: Record<string, string>;
   /** The recovery facts of every phase not settled well, by phase (7.0). */
   records: Record<string, SlimPhaseFacts>;
@@ -92,44 +108,98 @@ export type SlimRun = {
    * the slim row (7.0). Empty for every run but a live one with such a phase.
    */
   undriven: ReturnType<typeof undrivenPhases>;
+  /**
+   * Every open phase withdrawn from the queue, with its moment, author and
+   * reason (steady-console phase 22, #483) — the Runs row's wait line. A
+   * three-day-old withdrawal swallowed fourteen presses with nothing on the
+   * page saying so.
+   */
+  withdrawn: SlimWithdrawn[];
 };
+
+/** One withdrawn phase on a slim run's row. */
+export type SlimWithdrawn = { phase: number; at: string; by: string; reason?: string };
+
+/** The run's open phases withdrawn from the queue, lowest first (#483). */
+export function withdrawnPhases(run: Pick<RunState, 'phases'>): SlimWithdrawn[] {
+  return Object.values(run.phases ?? {})
+    .filter((record) => record?.queueControl?.withdrawn && record.status !== 'done' && record.status !== 'skipped')
+    .map((record) => {
+      const mark = record.queueControl!.withdrawn!;
+      return { phase: record.phase, at: mark.at, by: mark.by, ...(mark.reason ? { reason: mark.reason } : {}) };
+    })
+    .sort((a, b) => a.phase - b.phase);
+}
 
 /** The field names, as a list a test and a reader can hold the shape to. */
 export const SLIM_RUN_FIELDS = Object.freeze([
-  'id', 'slug', 'status', 'lifecycle', 'activePhase', 'halt', 'children', 'liveness', 'verifying', 'phases',
+  'id', 'slug', 'status', 'lifecycle', 'activePhase', 'halt', 'children', 'liveness', 'verifying', 'places', 'phases',
   'records', 'waitUntil', 'accountId', 'consecutiveFailures', 'createdAt', 'updatedAt', 'finishedReason',
   'resolved', 'stoppedBy', 'onLimit', 'waitReason', 'hold', 'freeze', 'pause', 'spentUsd', 'liveUsd',
-  'runBudgetUsd', 'workedMs', 'model', 'effort', 'maxConsecutiveFailures', 'undriven',
+  'runBudgetUsd', 'workedMs', 'model', 'effort', 'maxConsecutiveFailures', 'undriven', 'withdrawn',
 ] as const);
 
 /**
  * The run's verifying lanes this console is running NOW (control-tower phase
  * 89): an entry is written by the process that runs the commands, so one
  * stamped with another pid is a pass a dead console left — over, not live.
+ * The console's pid is `consolePid` (steady-console phase 18, #476: `pid` is
+ * the running command's now); a record written before that phase carried it
+ * as `pid`, and is read so.
  */
 export function liveVerifying(run: Pick<RunState, 'verifying'>, pid: number = process.pid): NonNullable<RunState['verifying']> {
-  return Object.fromEntries(Object.entries(run.verifying ?? {}).filter(([, lane]) => lane?.pid === pid));
+  return Object.fromEntries(Object.entries(run.verifying ?? {}).filter(([, lane]) => (lane?.consolePid ?? lane?.pid) === pid));
 }
 
 /** Settled well: done or skipped. A pending phase asked nothing of the run and carries no facts either. */
 const SETTLED_OR_UNTOUCHED = new Set(['done', 'skipped', 'pending']);
 
+/**
+ * The word a phase's record reads on the slim row against the board's done
+ * set (steady-console phase 23, N-14): `done` when the board reads it done and
+ * the reconcile would close it — the reconcile's own rule, never a second one
+ * — else the record's own word. With no board, the record's word.
+ */
+export function boardWord(
+  record: RunState['phases'][string], boardDone: ReadonlySet<number> | null | undefined, children: readonly ChildRef[],
+): string {
+  return boardDone?.has(record.phase) && closesOnBoard(record, children) ? 'done' : record.status;
+}
+
+/** A failed record the board reads done whose own §Verification ran red — what `redOnDone` says. */
+function redOnDone(record: RunState['phases'][string], boardDone: ReadonlySet<number> | null | undefined): boolean {
+  return Boolean(boardDone?.has(record.phase)) && record.status === 'failed'
+    && record.verification?.ok === false && (record.verification.ran?.length ?? 0) > 0;
+}
+
 /** The recovery facts of every phase not settled well — what `haltCtx` reads (7.0). */
-export function slimRecords(run: Pick<RunState, 'phases' | 'recoveries'>): Record<string, SlimPhaseFacts> {
+export function slimRecords(
+  run: Pick<RunState, 'phases' | 'recoveries'> & Partial<Pick<RunState, 'children' | 'child'>>,
+  boardDone: ReadonlySet<number> | null = null,
+): Record<string, SlimPhaseFacts> {
   const out: Record<string, SlimPhaseFacts> = {};
+  const children = boardDone?.size ? childrenOf({ children: run.children, child: run.child ?? null }) : [];
   for (const [phase, record] of Object.entries(run.phases ?? {})) {
-    if (!record || SETTLED_OR_UNTOUCHED.has(record.status)) continue;
+    if (!record || SETTLED_OR_UNTOUCHED.has(boardWord(record, boardDone, children))) continue;
     const errand = run.recoveries?.[phase]?.errand as { situation?: unknown } | undefined;
     const key = record.situation?.key ?? (typeof errand?.situation === 'string' ? errand.situation : undefined);
     out[phase] = {
       resumable: Boolean(record.sessionId ?? record.resumeSessionId),
       situation: key ? { key } : null,
+      ...(redOnDone(record, boardDone) ? { redOnDone: true as const } : {}),
     };
   }
   return out;
 }
 
-export function slimRun(run: RunState, liveness: LaneLiveness[], nowMs: number = Date.now()): SlimRun {
+/**
+ * `boardDone` is the plan's board as the service last read it — the phases it
+ * reads done — or null when none is held; a row is never worth an engine call.
+ */
+export function slimRun(
+  run: RunState, liveness: LaneLiveness[], nowMs: number = Date.now(), boardDone: ReadonlySet<number> | null = null,
+): SlimRun {
+  const children = boardDone?.size ? childrenOf(run) : [];
   // The in-flight spend rides each live lane's liveness (`Lane.spentUsd`), not
   // the stored record, which books a session only when it ends.
   const liveUsd = liveness.reduce((sum, lane) => sum + (lane.spentUsd ?? 0), 0);
@@ -148,9 +218,10 @@ export function slimRun(run: RunState, liveness: LaneLiveness[], nowMs: number =
     halt: run.halt ?? null,
     children: run.children ?? {},
     verifying: liveVerifying(run),
+    places: run.places ?? {},
     liveness,
-    phases: Object.fromEntries(Object.entries(run.phases ?? {}).map(([phase, record]) => [phase, record.status])),
-    records: slimRecords(run),
+    phases: Object.fromEntries(Object.entries(run.phases ?? {}).map(([phase, record]) => [phase, boardWord(record, boardDone, children)])),
+    records: slimRecords(run, boardDone),
     waitUntil: run.waitUntil ?? null,
     accountId: run.accountId ?? null,
     consecutiveFailures: run.consecutiveFailures ?? 0,
@@ -174,6 +245,7 @@ export function slimRun(run: RunState, liveness: LaneLiveness[], nowMs: number =
     // Through the one reader the whole-list route and the inbox use, so the
     // slim row's list is the record's, never a field the record does not have.
     undriven: undrivenPhases(run),
+    withdrawn: withdrawnPhases(run),
   };
 }
 

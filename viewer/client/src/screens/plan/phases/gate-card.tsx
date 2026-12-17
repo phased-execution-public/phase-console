@@ -27,7 +27,9 @@ import { press } from '@/data/press';
 import { useRun } from '@/data/runs';
 import { asksNow, gateRow } from '@/data/turn';
 import { cn } from '@/lib/cn';
-import { Button, Input, KeyValue, Mono, toast } from '@/ui';
+import { noteChars } from '@/lib/plain-text';
+import { Button, KeyValue, Mono, toast } from '@/ui';
+import { Textarea } from '@/ui/textarea';
 import { Checkbox } from '@/ui/checkbox';
 import { ConfirmButton } from '@/ui/confirm';
 import { Markdown } from '@/ui/markdown';
@@ -88,6 +90,12 @@ export function GateCard({
   // reason.
   const { data: run } = useRun(slug, view.gated);
   const gatedRecord = run?.run?.phases?.[String(view.phase)]?.status === 'gated';
+  // The note is the gate's whole brief (steady-console phase 26, #568): kept as
+  // typed, counted against the ONE limit the gate read carries, and refused —
+  // never cut — over it. An older server sends no limit; the server still refuses.
+  const noteMax = gate?.noteMax;
+  const chars = noteChars(note);
+  const over = noteMax !== undefined && chars > noteMax;
 
   const answerGate = async (approve: boolean) => {
     setBusy(true);
@@ -95,7 +103,7 @@ export function GateCard({
       const pressed = await press(() =>
         api.approveGate(slug, view.phase, {
           approve,
-          note: note.trim() || undefined,
+          note: note.trim() ? note : undefined,
           continueRun: approve && gatedRecord && continueRun,
         }),
       );
@@ -148,6 +156,16 @@ export function GateCard({
             : null,
         ]}
       />
+      {/* Who else may approve it (steady-console phase 26, #564): a live grant that reaches this gate. */}
+      {!gate?.clear && (gate?.delegations?.length ?? 0) > 0 && (
+        <p data-testid="gate-delegated" className="max-w-prose text-meta text-ink-muted">
+          A delegation stands:{' '}
+          {gate!
+            .delegations!.map((grant) => `${grant.delegate} may approve it until ${grant.expires}`)
+            .join('; ')}
+          .
+        </p>
+      )}
       {kind === 'auto' && view.gateCheck?.startsWith('cmd ') && !gate?.clear && (
         <p className="max-w-prose text-meta text-ink-muted">
           The autopilot runs a cmd gate and this page never does, so the reading above is the directive
@@ -167,14 +185,28 @@ export function GateCard({
             </div>
           ) : (
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Input
-                aria-label="Approval note"
-                placeholder="What was done or verified"
-                spellCheck={false}
-                value={note}
-                onChange={(event) => setNote(event.target.value)}
-                className="min-w-0 flex-1 basis-48"
-              />
+              <div className="flex min-w-0 flex-1 basis-full flex-col gap-1">
+                <Textarea
+                  aria-label="Approval note"
+                  data-testid="gate-note"
+                  placeholder="What was done or verified — paragraphs are kept whole, and the next session reads all of it"
+                  rows={4}
+                  block
+                  value={note}
+                  aria-invalid={over || undefined}
+                  onChange={(event) => setNote(event.target.value)}
+                />
+                {noteMax !== undefined && (
+                  <span
+                    data-testid="gate-note-count"
+                    className={cn('text-meta', over ? 'text-danger' : 'text-ink-muted')}
+                  >
+                    {over
+                      ? `${chars.toLocaleString()} of ${noteMax.toLocaleString()} characters — ${(chars - noteMax).toLocaleString()} over the limit. Shorten it to approve: a note is never cut.`
+                      : `${chars.toLocaleString()} of ${noteMax.toLocaleString()} characters`}
+                  </span>
+                )}
+              </div>
               {/* A question, not a second press of the same button: approving
                   widens what an unattended run may do next, and the dialog's
                   body is where that is said — a phone shows no title. */}
@@ -182,13 +214,14 @@ export function GateCard({
                 size="sm"
                 variant="primary"
                 busy={busy}
+                disabled={over}
                 title="Approve this gate?"
                 description={
                   <>
-                    Records your approval, with your note, in{' '}
-                    <Mono value={`docs/handoffs/${slug}/gate-status.md`} />. The runner checks the gate again
-                    and boards the phase on its next pass. Nothing bypasses the gate: this is the gate being
-                    answered.
+                    Records your approval in <Mono value={`docs/handoffs/${slug}/gate-status.md`} />, and your
+                    note whole in <Mono value={`docs/handoffs/${slug}/gate-notes/`} />, where the phase's
+                    session reads it. The runner checks the gate again and boards the phase on its next pass.
+                    Nothing bypasses the gate: this is the gate being answered.
                   </>
                 }
                 confirmLabel="Approve the gate"

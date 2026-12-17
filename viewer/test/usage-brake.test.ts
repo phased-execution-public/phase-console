@@ -30,6 +30,7 @@ import type { LeaveReason, LeaveResult } from '../server/accounts/index.ts';
 import type { SpawnFn, SpawnOutcome, SpawnRequest, StreamEvent } from '../server/runner/spawn.ts';
 import { stubRepo, FREE_LOCK_SH, VALIDATE_OK_SH } from './fixtures/repo.ts';
 import { dateClock } from './fixtures/clock.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 /* ------------------------------------------------------------------ *
  * Harness
@@ -358,7 +359,7 @@ test('a 95 % warning with no account to move to engages the brake: `enacted` tel
     clock.wind(5 * 60_000);
     held.say({ kind: 'limits', status: 'allowed', window: 'five_hour', utilization: 0.4, utilizationPct: 40, resetsAt: Date.parse(reset) / 1000 });
     assert.deepEqual(journalled(events, 'run.usage-brake-released'),
-      [{ accountId: 'default', reason: 'below-warn', utilizationPct: 40, heldMs: 5 * 60_000 }]);
+      [{ accountId: 'default', reason: 'below-warn', source: 'session', utilizationPct: 40, heldMs: 5 * 60_000 }]);
     assert.equal(scheduler.brakeOf(undefined), null);
   } finally {
     held.release();
@@ -489,7 +490,7 @@ test('the presence hook reports the config dir its session reads credentials fro
     'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete base[name];
   const hook = new URL('../../scripts/session-hook.sh', import.meta.url).pathname;
   const fire = (sessionId: string, env: NodeJS.ProcessEnv) => {
-    const run = spawnSync('bash', [hook], {
+    const run = spawnSync(vettedBash(), [hook], {
       input: JSON.stringify({ session_id: sessionId, cwd, hook_event_name: 'SessionStart', source: 'startup' }), env, encoding: 'utf8',
     });
     assert.equal(run.status, 0);

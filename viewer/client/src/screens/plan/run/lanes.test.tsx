@@ -271,6 +271,49 @@ describe('the run’s lanes', () => {
     expect(within(screen.getByTestId('verifying-lane')).queryByRole('group')).toBeNull();
   });
 
+  it('draws a lane holding its place without a session apart, on its check or its own line (#677)', () => {
+    const held = { phase: 9, since: iso(NOW - 2 * MIN), for: 'verification' as const };
+    const base = liveRun();
+    mount(
+      <RunLanes
+        slug="demo"
+        run={liveRun({
+          places: { 9: held, 10: { ...held, phase: 10 } },
+          verifying: {
+            ...base.verifying,
+            9: {
+              phase: 9,
+              purpose: 'verify',
+              command: 'task verify:local',
+              index: 1,
+              total: 1,
+              startedAt: iso(NOW - MIN),
+              commandStartedAt: iso(NOW - MIN),
+              pid: 901,
+            },
+          },
+          phases: {
+            ...base.phases,
+            9: { phase: 9, status: 'verifying', attempts: 1, costUsd: 0 },
+            10: { phase: 10, status: 'verifying', attempts: 1, costUsd: 0 },
+          },
+        } as Partial<RunState>)}
+        detail={DETAIL}
+        live
+        allowRun={false}
+      />,
+    );
+    // P9's console check runs with no session: its line says the lane holds no seat.
+    const check9 = screen.getAllByTestId('verifying-lane').find((li) => li.dataset.phase === '9')!;
+    expect(within(check9).getByTestId('lane-place').textContent).toBe('verifying, no session');
+    // P10 waits for its verification: its own line says so.
+    expect(within(lane(10)).getByTestId('lane-place').textContent).toBe('verifying, no session');
+    // A lane with a live session never does, nor a check whose lane holds a seat.
+    expect(within(lane(6)).queryByTestId('lane-place')).toBeNull();
+    const check8 = screen.getAllByTestId('verifying-lane').find((li) => li.dataset.phase === '8')!;
+    expect(within(check8).queryByTestId('lane-place')).toBeNull();
+  });
+
   it('reads a silent lane as silent, by the clock the order reads', () => {
     mount(<RunLanes slug="demo" run={liveRun()} detail={DETAIL} live allowRun={false} />);
     const silent = within(lane(7)).getByTestId('lane-beat');

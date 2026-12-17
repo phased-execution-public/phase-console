@@ -61,3 +61,4 @@ describe('the frozen console’s banner', () => {
     expect(screen.queryByRole('button', { name: 'Thaw' })).toBeNull();
   });
 });
+

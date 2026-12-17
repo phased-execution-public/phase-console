@@ -59,7 +59,8 @@ import { fileURLToPath } from 'node:url';
 
 import { instanceId } from '../shared/instances.mjs';
 import { newRun, phaseRecord } from '../server/runner/state.ts';
-import { sandbox, spawnConsole, type ConsoleSandbox } from './spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole, type ConsoleSandbox } from './spawn-console.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const VIEWER = join(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = join(VIEWER, '..');
@@ -279,7 +280,7 @@ test('a blocking outstanding decision is refused at the door with 409, naming th
   const b = box('ztd-409');
   writePlan(b, 'ztd-open', 'outstanding');
   const { child } = spawnConsole(VIEWER, port, ['--allow-run'], { sandbox: b, withRoot: true });
-  t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } b.cleanup(); });
+  t.after(async () => { await endConsoles(b, [child]); });
   assert.ok(await waitUp(port), 'the console came up');
 
   const refused = await http(port, '/api/run/ztd-open/start', 'POST', { ...START });
@@ -296,7 +297,7 @@ test('the three required answers are refused by name when missing, not defaulted
   const b = box('ztd-required');
   writePlan(b, 'ztd-answered', 'answered');
   const { child } = spawnConsole(VIEWER, port, ['--allow-run'], { sandbox: b, withRoot: true });
-  t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } b.cleanup(); });
+  t.after(async () => { await endConsoles(b, [child]); });
   assert.ok(await waitUp(port), 'the console came up');
 
   // A default silently answering `resume.on-restart` is exactly the unrecorded
@@ -314,7 +315,7 @@ test('an answered manifest opens the door, and run.start carries by, door and th
   const { child } = spawnConsole(VIEWER, port, ['--allow-run'], {
     sandbox: b, withRoot: true, env: { PATH: stubPath('start') },
   });
-  t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } b.cleanup(); });
+  t.after(async () => { await endConsoles(b, [child]); });
   assert.ok(await waitUp(port), 'the console came up');
 
   // Starting at all is the probe assertion: the door runs the prelude first and
@@ -345,7 +346,7 @@ test('a session declaring blocked without --needs is refused (exit 2)', () => {
   let status = 0;
   let stderr = '';
   try {
-    execFileSync('bash', [join(REPO, 'scripts', 'phase-outcome.sh'), 'ztd-e2e', '1', 'blocked', '--reason', 'no key'], {
+    execFileSync(vettedBash(), [join(REPO, 'scripts', 'phase-outcome.sh'), 'ztd-e2e', '1', 'blocked', '--reason', 'no key'], {
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, DOCS_ROOT: mkdtempSync(join(tmpdir(), 'pc-ztd-outcome-')) },
     });
@@ -374,7 +375,7 @@ test('a session whose output refuses the credential halts the run, and a held co
     // work that was never attempted.
     env: { PATH: stubPath('cred'), PC_STUB_REFUSAL: 'API Error: 401 Unauthorized' },
   });
-  t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } b.cleanup(); });
+  t.after(async () => { await endConsoles(b, [child]); });
   assert.ok(await waitUp(port), 'the console came up');
 
   const started = await http(port, '/api/run/ztd-cred/start', 'POST', { ...START });
@@ -438,7 +439,7 @@ test('a dead clock is re-armed on a run the console still owns, and SETTLED on a
   const settled = seed('operator');
 
   const { child } = spawnConsole(VIEWER, port, ['--allow-run'], { sandbox: b, withRoot: true });
-  t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } b.cleanup(); });
+  t.after(async () => { await endConsoles(b, [child]); });
   assert.ok(await waitUp(port), 'the console came up');
 
   // Reading the runs is what takes the load path, and the load path is what

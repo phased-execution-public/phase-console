@@ -238,7 +238,12 @@ case "$2" in
   --memory-block) cat "${root}/.board" ;;
   --gate-status)
     if [ "$3" = 2 ]; then
-      if [ -f "${root}/.amended" ]; then echo "manual: the owner approves Release A.1 on the Gate card"; else echo "ai:"; fi
+      if [ -f "${root}/.amended" ]; then echo "manual: the owner approves Release A.1 on the Gate card"; exit 1; fi
+      # Phase 2 asks for the lane only once phase 1 holds it, so it QUEUES behind
+      # phase 1 as the test means: on a loaded machine phase 2's reads could finish
+      # first and take the one lane. Bounded, so a read before phase 1 boards ends.
+      i=0; while [ ! -f "${root}/.lane1" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
+      echo "ai:"
       exit 1
     fi
     echo "clear (no gate)" ;;
@@ -257,6 +262,7 @@ exit 0
     const phase = Number(/BOOT phase (\d+)/.exec(req.prompt)?.[1] ?? 0);
     spawned.push(phase);
     if (phase === 1) {
+      writeFileSync(join(root, '.lane1'), 'yes\n'); // phase 1 holds the one lane now
       // The plan is amended while phase 2 waits for the lane.
       await new Promise((resolve) => setTimeout(resolve, 300));
       writeFileSync(join(root, '.amended'), 'yes\n');

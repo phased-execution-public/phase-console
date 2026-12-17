@@ -147,6 +147,8 @@ export const STATE_FLAGS: Readonly<Record<string, string>> = Object.freeze({
   '--may-delete-tests': "a phase's `- **May delete tests:** yes` — the guard's deny stands unless a phase lifts it, never asked",
   // measured-console phase 4: the SessionStart brief, composed like the boot prompt.
   '--brief': "composes the SessionStart brief the presence hook prints from the fields above",
+  // steady-console phase 26 (#564): a person's grants, written by gate-approve.sh alone.
+  '--gate-delegations': "every grant in the plan's gate-delegations.md with its computed state — written by gate-approve.sh from a person's door, never asked",
   '--help': "the engine's mode list, one line each — reads no plan",
   '--explain': "a lint's paragraph from scripts/lints.env — reads no plan",
   '--plan-status': 'the frontmatter status, written by close-plan.sh, never asked',
@@ -158,6 +160,9 @@ export const STATE_FLAGS: Readonly<Record<string, string>> = Object.freeze({
   // the wizard writes for every phase — so it is authored with that block,
   // never asked as a field of its own.
   '--verify-in': "the `**Verify in:**` directory a phase's §Verification runs from — written with that block, which every phase carries",
+  // steady-console phase 47 (#699): the `# ci: <check>` marker rides on a
+  // §Verification line, so it too is authored with that block.
+  '--verify-ci': "each §Verification line that ends `# ci: <check>`, with its check — CI's verdict to take; written with that block, never asked",
   '--out-of-scope': "a phase's `- **Out of scope:**` bullet and its continuation lines — written by the plan's author or an amendment, never asked",
   '--not-yet-specified': "the plan's `## Not yet specified` section — written by the plan's author or an amendment, never asked",
 });

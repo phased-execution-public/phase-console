@@ -25,9 +25,17 @@ export type TrackOrientation = 'horizontal' | 'vertical';
  */
 export type TrackAlign = 'center' | 'start';
 
+/**
+ * Where a horizontal station's words stand: beside its mark, along the line, or
+ * UNDER it — equal columns, each mark on the line and its words below, which wrap
+ * onto a new row on a narrow page (the pool's walk, steady-console phase 28).
+ */
+export type TrackLabels = 'beside' | 'below';
+
 export function Track({
   orientation = 'horizontal',
   align = 'center',
+  labels = 'beside',
   label,
   className,
   children,
@@ -36,6 +44,8 @@ export function Track({
   orientation?: TrackOrientation;
   /** Vertical tracks only — see `TrackAlign`. */
   align?: TrackAlign;
+  /** Horizontal tracks only — see `TrackLabels`. */
+  labels?: TrackLabels;
   /** What this line is a line OF — "Phases", "Steps". The list's accessible name. */
   label?: string;
   children: ReactNode;
@@ -46,6 +56,7 @@ export function Track({
       data-track
       data-orientation={orientation}
       data-align={orientation === 'vertical' && align === 'start' ? 'start' : undefined}
+      data-labels={orientation === 'horizontal' && labels === 'below' ? 'below' : undefined}
       aria-label={label}
       className={cn('ui-track', className)}
       {...props}

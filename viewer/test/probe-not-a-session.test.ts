@@ -13,7 +13,7 @@
  *   PS-2 — an ended record stays ended unless (pid, process start time) still
  *          match;
  *   PS-3 — a stuck verdict needs a live, unended record;
- *   PS-4 — the probe backs off while nothing consumes its answer.
+ *   PS-4 — the probe runs hourly (it backed off while unread until N-62).
  *   PS-5 — the probe has its own event and its own budget, and never spends
  *          the console's work-start ceiling (control-tower phase 100, #73's
  *          "must not share the automatic-start ledger with work sessions").
@@ -29,7 +29,7 @@ import { join } from 'node:path';
 
 import { probeEnv } from '../server/accounts/entitlement-probe.ts';
 import { probeMcp, PROBE_OWNER, PROBE_SESSION_KIND, SESSION_KIND_ENV } from '../server/mcp/health.ts';
-import { HEALTH_IDLE_MAX_MS, HEALTH_TTL_MS, Mcp } from '../server/mcp/index.ts';
+import { HEALTH_CLOCK_MS, HEALTH_TTL_MS, Mcp } from '../server/mcp/index.ts';
 import { warmPids } from '../server/pid.ts';
 import { IDENTITY_FRESH_MS, presenceOf, SessionRegistry, type SessionRecord } from '../server/sessions/registry.ts';
 
@@ -188,42 +188,30 @@ function clocked(id: string) {
   return { mcp, probes, at: (min: number) => { clock = T0 + min * MIN; } };
 }
 
-test('PS-4: with nobody reading, the health clock backs off — the wait doubles per unread probe, to an hour', async () => {
+test('PS-4: the health clock probes once an hour, whoever reads (steady-console phase 7, N-62 replaced the unread back-off)', async () => {
   assert.equal(HEALTH_TTL_MS, 5 * MIN);
-  assert.equal(HEALTH_IDLE_MAX_MS, 60 * MIN);
+  assert.equal(HEALTH_CLOCK_MS, 60 * MIN);
   const { mcp, probes, at } = clocked('idle');
   at(0);
   await mcp.add({ label: 'idle', id: 'idle', transport: 'http', url: 'https://mcp.example/idle' });
   probes.length = 0;
   for (let min = 0; min <= 360; min += 5) { at(min); await mcp.refresh(); }
-  assert.deepEqual(probes, [0, 5, 15, 35, 75, 135, 195, 255, 315], '9 probes in six unread hours, not 73');
+  assert.deepEqual(probes, [0, 60, 120, 180, 240, 300, 360], '7 probes in six hours, not 73');
 });
 
-test('PS-4: a reader puts the clock back to its pace; a boarding and a forced refresh are never held', async () => {
+test('PS-4: a boarding and a forced refresh are never held by the hour', async () => {
   const { mcp, probes, at } = clocked('read');
   at(0);
   await mcp.add({ label: 'read', id: 'read', transport: 'http', url: 'https://mcp.example/read' });
   probes.length = 0;
-  for (let min = 0; min <= 140; min += 5) { at(min); await mcp.refresh(); }
-  assert.deepEqual(probes, [0, 5, 15, 35, 75, 135]);
-
-  // Inside the hour's wait the clock declines…
-  at(150);
-  assert.deepEqual(await mcp.refresh(), { probed: false });
-  // …but a boarding reads the answer and gets a fresh one,
+  at(0); await mcp.refresh();
+  at(10);
+  assert.deepEqual(await mcp.refresh(), { probed: false }, 'the clock declines inside the hour');
   const board = await mcp.preflight(['read']);
-  assert.equal(board.probes, 1);
-  // and an operator's Refresh is never held either.
-  at(152);
+  assert.equal(board.probes, 1, 'a boarding on a stale answer probes');
+  at(12);
   assert.deepEqual(await mcp.refresh({ force: true }), { probed: true });
-  assert.deepEqual(probes, [0, 5, 15, 35, 75, 135, 150, 152]);
-
-  // Somebody reads: the next probe comes at the TTL again.
-  probes.length = 0;
-  at(160);
-  mcp.consumed();
-  for (let min = 160; min <= 200; min += 5) { at(min); await mcp.refresh(); }
-  assert.deepEqual(probes, [160, 165, 175, 195], 'at the TTL once read, then backing off again while unread');
+  assert.deepEqual(probes, [0, 10, 12]);
 });
 
 /* ---------------- PS-5 (control-tower phase 100) ---------------- */

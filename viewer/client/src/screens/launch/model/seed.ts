@@ -15,7 +15,8 @@
  * turn a continue into a different run from the one being continued.
  */
 
-import { type RunState, automationPrefs } from '@/data/api';
+import { type AccountView, type RunState, automationPrefs } from '@/data/api';
+import { standingOf } from '@shared/account-standing.js';
 import { runPriority } from '@shared/orchestration-model.js';
 import { isolationMode, settleOf } from '@shared/worktree-model.js';
 import { DEFAULT_MODEL_POLICY } from '@shared/run-lifecycle.js';
@@ -83,6 +84,25 @@ export interface SeedInput {
   defaultSkills: string[];
   /** This browser's last launch of the plan, when there was one. Null is "never". */
   memory?: LaunchMemory | null;
+  /**
+   * The machine login's standing words when it refuses a start (`machineRefusal`) — a new run
+   * then opens on `auto`, never on an account it cannot start on (steady-console phase 27, #545).
+   */
+  machineRefusal?: string | null;
+}
+
+/**
+ * Why the machine login refuses a start now, in its standing's words (`Signed out`), or null —
+ * read from `shared/account-standing.js`, the one place an account's standing is decided.
+ */
+export function machineRefusal(
+  accounts: readonly AccountView[] | undefined,
+  now = Date.now(),
+): string | null {
+  const machine = accounts?.find((account) => account.builtIn);
+  if (!machine) return null;
+  const standing = standingOf(machine, { accounts: accounts ?? [], now });
+  return standing.refusesStart ? standing.words : null;
 }
 
 /**
@@ -193,7 +213,8 @@ export function seedFor(mode: RunSetupMode, input: SeedInput): [RunSetupValues, 
   // Absent has always meant `guarded` on disk for an EXISTING run; a run that
   // does not exist yet opens on the client default.
   values.permissionProfile = run?.permissionProfile ?? (run ? 'guarded' : DEFAULTS.permissionProfile);
-  values.accountId = run?.accountId ?? 'default';
+  // A new run never opens on an account it cannot start on (steady-console phase 27, #545).
+  values.accountId = run?.accountId ?? (input.machineRefusal ? 'auto' : 'default');
   values.onLimit = run?.onLimit ?? 'switch';
   values.phaseBudgetUsd = run?.phaseBudgetUsd == null ? '' : String(run.phaseBudgetUsd);
   values.runBudgetUsd = run?.runBudgetUsd == null ? '' : String(run.runBudgetUsd);

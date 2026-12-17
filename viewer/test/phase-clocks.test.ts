@@ -273,7 +273,8 @@ test('PC-6 — the run payloads carry phaseClocks, with durationMs equal to work
     assert.equal(phase.durationMs, phase.phaseClocks.workedMs);
     assert.equal(phase.phaseClocks.sinceFirstBoardedMs, 3_080_910);
   }
-  const list = await call(service, '/api/runs');
+  // The whole records, one plan's (steady-console phase 7, N-15: the bare read is slim rows).
+  const list = await call(service, '/api/runs?view=full&slug=demo');
   assert.equal(list.status, 200);
   assert.equal(list.body[0].phases['1'].durationMs, 3_035_541);
   // The live object the service handed out was never written to.

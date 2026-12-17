@@ -116,6 +116,9 @@ export async function askConsole(port, timeoutMs = Number(process.env.PHASE_CONS
       state: {
         healthy: state.body.health?.healthy !== false,
         serverStale: Boolean(state.body.serverStale),
+        // The booted revision and the served client, apart (N-42, N-43, N-51).
+        bootRev: typeof state.body.bootRev === 'string' ? state.body.bootRev : null,
+        servedRev: typeof state.body.build?.rev === 'string' ? state.body.build.rev : null,
         ...(missed
           ? { liveMissed: missed }
           : { version: 'a build from before doctor existed — restart it onto this checkout for the live rows' }),
@@ -274,6 +277,7 @@ export async function doctorVerb(argv, ctx) {
       // client was built from — the console's own `distRev`, read off disk (#151).
       skillCopy: () => skillCopies.skillCopyReport({
         configDirs: skillCopies.claudeConfigDirs(),
+        copyRoot: ctx.root,
         consoleRev: readText(join(ctx.root, 'viewer', 'client', 'dist', '.build-rev')),
       }),
       unit: async () => {

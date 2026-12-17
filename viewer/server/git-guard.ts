@@ -37,7 +37,7 @@
  * cannot be steered by what it reads.
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
@@ -222,14 +222,19 @@ export function gitDirsOf(tree: string): { gitDir: string; commonDir: string } |
   return { gitDir, commonDir };
 }
 
+/** One guarded entry of a tree's local config, and the file it was read from. */
+export type TreeConfigEntry = { entry: string; key: string; value: string; file: string };
+
 /**
  * The guarded entries a working tree's LOCAL config holds — the repository's
- * `config`, the worktree's `config.worktree`, and what they include — each as
- * `key=value`. The operator's global and system files are not read: a session
- * reaching those is outside a run tree, and the console's own git never reads
- * the system file at all.
+ * `config`, the common `config.worktree`, the worktree's own `config.worktree`,
+ * and what they include — each with the FILE it came from (steady-console phase
+ * 22, #460: a submodule's own config is its common dir's `config`, which every
+ * run sharing that module reads). The operator's global and system files are
+ * not read: a session reaching those is outside a run tree, and the console's
+ * own git never reads the system file at all.
  */
-export function readTreeConfig(tree: string): string[] {
+export function treeConfigEntries(tree: string): TreeConfigEntry[] {
   const dirs = gitDirsOf(tree);
   if (!dirs) return [];
   // The repository's file, then the worktree's own — built one by one, not as a
@@ -238,19 +243,28 @@ export function readTreeConfig(tree: string): string[] {
   files.add(join(dirs.commonDir, CONFIG_FILE));
   files.add(join(dirs.commonDir, WORKTREE_CONFIG_FILE));
   files.add(join(dirs.gitDir, WORKTREE_CONFIG_FILE));
-  const out = new Set<string>();
+  const out = new Map<string, TreeConfigEntry>();
   for (const file of files) {
     for (const entry of readConfigFile(file, 'all')) {
-      if (guardedKey(entry.key)) out.add(`${entry.key}=${entry.value}`);
+      const pair = `${entry.key}=${entry.value}`;
+      if (guardedKey(entry.key) && !out.has(pair)) out.set(pair, { entry: pair, key: entry.key, value: entry.value, file: entry.file });
     }
   }
-  return [...out].sort();
+  return [...out.values()].sort((a, b) => a.entry.localeCompare(b.entry));
+}
+
+/** `treeConfigEntries` as `key=value` lines — what a baseline holds. */
+export function readTreeConfig(tree: string): string[] {
+  return [...new Set(treeConfigEntries(tree).map((e) => e.entry))].sort();
 }
 
 /**
  * The working trees a lane's session can reach: its root, and each repository
  * its scope names under it — every submodule `.gitmodules` lists when the
- * scope is `all` or unstated. A path that leaves the root is not one.
+ * scope is `all` or unstated. A path that leaves the root is not one — and
+ * neither is one reached through a symbolic link: a mirror's layout links
+ * (steady-console phase 19, #516) are the SHARED checkout's repositories, whose
+ * config and `index.lock` are nobody's in this run.
  */
 export function configTreesOf(root: string, scope: readonly string[]): string[] {
   const all = !scope.length || scope.includes('all');
@@ -260,9 +274,56 @@ export function configTreesOf(root: string, scope: readonly string[]): string[] 
   const out = [root];
   for (const rel of paths) {
     if (!rel || isAbsolute(rel) || rel.split('/').includes('..')) continue;
+    if (linkedUnder(root, rel)) continue;
     out.push(join(root, rel));
   }
   return [...new Set(out)];
+}
+
+/**
+ * Every git working tree a session can reach under `root`, whatever its
+ * phase's scope (steady-console phase 24, #534, N-29): the root, and each
+ * POPULATED path `.gitmodules` lists — a submodule that holds a `.git` — read
+ * again inside each one, so a nested submodule is a tree too. Scope still
+ * decides admission and the lease (`configTreesOf`); it no longer decides
+ * which trees the console audits after a session: the planted-config
+ * baseline, the origin pins, the orphan index locks and the unpushed record
+ * read this. A path that leaves its tree or is reached through a symbolic link
+ * is not one, as in `configTreesOf`. Bounded: eight levels, 256 trees.
+ */
+export function auditTreesOf(root: string): string[] {
+  const out: string[] = [root];
+  const seen = new Set(out);
+  for (let at = 0, depth = new Map([[root, 0]]); at < out.length && out.length < 256; at += 1) {
+    const tree = out[at]!;
+    const level = depth.get(tree) ?? 0;
+    if (level >= 8) continue;
+    for (const entry of readConfigFile(join(tree, '.gitmodules'), 'plain')) {
+      if (!/^submodule\..+\.path$/.test(entry.key)) continue;
+      const rel = entry.value;
+      if (!rel || isAbsolute(rel) || rel.split('/').includes('..') || linkedUnder(tree, rel)) continue;
+      const sub = join(tree, rel);
+      if (seen.has(sub) || !gitDirsOf(sub)) continue;
+      seen.add(sub);
+      depth.set(sub, level + 1);
+      out.push(sub);
+    }
+  }
+  return out;
+}
+
+/** Is any step of `rel` under `root` a symbolic link? */
+function linkedUnder(root: string, rel: string): boolean {
+  let at = root;
+  for (const step of rel.split('/').filter(Boolean)) {
+    at = join(at, step);
+    try {
+      if (lstatSync(at).isSymbolicLink()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 /** What a set of trees' guarded config reads as, per tree. */
@@ -277,8 +338,12 @@ export function treeConfigBaseline(trees: readonly string[]): TreeConfigBaseline
   return out;
 }
 
-/** One guarded entry a tree holds now that it did not hold at the baseline. */
-export type PlantedConfig = { tree: string; entry: string; key: string };
+/**
+ * One guarded entry a tree holds now that it did not hold at the baseline —
+ * with its value and the config file that holds it, so a person's Remove can
+ * unset exactly that entry (steady-console phase 22, #460).
+ */
+export type PlantedConfig = { tree: string; entry: string; key: string; value: string; file: string };
 
 /**
  * The guarded entries that APPEARED (or changed value) in each tree since the
@@ -288,11 +353,38 @@ export function plantedSince(baseline: TreeConfigBaseline): PlantedConfig[] {
   const out: PlantedConfig[] = [];
   for (const [tree, before] of baseline) {
     const had = new Set(before);
-    for (const entry of readTreeConfig(tree)) {
-      if (!had.has(entry)) out.push({ tree, entry, key: entry.slice(0, entry.indexOf('=')) });
+    for (const now of treeConfigEntries(tree)) {
+      if (!had.has(now.entry)) out.push({ tree, entry: now.entry, key: now.key, value: now.value, file: now.file });
     }
   }
   return out;
+}
+
+/**
+ * Unset exactly ONE planted entry — its key at its value, in the file that
+ * holds it — through the console's hardened git, then read the file back
+ * (steady-console phase 22, #460). `removed` is the read-back's answer, never
+ * git's exit code: an entry an include carried, or one written twice, is still
+ * there when git says it succeeded. The shell seam is imported where it is
+ * used, because `shell.ts` imports this module for `hardenedGitEnv`; the git
+ * call itself is the worktree module's `unsetConfigEntry`.
+ */
+export async function unsetPlanted(
+  planted: Pick<PlantedConfig, 'tree' | 'key' | 'value' | 'file'>,
+): Promise<{ removed: boolean; detail: string }> {
+  const holds = (): boolean => readConfigFile(planted.file, 'plain')
+    .some((e) => e.key === planted.key && e.value === planted.value);
+  if (!holds()) return { removed: true, detail: 'already absent' };
+  // Through the worktree module, the one place the console writes to a
+  // repository (`never-push.test.ts`); imported where it is used, because
+  // `shell.ts` imports this module for `hardenedGitEnv`.
+  const { unsetConfigEntry } = await import('./runner/worktree.ts');
+  const run = await unsetConfigEntry(planted.tree, planted.file, planted.key, planted.value);
+  const removed = !holds();
+  return {
+    removed,
+    detail: removed ? `unset in ${planted.file}` : (run.stderr || run.stdout || 'git config left it in place').trim().slice(0, 300),
+  };
 }
 
 /* ------------------------------------------------------------------ *

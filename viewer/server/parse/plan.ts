@@ -14,7 +14,7 @@ import {
   type FrontMatter,
 } from './frontmatter.ts';
 import {
-  sections, findSection, labelledBullets, bullet, tableAfter, plainCell,
+  sections, findSection, labelledBullets, bullet, bulletExact, tableAfter, plainCell,
   type Section,
 } from './markdown.ts';
 import { wantsDefaultCheckout, ISOLATION_DIRECTIVES } from '../../shared/worktree-model.js';
@@ -33,7 +33,7 @@ import { reasonAllowed, type WhyPerson } from '../../shared/turn-model.js';
 import { parseDecisionsTable } from '../../shared/decisions-model.js';
 import { parseErrandsTable, type ErrandsTable } from './errands.ts';
 import { inPlanReviewers, PERMISSION_MODES, withWindowNote } from '../../shared/run-settings.js';
-import { pluginEntriesFor, pluginKindsOf, pluginWordsOf } from '../../shared/plugin-sets.js';
+import { pluginEntriesFor, pluginKindsOf, pluginWordsOf, isSkillName } from '../../shared/plugin-sets.js';
 import { MODELS_ENV_FALLBACK, type ModelsEnv } from '../runner/models.ts';
 import { MODEL_POLICIES, type ModelPolicy } from '../../shared/run-lifecycle.js';
 import type { DecisionRow } from '../../shared/decisions-model.js';
@@ -509,6 +509,20 @@ function dashNormalise(text: string): string {
 }
 
 /** `1-7 (+8-10)` → `[1..7, 8..10]`; `—` → `[]` (engine rule, verbatim). */
+/**
+ * The CI check a §Verification line may take its verdict from (steady-console
+ * phase 47, #699): the line's LAST comment, `# ci: <check>` — a `#` that
+ * begins a word, `ci:`, then the check run's name to the end of the line,
+ * holding no `#`. Bash ignores the comment, so the line runs unchanged
+ * wherever CI's verdict is not taken. Null for a line without one.
+ * `phase-graph.sh --verify-ci` reads the same grammar, held to this by
+ * `viewer/test/engine-parity.test.ts`.
+ */
+export function ciMarkOf(command: string): string | null {
+  return CI_MARK.exec(command)?.[1] ?? null;
+}
+const CI_MARK = /(?:^|\s)#\s*ci:\s*([^#\s][^#]*?)\s*$/;
+
 export function parseDependsOn(cell: string): number[] {
   const raw = dashNormalise(cell).replace(/[^0-9-]+/g, ' ');
   const out: number[] = [];
@@ -856,7 +870,9 @@ function parseSessionBudget(section?: Section): SessionBudget {
   // stops a loose `mcp` match swallowing backticked tokens out of unrelated
   // budget prose; strictness about the asterisks bought nothing and cost that.
   const skillsLine = /(?:\*\*)?Skills \(every session\):?(?:\*\*)?\s*(.+)/i.exec(flat)?.[1] ?? '';
-  const skills = [...skillsLine.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim());
+  // The line stays one line, and only skill-shaped tokens are kept (#518): a
+  // backticked code identifier is prose, never a skill.
+  const skills = [...skillsLine.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim()).filter(isSkillName);
   // `plan_plugins()`: the bold label is required (the strict phrase), the words
   // after it up to the next directive — `splitDirectives` has already cut at ` · `.
   const plugins = pluginWordsOf(/\*\*Plugins:?\*\*:?(.*)$/im.exec(flat)?.[1]);
@@ -1234,11 +1250,28 @@ function mcpPolicyBullet(block: string): McpPolicy | undefined {
   return mcpPolicyOf(firstMatch(block, MCP_POLICY_BULLET_RE));
 }
 
-/** The phase's `- **Skills:** \`a\`, \`b\`` names, or undefined when it names none — `mcpBullet`'s twin. */
+/**
+ * The phase's `- **Skills:** \`a\`, \`b\`` names, or undefined when it names
+ * none — `skills_directive`'s twin (#518): the bullet's body WITH its
+ * continuation lines (the rule `out_of_scope_directive` reads by: everything
+ * up to the next top-level bullet that opens with a bold label), and only
+ * tokens shaped like a skill name (`isSkillName`) kept — a backticked code
+ * identifier or table name on the bullet is prose, never a skill.
+ */
 function skillsBullet(block: string): string[] | undefined {
-  const body = firstMatch(block, SKILLS_BULLET_RE);
-  if (body === undefined) return undefined;
-  const names = [...body.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim()).filter(Boolean);
+  const lines = block.split('\n');
+  const body: string[] = [];
+  let inBullet = false;
+  let fence = false;
+  for (const line of lines) {
+    if (/^[ \t]*(```|~~~)/.test(line)) fence = !fence;
+    if (inBullet && !fence && /^[-*][ \t]+\*\*/.test(line)) break;
+    if (inBullet) { const t = line.trim(); if (t) body.push(t); continue; }
+    const m = SKILLS_BULLET_RE.exec(line);
+    if (m) { const t = (m[1] ?? '').trim(); if (t) body.push(t); inBullet = true; }
+  }
+  const names = [...body.join('\n').matchAll(/`([^`]+)`/g)]
+    .map((m) => m[1].trim()).filter(isSkillName);
   return names.length ? [...new Set(names)] : undefined;
 }
 
@@ -1921,7 +1954,11 @@ export function parsePlan(text: string, slug: string, path: string): Plan {
       files: bullet(bullets, 'Files'),
       steps: bullet(bullets, 'Steps'),
       exitCriteria: bullet(bullets, 'Exit criteria'),
-      verification: bullet(bullets, 'Verification'),
+      // The label EXACTLY, never a longer directive that begins with the word:
+      // `bullet`'s prefix match took a `- **Verification tier:**` bullet for
+      // the whole field when the tier bullet came first and dropped the
+      // phase's commands (#577).
+      verification: bulletExact(bullets, 'Verification'),
       // Bring-up, run before §Verification and never part of the verdict.
       // Distinct prefix from both `Verification` and `Verify in`, so
       // `bullet()`'s prefix match cannot confuse the three. The plan-wide

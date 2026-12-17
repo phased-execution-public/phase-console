@@ -311,8 +311,8 @@ load ../helpers/outcome_helper
   unset PE_TRACE_ID PE_SPAN_ID
   run pe_outcome demo 5 partial --reason budget
   [ "$status" -eq 0 ]
-  ! grep -q '"trace"' "$PE_OUTCOME_FILE"
-  ! grep -q '"span"' "$PE_OUTCOME_FILE"
+  ! grep -q '"trace"' "$PE_OUTCOME_FILE" || false
+  ! grep -q '"span"' "$PE_OUTCOME_FILE" || false
 }
 
 @test "outcome: a span with no trace carries neither — half a join is not a join" {
@@ -320,5 +320,5 @@ load ../helpers/outcome_helper
   export PE_SPAN_ID="fedcba9876543210"
   run pe_outcome demo 5 partial --reason budget
   [ "$status" -eq 0 ]
-  ! grep -q '"span"' "$PE_OUTCOME_FILE"
+  ! grep -q '"span"' "$PE_OUTCOME_FILE" || false
 }

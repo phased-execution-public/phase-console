@@ -132,7 +132,7 @@ export type DoctorDeps = {
   environment: () => EnvIssue[];
   /** A console on the instance's port: reachable, healthy, and whether its dist is stale. `null` = nothing answered. */
   /** `liveMissed`: the console answered `/api/state` but its doctor did not answer (#279). */
-  console: () => Promise<{ healthy: boolean; serverStale?: boolean; version?: string; liveMissed?: string } | null>;
+  console: () => Promise<{ healthy: boolean; serverStale?: boolean; version?: string; bootRev?: string | null; servedRev?: string | null; liveMissed?: string } | null>;
   /**
    * `process.execArgv` of the console the report is about (#71). Absent means
    * THIS process's own in `console` mode — the running console builds those
@@ -182,6 +182,8 @@ export type UnitArgsView = {
   nodeArgs: string[];
   expected: string[];
   why?: string;
+  /** The ProcessType the plist names; null when none — launchd's light limits (verify-slowness). */
+  processType?: string | null;
 };
 
 /** A verdict that says the probe could not be asked here. */
@@ -489,7 +491,7 @@ export function environmentVerdict(issues: EnvIssue[]): ProbeVerdict {
 }
 
 export function consoleVerdict(
-  state: { healthy: boolean; serverStale?: boolean; version?: string; liveMissed?: string } | null, port: number | undefined,
+  state: { healthy: boolean; serverStale?: boolean; version?: string; bootRev?: string | null; servedRev?: string | null; liveMissed?: string } | null, port: number | undefined,
 ): ProbeVerdict {
   if (!state) return skipped(`no console is answering on :${port ?? '?'} — the machine rows above were read from disk`);
   // The console is up and its doctor did not answer: its live rows — the ones
@@ -503,9 +505,17 @@ export function consoleVerdict(
     };
   }
   if (!state.healthy) return { status: 'fail', ok: false, reason: `the console on :${port} reports itself degraded` };
+  // The booted revision (the code the process loaded) and the served client
+  // (what a build may have moved since) are two facts (N-42, N-43, N-51).
+  const named = state.bootRev !== undefined || state.servedRev !== undefined;
+  const at = (rev: string | null | undefined) => (rev ? rev.slice(0, 12) : null);
+  const booted = at(state.bootRev);
+  const served = at(state.servedRev);
+  const revisions = !named ? '' : `, ${booted ? `booted ${booted}` : 'booted an unknown revision'}, ${served ? `serves client ${served}` : 'serves an unknown client'}`
+    + (booted && served && booted !== served ? ' — two revisions: a build or a checkout moved one without the other' : '');
   return {
     status: 'ok', ok: true,
-    reason: `answering on :${port}${state.version ? `, ${state.version}` : ''}${state.serverStale ? ' — its server code is older than its checkout (restart to pick it up)' : ''}`,
+    reason: `answering on :${port}${named ? revisions : state.version ? `, ${state.version}` : ''}${state.serverStale ? ' — its server code is older than its checkout (restart to pick it up)' : ''}`,
     ...(state.serverStale ? { warnings: ['server code is stale — restart the console'] } : {}),
   };
 }

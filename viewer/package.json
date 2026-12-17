@@ -1,6 +1,6 @@
 {
   "name": "phase-console",
-  "version": "9.0.0",
+  "version": "9.1.0",
   "private": true,
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node scripts/check-stamp.mjs && node server/index.ts",
-    "test": "mkdir -p .cache && node --test --test-concurrency=4 --test-timeout=600000 --test-force-exit --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./test/suite-ledger.mjs --test-reporter-destination=.cache/suite-ledger.tsv \"test/*.test.ts\"",
+    "test": "mkdir -p .cache && node --test --import=./test/flush-stdout.mjs --test-concurrency=4 --test-timeout=600000 --test-force-exit --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./test/suite-ledger.mjs --test-reporter-destination=.cache/suite-ledger.tsv \"test/*.test.ts\"",
     "typecheck": "npm run typecheck:client && npm run typecheck:server",
     "typecheck:client": "tsc -p client/tsconfig.json --noEmit --incremental --tsBuildInfoFile .cache/tsc-client.tsbuildinfo && tsc -p client/tsconfig.sw.json --noEmit --incremental --tsBuildInfoFile .cache/tsc-sw.tsbuildinfo",
     "typecheck:server": "tsc -p server/tsconfig.json --noEmit --incremental --tsBuildInfoFile .cache/tsc-server.tsbuildinfo",

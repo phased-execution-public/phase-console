@@ -192,6 +192,22 @@ test('RET-5 — the console log past its cap is reported oversized, never delete
   assert.equal(rows[0].kind, 'oversized', 'only the writer that owns the file may rotate it');
 });
 
+test('RET-5b — a rotated console log generation past the cap flags nothing (steady-console phase 7, N-61)', () => {
+  const dir = fixture();
+  const instance = join(dir, 'state');
+  mkdirSync(instance, { recursive: true });
+  // The writer's own rotation left these: a plain `.1` and the compressed rest. A sweep that
+  // flagged them said the same thing every day about files nothing could shrink.
+  for (const name of ['console.log.1', 'console.log.2.gz', 'console.log.3.gz', 'console.log.4.gz', 'console.log.5.gz']) {
+    plant(join(instance, name), 500);
+  }
+  const policy = sanitiseRetention({ consoleLogMaxBytes: 100 } as never);
+  const inventory = collectRetention({ instanceDir: instance, runsDir: null });
+  assert.equal(actionsFor(planRetention(inventory, policy, NOW), 'console-log').length, 0);
+  assert.equal(retentionReport(inventory, policy, NOW).sinks.find((one) => one.sink === 'console-log')!.files, 5,
+    'the generations still count toward the sink\'s bytes');
+});
+
 test('RET-6 — rulings are never pruned; past the cap they are reported and left', () => {
   const dir = fixture();
   const runs = join(dir, 'runs');
@@ -734,20 +750,22 @@ test('RET-WT — a kept run worktree has its own byte and age budget in the repo
   assert.ok(records.bytes < 1024 * 1024, 'the run-records cap still counts records, and the trees are their own row');
 
   // The AGE budget: the 40-day tree is past 14 days; the live one never is.
-  const byAge = actionsFor(report.actions, 'run-worktrees');
-  assert.deepEqual(byAge.map((one) => one.path), [oldTree]);
-  assert.equal(byAge[0].kind, 'oversized', 'reported, never deleted by the sweep');
-  assert.match(byAge[0].why, /past 14 days/);
+  // steady-console phase 7 (N-61): the planner raises no action for a kept tree; the report lists it.
+  assert.deepEqual(actionsFor(report.actions, 'run-worktrees'), []);
+  assert.deepEqual(report.keptTrees.map((one) => one.path), [oldTree]);
+  assert.match(report.keptTrees[0]!.why, /past 14 days/);
 
   // The BYTE budget: over the KEPT trees — finished runs', measured — oldest
   // first until they fit. A live run's checkout is in use, not kept, and an
   // unmeasured tree has no bytes to be over budget with.
   const tight = planRetention(inventory, { ...RETENTION_DEFAULTS, runWorktreeRetainDays: 100, runWorktreesMaxBytes: 50 * 1024 * 1024 }, NOW);
-  assert.deepEqual(actionsFor(tight, 'run-worktrees').map((one) => one.path).sort(), [newTree, oldTree].sort());
-  assert.ok(actionsFor(tight, 'run-worktrees').every((one) => one.kind === 'oversized' && one.path !== liveTree));
+  assert.deepEqual(actionsFor(tight, 'run-worktrees'), []);
+  const tightReport = retentionReport(inventory, { ...RETENTION_DEFAULTS, runWorktreeRetainDays: 100, runWorktreesMaxBytes: 50 * 1024 * 1024 }, NOW);
+  assert.deepEqual(tightReport.keptTrees.map((one) => one.path).sort(), [newTree, oldTree].sort());
+  assert.ok(tightReport.keptTrees.every((one) => one.path !== liveTree));
 
-  // And nothing the executor does to an `oversized` row touches the tree.
-  applyRetention(actionsFor(tight, 'run-worktrees'));
+  // And nothing the executor does touches the tree.
+  applyRetention(report.actions);
   assert.ok(existsSync(join(oldTree, 'integration')), 'the sweep never removes a checkout');
 });
 

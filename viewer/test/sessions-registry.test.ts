@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const {
   SessionRegistry, HEARTBEAT_PERSIST_MS, LIVE_WINDOW_MS, RETAIN_ENDED_MS, RETAIN_SILENT_MS,
@@ -1055,7 +1056,7 @@ test('ACC-10.7 (FLT-8): an event from a directory under neither of two consoles 
     return dir;
   });
   const hook = new URL('../../scripts/session-hook.sh', import.meta.url).pathname;
-  const fire = (sessionId: string, cwd: string) => spawnSync('bash', [hook], {
+  const fire = (sessionId: string, cwd: string) => spawnSync(vettedBash(), [hook], {
     input: JSON.stringify({ session_id: sessionId, cwd, hook_event_name: 'SessionStart', source: 'startup' }),
     env, encoding: 'utf8',
   });

@@ -46,9 +46,17 @@ export function holdsSecret(kind: AccountKind): boolean {
   return kind !== 'default' && kind !== 'profile';
 }
 
+/**
+ * A person's *Not used here* (steady-console phase 27, N-26): when, and who. While it stands the
+ * account is in no pool and raises no item on this console; the CLI's login is untouched.
+ */
+export type NotUsedMark = { at: string; by: string };
+
 export type AccountMeta = {
   id: string;
   kind: AccountKind;
+  /** A person marked it not used on this console (N-26) — out of every pool and every item while it stands. */
+  notUsed?: NotUsedMark;
   /** What the operator called it — required for tokens, optional elsewhere. */
   name?: string;
   /** From `claude auth status` / `.claude.json` after a login completes. */
@@ -134,6 +142,8 @@ type RegistryFile = {
    * the reason `defaultName` is one: the default has no stored row.
    */
   overage?: Record<string, OverageSetting>;
+  /** The machine login's *Not used here* mark (steady-console phase 27, N-26) — top-level for the reason `defaultName` is. */
+  defaultNotUsed?: NotUsedMark;
 };
 
 /**
@@ -147,6 +157,7 @@ export class AccountStore {
   private accounts: AccountMeta[] = [];
   private retiredIds: string[] = [];
   private machineName: string | undefined;
+  private machineNotUsed: NotUsedMark | undefined;
   private overageRows: Record<string, OverageSetting> = {};
   /**
    * Rows of a kind this edition does not know — a Pro console's API-key accounts read by a
@@ -165,6 +176,7 @@ export class AccountStore {
     this.accounts = read.accounts;
     this.retiredIds = read.retired;
     this.machineName = read.defaultName;
+    this.machineNotUsed = read.defaultNotUsed;
     this.overageRows = read.overage;
     this.foreignRows = read.foreign;
     if (read.version !== null && read.version < REGISTRY_VERSION) this.upgrade(read.version);
@@ -206,6 +218,16 @@ export class AccountStore {
 
   setDefaultName(name: string | undefined): void {
     this.machineName = name?.trim() ? name.trim() : undefined;
+    this.persist();
+  }
+
+  /** The machine login's *Not used here* mark, when a person set one (N-26). */
+  get defaultNotUsed(): NotUsedMark | undefined {
+    return this.machineNotUsed;
+  }
+
+  setDefaultNotUsed(mark: NotUsedMark | undefined): void {
+    this.machineNotUsed = mark;
     this.persist();
   }
 
@@ -331,6 +353,7 @@ export class AccountStore {
       version: REGISTRY_VERSION,
       accounts: [...this.accounts, ...(this.foreignRows as AccountMeta[])],
       ...(this.machineName ? { defaultName: this.machineName } : {}),
+      ...(this.machineNotUsed ? { defaultNotUsed: this.machineNotUsed } : {}),
       ...(this.retiredIds.length ? { retired: this.retiredIds } : {}),
       ...(Object.keys(this.overageRows).length ? { overage: this.overageRows } : {}),
     };
@@ -373,6 +396,7 @@ function asReadRow(meta: AccountMeta): AccountMeta {
 
 type RegistryRead = {
   accounts: AccountMeta[]; defaultName: string | undefined; retired: string[]; overage: Record<string, OverageSetting>;
+  defaultNotUsed?: NotUsedMark;
   /** Rows of a kind this edition does not know, kept verbatim (`AccountStore.foreignRows`). */
   foreign: unknown[];
   /** The version the file said — null when there was no file to read. */
@@ -397,6 +421,9 @@ function readRegistry(file: string = REGISTRY_FILE): RegistryRead {
         defaultName: typeof parsed.defaultName === 'string' && parsed.defaultName.trim()
           ? parsed.defaultName.trim()
           : undefined,
+        ...(parsed.defaultNotUsed && typeof parsed.defaultNotUsed.at === 'string'
+          ? { defaultNotUsed: { at: parsed.defaultNotUsed.at, by: String(parsed.defaultNotUsed.by ?? 'operator') } }
+          : {}),
         retired: (Array.isArray(parsed.retired) ? parsed.retired : [])
           .filter((id): id is string => typeof id === 'string' && ACCOUNT_ID_RE.test(id)),
         overage: readOverage(parsed.overage),

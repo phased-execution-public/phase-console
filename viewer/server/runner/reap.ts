@@ -47,6 +47,19 @@
  * touched, and nothing the reaper did not record while the session lived.
  *
  * Every reap is logged `session.reaped`, naming the pids and their commands.
+ *
+ * The same record answers what a session LEFT RUNNING (steady-console phase
+ * 14, #451 #469 #475): `liveJobsOf`, the fact a kept lane holds its tree on
+ * while the job lives, and the job its own resume is told about.
+ *
+ * A session whose PROCESS outlives its word is one more such job
+ * (steady-console phase 15, #503): its input closed with the turn's result in
+ * and an outcome recorded, and the CLI still waits on a shell it ran in the
+ * background. The spawn resolves without it and hands the leader here
+ * (`linger`): it is sampled on, answered by `liveJobsOf` as its session's job,
+ * and ended through the ladder with its group at the CLI's own ceiling — or
+ * before its phase boards or verifies again (`endLingering`) — logged
+ * `session.reaped {when: lingered}`, its orphans judged as `ended` judges them.
  */
 
 import { readFileSync } from 'node:fs';
@@ -132,8 +145,15 @@ type Tracked = {
   endedAt?: number;
   /** Spared until — a parked session's detached jobs. */
   spareUntil?: number;
+  /** A leader that outlived its settle (#503): ended through the ladder at this instant (ms) if still alive. */
+  lingerUntil?: number;
+  /** …and whether its session parked, read when it lingered: its jobs spared, as `ended` spares a park's. */
+  lingerSpare?: boolean;
   seen: Map<number, Seen>;
 };
+
+/** Why a lingering leader was ended (#503): its ceiling, or its phase boarding or verifying again. */
+export type LingerEnd = 'ceiling' | 'boarding' | 'verification';
 
 /** What one reap ended. */
 export type Reaped = { pid: number; command: string; ending: string };
@@ -195,6 +215,46 @@ export function keptBy(rows: readonly ProcessRow[], seen: ReadonlyMap<number, Se
   return kept;
 }
 
+/** A job a session left running, as a kept lane records it (steady-console phase 14). */
+export type LiveJob = { pid: number; command: string; startedAt: string | null };
+
+/** One session's span for `liveJobs`: its leader, and when it began and ended (`to` absent while it lives), in ms. */
+export type SessionSpan = { leader: number; from: number; to?: number };
+
+/**
+ * The jobs a session started that are still alive (steady-console phase 14,
+ * #451 #469 #475) — read from the reaper's record and the clock, never from a
+ * ref's text alone:
+ *  1. every RECORDED descendant alive with the same start time, outside the
+ *     leader's own process group (that group ends with the session), and
+ *  2. any orphan (parent pid 1) started inside the session's span whose
+ *     command names a path the probe names, or whose pid it probes
+ *     (`namedByRefs`, stems included) — a job orphaned between two samples
+ *     was never recorded, and is the session's all the same.
+ * Only the top of each surviving tree is answered: the suite below a
+ * recorded shell is the same job. Pure.
+ */
+export function liveJobs(rows: readonly ProcessRow[], seen: ReadonlyMap<number, Seen>, span: SessionSpan, refs: readonly string[] = []): ProcessRow[] {
+  const outside = (row: ProcessRow): boolean => row.pid !== span.leader && row.pgid !== span.leader;
+  const jobs = new Map<number, ProcessRow>();
+  for (const row of rows) {
+    const was = seen.get(row.pid);
+    if (!was || !outside(row)) continue;
+    if (was.startedMs !== null && row.startedMs !== null && Math.abs(was.startedMs - row.startedMs) > 1_000) continue;
+    jobs.set(row.pid, row);
+  }
+  const { paths, pids } = namedByRefs(refs);
+  if (paths.length || pids.length) {
+    const inSpan = (row: ProcessRow): boolean => row.startedMs !== null && row.startedMs >= span.from - 1_000
+      && (span.to === undefined || row.startedMs <= span.to + 1_000);
+    for (const row of rows) {
+      if (row.ppid !== 1 || jobs.has(row.pid) || !outside(row) || !inSpan(row)) continue;
+      if (pids.includes(row.pid) || paths.some((path) => row.command.includes(path))) jobs.set(row.pid, row);
+    }
+  }
+  return [...jobs.values()].filter((row) => !jobs.has(row.ppid));
+}
+
 export type ReaperDeps = {
   table?: () => Promise<ProcessRow[] | null>;
   /** Ends one process and its group; the ladder with no interrupt rung by default. */
@@ -218,7 +278,67 @@ export class SessionReaper {
   private now(): number { return this.deps.now?.() ?? Date.now(); }
 
   private table(): Promise<ProcessRow[] | null> {
-    return (this.deps.table ?? processTable)().catch(() => null);
+    return (this.deps.table ?? processTable)().catch(() => null).then((rows) => {
+      if (rows) this.lastTable = { rows, at: this.now() };
+      return rows;
+    });
+  }
+
+  /** The last process table read, and when — `liveJobsOf` reuses one at most `REAP_SAMPLE_MS` old. */
+  private lastTable: { rows: readonly ProcessRow[]; at: number } | null = null;
+
+  /**
+   * Which of these recorded jobs still run — the same pid with the same start
+   * time (steady-console phase 14, #475). Read from the process table alone,
+   * so a keep recorded before a console restart is still answered for. A table
+   * `ps` could not give answers every job alive: the rule's default is the
+   * keep, until a reading says otherwise.
+   */
+  async stillRunning(jobs: readonly LiveJob[]): Promise<LiveJob[]> {
+    if (!jobs.length) return [];
+    const cached = this.lastTable && this.now() - this.lastTable.at <= REAP_SAMPLE_MS ? this.lastTable.rows : null;
+    const table = cached ?? await this.table();
+    if (!table) return [...jobs];
+    return jobs.filter((job) => table.some((row) => row.pid === job.pid && (job.startedAt === null || row.startedMs === null
+      || Math.abs(Date.parse(job.startedAt) - row.startedMs) <= 1_000)));
+  }
+
+  /**
+   * The jobs session `sessionId` started that are still alive (steady-console
+   * phase 14, #451 #469 #475): `liveJobs` over every leader that ran under the
+   * id — a resume keeps its session's id — with `probe` (the refs a park
+   * names; by default the ones `keep` was told) naming what an orphan the
+   * samples missed would carry. Read from one process table at most
+   * `REAP_SAMPLE_MS` old. Empty when the reaper never saw the session (a
+   * console restarted since): it answers only for what it recorded.
+   */
+  async liveJobsOf(sessionId: string | null | undefined, probe?: readonly string[]): Promise<LiveJob[]> {
+    if (!sessionId) return [];
+    const sessions = [...this.sessions.values()].filter((session) => session.sessionId === sessionId);
+    if (!sessions.length) return [];
+    const cached = this.lastTable && this.now() - this.lastTable.at <= REAP_SAMPLE_MS ? this.lastTable.rows : null;
+    const table = cached ?? await this.table();
+    if (!table) return [];
+    const refs = probe ?? this.keptRefs(sessionId);
+    const out = new Map<number, LiveJob>();
+    for (const session of sessions) {
+      const span: SessionSpan = { leader: session.leader, from: session.startedAt, ...(session.endedAt !== undefined ? { to: session.endedAt } : {}) };
+      const found = liveJobs(table, session.seen, span, refs);
+      // A leader that outlived its settle is its session's job (#503), and the
+      // shell it waits on below it is the same job: the top is answered.
+      const self = session.lingerUntil !== undefined && session.endedAt === undefined ? this.leaderRow(session, table) : null;
+      for (const row of self ? [self, ...found.filter((job) => job.ppid !== self.pid)] : found) {
+        out.set(row.pid, { pid: row.pid, command: row.command.slice(0, 200), startedAt: row.startedMs === null ? null : new Date(row.startedMs).toISOString() });
+      }
+    }
+    return [...out.values()];
+  }
+
+  /** The session's leader in a table, by pid and a start inside its first seconds — never a recycled pid. */
+  private leaderRow(session: Tracked, table: readonly ProcessRow[]): ProcessRow | null {
+    const row = table.find((one) => one.pid === session.leader);
+    if (!row) return null;
+    return row.startedMs === null || Math.abs(row.startedMs - session.startedAt) <= 60_000 ? row : null;
   }
 
   private end(pid: number): Promise<string> {
@@ -236,6 +356,7 @@ export class SessionReaper {
   async observe(rows?: readonly ProcessRow[] | null): Promise<void> {
     const live = [...this.sessions.values()].filter((session) => session.endedAt === undefined);
     if (!live.length) return;
+    if (rows) this.lastTable = { rows, at: this.now() };
     const table = rows ?? await this.table();
     if (!table) return;
     for (const session of live) {
@@ -277,9 +398,13 @@ export class SessionReaper {
    */
   async ended(leader: number, opts: { spare?: boolean } = {}): Promise<Reaped[]> {
     const session = this.sessions.get(leader);
-    if (!session) return [];
+    // Once: a lingering leader the reaper ended itself has been judged (#503).
+    if (!session || session.endedAt !== undefined) return [];
     session.endedAt = this.now();
-    if (opts.spare) session.spareUntil = session.endedAt + REAP_SPARE_MS;
+    // A lingering session's park was read when it lingered: the runner has consumed the file since.
+    const spare = opts.spare === true || session.lingerSpare === true;
+    delete session.lingerUntil;
+    if (spare) session.spareUntil = session.endedAt + REAP_SPARE_MS;
     const reaped: Reaped[] = [];
     const table = await this.table();
     // The leader's own group — whatever stayed in the `claude` group.
@@ -288,9 +413,63 @@ export class SessionReaper {
       const ending = await this.end(leader);
       for (const row of members) reaped.push({ pid: row.pid, command: row.command.slice(0, 200), ending });
     }
-    if (!opts.spare && table) reaped.push(...await this.reapOrphans(session, table));
+    if (!spare && table) reaped.push(...await this.reapOrphans(session, table));
     this.report(session, reaped, 'ended');
     return reaped;
+  }
+
+  /**
+   * A session's leader outlived its settle (steady-console phase 15, #503):
+   * its input closed with its word recorded, and the CLI still waits on what it
+   * ran in the background. The reaper owns it from here — it is sampled on,
+   * `liveJobsOf` answers it as its session's job, and once `until` passes it is
+   * ended through the ladder with its group (`endLingering`). `spare` is the
+   * park `ended` would have read at its close.
+   */
+  linger(leader: number, until: number, opts: { spare?: boolean } = {}): void {
+    const session = this.sessions.get(leader);
+    if (!session || session.endedAt !== undefined) return;
+    session.lingerUntil = until;
+    if (opts.spare) session.lingerSpare = true;
+    this.arm();
+  }
+
+  /**
+   * End a lingering leader now (#503) — at its ceiling, or before its phase
+   * boards or verifies again, so a resume never meets its previous process:
+   * the leader and its group through the ladder, then what it left judged as
+   * `ended` judges it, once it is gone and its jobs are orphans. Logged
+   * `session.reaped {when: lingered, why}`. Nothing when it never lingered, or
+   * has ended already.
+   */
+  async endLingering(leader: number, why: LingerEnd): Promise<Reaped[]> {
+    const session = this.sessions.get(leader);
+    if (!session || session.endedAt !== undefined || session.lingerUntil === undefined) return [];
+    // Ended first, so a close that lands meanwhile finds it judged once.
+    session.endedAt = this.now();
+    delete session.lingerUntil;
+    if (session.lingerSpare) session.spareUntil = session.endedAt + REAP_SPARE_MS;
+    const before = await this.table();
+    const self = before ? this.leaderRow(session, before) : null;
+    const reaped: Reaped[] = [];
+    if (self) {
+      const group = before!.filter((row) => row.pid === leader || row.pgid === leader);
+      const ending = await this.end(leader);
+      for (const row of group) reaped.push({ pid: row.pid, command: row.command.slice(0, 200), ending });
+    }
+    const after = session.lingerSpare ? null : await this.table();
+    if (after) reaped.push(...await this.reapOrphans(session, after));
+    this.report(session, reaped, 'lingered', why);
+    return reaped;
+  }
+
+  /** The lingering leaders whose ceiling has passed, ended — on every sample. */
+  private async endDueLingerers(): Promise<void> {
+    const now = this.now();
+    for (const session of [...this.sessions.values()]) {
+      if (session.lingerUntil === undefined || session.endedAt !== undefined || now < session.lingerUntil) continue;
+      await this.endLingering(session.leader, 'ceiling');
+    }
   }
 
   /** The second pass: orphans of ended sessions still there, older than their session. */
@@ -331,10 +510,10 @@ export class SessionReaper {
     return out;
   }
 
-  private report(session: Tracked, reaped: readonly Reaped[], when: 'ended' | 'sweep'): void {
+  private report(session: Tracked, reaped: readonly Reaped[], when: 'ended' | 'sweep' | 'lingered', why?: LingerEnd): void {
     if (!reaped.length) return;
     log.warn('session.reaped', {
-      when, leader: session.leader,
+      when, ...(why ? { why } : {}), leader: session.leader,
       ...(session.sessionId ? { sessionId: session.sessionId } : {}),
       ...(session.slug ? { slug: session.slug } : {}),
       ...(session.phase !== undefined && session.phase !== null ? { phase: session.phase } : {}),
@@ -363,6 +542,7 @@ export class SessionReaper {
     this.timer = setInterval(() => {
       void (async () => {
         await this.observe();
+        await this.endDueLingerers();
         if (this.now() - this.lastSweep >= REAP_SWEEP_MS) await this.sweep();
         if (!this.sessions.size) this.stop();
       })().catch((error) => log.warn('session.reap-failed', { error: String(error) }));
@@ -378,6 +558,41 @@ export class SessionReaper {
   /** The refs a session's parks named — for a test, and for nothing else. */
   keptRefs(sessionId: string): string[] {
     return [...(this.keeps.get(sessionId)?.refs ?? [])];
+  }
+
+  /**
+   * Which session's tree this process was seen in (steady-console phase 18,
+   * N-33): the plan and phase of the session whose descendants held it — the
+   * same pid with the same start time — or null. What names the owner of a
+   * port a §Verification line found taken.
+   */
+  recordedBy(pid: number, startedMs: number | null): { leader: number; slug?: string; phase?: number | null } | null {
+    for (const session of this.sessions.values()) {
+      const seen = session.seen.get(pid);
+      if (!seen || (startedMs !== null && seen.startedMs !== null && seen.startedMs !== startedMs)) continue;
+      return {
+        leader: session.leader,
+        ...(session.slug ? { slug: session.slug } : {}),
+        ...(session.phase !== undefined ? { phase: session.phase } : {}),
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Every descendant recorded under a live session (steady-console phase 21,
+   * N-11) — the processes the load guard counts as this console's own even
+   * after a parent exit has handed them to init.
+   */
+  recordedPids(): number[] {
+    const out = new Set<number>();
+    for (const session of this.sessions.values()) {
+      // A live session's tree, and the detached jobs a parked one was spared for.
+      if (session.endedAt !== undefined && !(session.spareUntil !== undefined && session.spareUntil > this.now())) continue;
+      out.add(session.leader);
+      for (const pid of session.seen.keys()) out.add(pid);
+    }
+    return [...out];
   }
 
   /** What is tracked — for a test, and for nothing else. */

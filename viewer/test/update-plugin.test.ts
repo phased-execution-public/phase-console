@@ -34,12 +34,13 @@ import { fileURLToPath } from 'node:url';
 
 import {
   SCRIPTS_REF, SKILL_PLUGIN_ID, claudeConfigDirs, readSkillApi, readSkillCopy, sameCommit, skillApiVerdict,
-  skillCopyReport, skillCopyVerdict,
+  SKILL_TREE_PATHS, sameSkillTree, skillCopyReport, skillCopyVerdict,
 } from '../server/skill-copy.ts';
 import { doctorReport, skipped, type DoctorDeps } from '../server/doctor.ts';
 import { preludeFor, type PreludeDeps } from '../server/prelude.ts';
 import { buildInbox } from '../server/inbox.ts';
 import { closeoutPrompt, consoleSkillDirective } from '../server/runner/runner-core.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '..', '..');
@@ -123,24 +124,24 @@ test('UP-3: against the console’s distRev — the same commit is ok, another c
   assert.equal(sameCommit(OLD, NEW), false);
   assert.equal(sameCommit(null, NEW), null, 'an unknown side is no verdict');
 
-  const ok = skillCopyReport({ configDirs: [same], consoleRev: NEW });
+  const ok = skillCopyReport({ configDirs: [same], consoleRev: NEW, copyRoot: null });
   assert.deepEqual(ok.drift, []);
   const okRow = skillCopyVerdict(ok);
   assert.equal(okRow.status, 'ok');
   assert.ok(okRow.reason.includes(NEW.slice(0, 12)), okRow.reason);
 
-  const drifted = skillCopyReport({ configDirs: [same, behind], consoleRev: NEW });
+  const drifted = skillCopyReport({ configDirs: [same, behind], consoleRev: NEW, copyRoot: null });
   assert.deepEqual(drifted.drift.map((copy) => copy.configDir), [behind]);
   const red = skillCopyVerdict(drifted);
   assert.equal(red.status, 'fail');
   assert.ok(red.reason.includes(behind) && red.reason.includes(OLD.slice(0, 12)) && red.reason.includes(NEW.slice(0, 12)), red.reason);
   assert.match(red.reason, /update/);
 
-  const nothing = skillCopyVerdict(skillCopyReport({ configDirs: [configDir(root, '.claude-b', null)], consoleRev: NEW }));
+  const nothing = skillCopyVerdict(skillCopyReport({ configDirs: [configDir(root, '.claude-b', null)], consoleRev: NEW, copyRoot: null }));
   assert.equal(nothing.status, 'skip');
   assert.match(nothing.reason, /no plugin copy/);
 
-  const unbuilt = skillCopyVerdict(skillCopyReport({ configDirs: [behind], consoleRev: null }));
+  const unbuilt = skillCopyVerdict(skillCopyReport({ configDirs: [behind], consoleRev: null, copyRoot: null }));
   assert.equal(unbuilt.status, 'ok', 'a console that cannot say its own commit judges nothing');
 
   // In the report: a row of its own, after the hooks, never blocking.
@@ -160,6 +161,46 @@ test('UP-3: against the console’s distRev — the same commit is ok, another c
   assert.deepEqual(ids.slice(hooks, hooks + 3), ['hooks', 'presence', 'skill'], 'beside the other half of the Claude Code wiring');
   assert.equal((await doctorReport(doctorDeps())).rows.find((r) => r.id === 'skill')?.status, 'skip',
     'a deps builder that cannot read the copies says so');
+});
+
+/** A throwaway git repo with the skill's paths: A, B (only a console file moved), C (references/ moved). */
+function skillRepo(): { root: string; a: string; b: string; c: string } {
+  const root = temp('tree');
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  mkdirSync(join(root, 'references'), { recursive: true });
+  mkdirSync(join(root, 'viewer', 'server'), { recursive: true });
+  writeFileSync(join(root, 'SKILL.md'), 'skill\n');
+  writeFileSync(join(root, 'references', 'a.md'), 'one\n');
+  writeFileSync(join(root, 'viewer', 'server', 'x.ts'), 'one\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'a');
+  const a = git('rev-parse', 'HEAD');
+  writeFileSync(join(root, 'viewer', 'server', 'x.ts'), 'two\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'b');
+  const b = git('rev-parse', 'HEAD');
+  writeFileSync(join(root, 'references', 'a.md'), 'two\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'c');
+  return { root, a, b, c: git('rev-parse', 'HEAD') };
+}
+
+test('UP-3: the Skill copy row — a copy one commit away with identical skill paths is ok, a changed references/ fails, an unplaceable commit says it compared names (N-43)', () => {
+  const repo = skillRepo();
+  const root = temp('tree-dirs');
+  assert.ok(SKILL_TREE_PATHS.includes('references') && SKILL_TREE_PATHS.includes('viewer/shared'));
+  assert.equal(sameSkillTree(repo.root, repo.a, repo.b), true, 'a console-only change leaves the skill tree alone');
+  assert.equal(sameSkillTree(repo.root, repo.b, repo.c), false, 'references/ moved');
+  assert.equal(sameSkillTree(repo.root, NEW, repo.c), null, 'git cannot place a commit it does not hold');
+
+  const near = skillCopyVerdict(skillCopyReport({ configDirs: [configDir(root, '.claude', repo.a)], consoleRev: repo.b, copyRoot: repo.root }));
+  assert.equal(near.status, 'ok', near.reason);
+  const far = skillCopyVerdict(skillCopyReport({ configDirs: [configDir(root, '.claude-a', repo.b)], consoleRev: repo.c, copyRoot: repo.root }));
+  assert.equal(far.status, 'fail', far.reason);
+  assert.match(far.reason, /skill/);
+  const lost = skillCopyVerdict(skillCopyReport({ configDirs: [configDir(root, '.claude-b', OLD)], consoleRev: NEW, copyRoot: repo.root }));
+  assert.equal(lost.status, 'fail');
+  assert.match(lost.reason, /compared names/);
+  const lostSame = skillCopyVerdict(skillCopyReport({ configDirs: [configDir(root, '.claude-b', NEW)], consoleRev: NEW, copyRoot: repo.root }));
+  assert.equal(lostSame.status, 'ok');
 });
 
 function doctorDeps(over: Partial<DoctorDeps> = {}): DoctorDeps {
@@ -184,14 +225,14 @@ function doctorDeps(over: Partial<DoctorDeps> = {}): DoctorDeps {
 test('UP-3: the inbox raises one needs-you health row per drifted copy, naming both commits and the fix', () => {
   const root = temp('inbox');
   const drifted = configDir(root, '.claude', OLD);
-  const { items } = buildInbox({ skillCopy: skillCopyReport({ configDirs: [drifted], consoleRev: NEW }) });
+  const { items } = buildInbox({ skillCopy: skillCopyReport({ configDirs: [drifted], consoleRev: NEW, copyRoot: null }) });
   const rows = items.filter((item) => item.kind === 'health' && /skill/i.test(item.title));
   assert.equal(rows.length, 1, JSON.stringify(items));
   const [row] = rows;
   assert.equal(row.severity, 'needs-you');
   assert.ok(row.need.includes(OLD.slice(0, 12)) && row.need.includes(NEW.slice(0, 12)) && row.need.includes(drifted), row.need);
   assert.match(row.how, /update/);
-  const current = buildInbox({ skillCopy: skillCopyReport({ configDirs: [configDir(root, '.claude-a', NEW)], consoleRev: NEW }) });
+  const current = buildInbox({ skillCopy: skillCopyReport({ configDirs: [configDir(root, '.claude-a', NEW)], consoleRev: NEW, copyRoot: null }) });
   assert.deepEqual(current.items.filter((item) => /skill/i.test(item.title)), [], 'a copy at the console’s commit raises nothing');
 });
 
@@ -310,7 +351,7 @@ test('UP-6: skill-api.env ships beside the scripts, and its pair reads as number
   assert.ok(shipped, 'scripts/skill-api.env ships');
   assert.ok(Number.isInteger(shipped.api) && Number.isInteger(shipped.min) && shipped.min <= shipped.api, JSON.stringify(shipped));
   assert.equal(readSkillApi(temp('no-api')), null);
-  assert.deepEqual([shipped.api, shipped.min], [3, 2], 'this tree speaks 3 and works with a half at 2');
+  assert.deepEqual([shipped.api, shipped.min], [4, 2], 'this tree speaks 4 and works with a half at 2');
   // The floor: a stamp that contradicts itself is no verdict rather than a pass.
   for (const [api, min] of [[2, 3], [3, 0]] as const) {
     const dir = temp(`contradicts-${api}-${min}`);

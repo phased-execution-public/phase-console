@@ -20,6 +20,56 @@ into a web form at the moment of release.
 
 ## [Unreleased]
 
+## [9.1.0] - 2026-12-17
+
+**The engine says what it read, the scripts say what they do, and the free tree says only what it
+ships.** The work of plan `steady-console`'s free half: one honest result type for every engine
+read, one vetted bash for every spawner, four new advisory lints, a slim wire, and the words that go
+with them.
+
+- **A dead engine read is never an answer.** Every engine read answers `ok` or `unreadable {code,
+  signal, timedOut, stderrTail}` — never an empty board, a gate of kind `none`, "the plan writes its
+  own gate" or a verdict that owes a review. A dead read is retried once, never cached, and the
+  surface says "could not be read" without halting a run or giving a lane away (#473, #474, #497,
+  #504, #522, #485, #520).
+- **The engine runs one vetted bash, by path, with a named locale.** Every spawner resolves
+  `/bin/bash` on darwin (a Homebrew bash that crashes is never met), the environment sets `LANG=C`
+  only when neither `LANG` nor `LC_ALL` is set, and every other key is handed on byte-identical
+  (#509, #631, #632).
+- **Four new advisory lints, and two more beside them.** F55 `yarn-cwd-global` (#529), F56
+  `shared-phase-too-wide` (#527), F57 `amended-orphan` (#673) and F58 `mirror-in-build-phase`
+  (#698) ride the one command-shape walker, with F54 `errand-due-missing` (#511) and F53
+  `repos-root-path` (#432) — each in `lints.env` with its `--explain`.
+- **`amend-plan.sh` grows `--blocks`, `--exit` and `--verify`** — one call can add a phase, rewire
+  the DAG and write numbered exit criteria and backticked verification lines (#567).
+- **The scripts answer honestly.** `close-plan.sh`'s complete check walks nested submodules (#521); the skill-name
+  shape is one owned rule, and `plugin:skill` implies its plugin (#518); the inbox keeps a quote,
+  backslash and newline whole (#554); and `new-plan.sh` no longer scaffolds a plan named `--help`
+  (#427, #431, #437, #458).
+- **The wire serves slim runs.** A bare `GET /api/runs` answers slim rows; whole records come only
+  from `?view=full&slug=<plan>` (a bare `?view=full` is a 400); SSE `run:run` frames carry
+  `{runId, slug, rev, summary}`; a replay over 1 MiB becomes one `reset` (#593).
+- **The store keeps, prunes and answers.** The journal keeps its evidence (`console.log.1` plus
+  `.2.gz`–`.5.gz`); retention raises ONE item with a **Prune** door; the MCP probe runs hourly or on
+  demand and never under load; a fleet announcement names its reason; a cut git status says "could
+  not be read" instead of answering empty; a machine sleep is not a stall; a deleted plan leaves the
+  roster without a restart, and a handoff folder made after the console opened is read (#638, #639,
+  #640, #641, #642, #643, #633, #634, #555, #556).
+- **A plan can be hidden from one console**, and the plans page and Your turn answer without waiting
+  on the engine — a disconnected page reconnects by itself, and the page limiter caps a tab at a
+  burst of six reads then one each two seconds with a 429 that names its Retry-After (#611, #684,
+  #650, #636, #652).
+- **Every service verb answers `--help`, and an unknown flag is refused, never dropped** (#549).
+- **The suite ledger counts what each file declares**, `gates.sh --quick --ci` installs first, and
+  the 29 bare `! cmd` bats assertions that could never fail now end in `|| false` (#618, #655,
+  #678).
+- **The free tree typechecks and says only what it ships**, and a packed install boots with every
+  module `viewer/shared/wire/` exports in its file list (#435, #436, #438, #440, #446, #447, #448,
+  #450, #453, #456, #464, #465, #468, #467).
+- **`references/turn.md` states the browser rule.** A person's step cannot depend on a live tab of
+  the session's MCP browser — it ends with the session, and a resume starts a new one — so a step
+  that needs a browser's state names a persistent profile or a stored token, never a tab (#649).
+
 ## [9.0.0] - 2026-10-28
 
 **The session made cheaper, measured.** 9.0 is the work of plan `measured-console`: the skill is a

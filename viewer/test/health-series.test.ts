@@ -20,6 +20,8 @@ import {
   HEALTH_MEASURES, HEALTH_SERIES_DAYS, HealthSeries, boundPoints, gateMarkerPoint, pointOf, seriesView,
 } from '../server/health-series.ts';
 import { takePersistTiming } from '../server/runner/state.ts';
+import { noteGcPause, takeGcSample } from '../server/runtime-probe.ts';
+import { bareService, call } from './thin-read-harness.ts';
 
 const NOW = Date.parse('2026-10-28T12:00:00Z');
 const DAY = 86_400_000;
@@ -30,7 +32,7 @@ test('HS-1 a point is a known measure, an instant and a finite number — anythi
   assert.equal(pointOf({ m: 'nope', at: '2026-10-28T11:00:00Z', v: 1 }), null);
   assert.equal(pointOf({ m: 'load', at: 'yesterday', v: 1 }), null);
   assert.equal(pointOf({ m: 'load', at: '2026-10-28T11:00:00Z', v: Number.NaN }), null);
-  assert.deepEqual([...HEALTH_MEASURES], ['gate', 'load', 'persist', 'reconcile']);
+  assert.deepEqual([...HEALTH_MEASURES], ['gate', 'load', 'persist', 'reconcile', 'rss', 'heap', 'gc']);
 });
 
 test('HS-2 the full gate\'s marker JSON is one point per run, at its end, and the same run is never written twice', () => {
@@ -92,4 +94,37 @@ test('HS-5 a run save is timed into the persist measure\'s window, and reading t
   assert.equal(timing.saves, 1);
   assert.ok(timing.meanMs !== null && timing.meanMs >= 0);
   assert.equal(takePersistTiming().saves, 0);
+});
+
+test('HS-6 (N-65) sampleHealth writes rss, heap and gc points, and GET /api/health/series serves them as optional keys', async () => {
+  const svc = await bareService();
+  try {
+    const before = await call(svc, 'GET', '/api/health/series');
+    assert.deepEqual(Object.keys((before.body as { measures: object }).measures).sort(), ['gate', 'load', 'persist', 'reconcile'], 'no sample yet, no optional key');
+    // The probe's observer counts the process's REAL pauses into the same
+    // tally, so the window is drained first and the two pauses noted and
+    // sampled with no await between — no observer callback can land inside.
+    takeGcSample();
+    noteGcPause(30, 'minor');
+    noteGcPause(70, 'major');
+    svc.sampleHealth();
+    // …and the next window starts over: one more pause, sampled at once, is
+    // that pause alone — never the 100 before it again.
+    noteGcPause(5, 'minor');
+    svc.sampleHealth();
+    const { status, body } = await call(svc, 'GET', '/api/health/series');
+    assert.equal(status, 200);
+    const measures = (body as { measures: Record<string, { at: string; v: number; note?: string }[]> }).measures;
+    assert.equal(measures.rss!.length, 2);
+    assert.ok(measures.rss![0]!.v > 10 && measures.rss![0]!.v < 100_000, 'MB');
+    assert.ok(measures.heap![0]!.v > 1 && measures.heap![0]!.v <= measures.rss![0]!.v);
+    assert.equal(Math.round(measures.heap![0]!.v * 10), measures.heap![0]!.v * 10, 'one decimal');
+    assert.equal(measures.gc![0]!.v, 100, 'ms of pause in the sample window');
+    assert.equal(measures.gc![0]!.note, '2 pauses, max 70 ms');
+    assert.equal(measures.gc![1]!.v, 5, 'the window starts over');
+    takeGcSample();
+    svc.sampleHealth();
+    const next = (await call(svc, 'GET', '/api/health/series')).body as { measures: Record<string, { v: number }[]> };
+    assert.equal(next.measures.gc![2]!.v, 0, 'a quiet window is a zero, not a gap');
+  } finally { svc.close(); }
 });

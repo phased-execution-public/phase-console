@@ -48,6 +48,25 @@ import { isClientDisconnect, log } from '../log.ts';
 export const SSE_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 
 /**
+ * The most a reconnect's replay may write (steady-console phase 7, N-58).
+ *
+ * A quarter of the cap above, so the replay and the live frames that arrive
+ * behind it stay under the cap together. A replay that would pass it is not
+ * written at all: the stream sends ONE `reset` event `{ cursor }` instead, and
+ * the page answers with a refetch of everything — which costs the browser one
+ * round of requests where the replay cost it the socket, and then the next.
+ */
+export const SSE_REPLAY_MAX_BYTES = 1024 * 1024;
+
+/**
+ * How long a browser waits before it reconnects, said as the stream's first
+ * field (`retry:`). The browser's own default is a few seconds and varies by
+ * engine; one number keeps a console restart from being met by every open tab
+ * at once, and keeps the reconnect from racing the restart it follows.
+ */
+export const SSE_RETRY_MS = 5000;
+
+/**
  * The floor on how often a subscriber is sent the partials of one lane.
  *
  * A session talking produces frames faster than any surface can paint them, so

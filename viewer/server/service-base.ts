@@ -11,10 +11,12 @@
 import { isolateCompat, isRunRequestOf } from './turn/run-requests.ts';
 import { basename, dirname, join, resolve } from 'node:path';
 import { availableParallelism, homedir, loadavg } from 'node:os';
-import { isSchedulingPolicy, loadGuardFactor, schedulingPolicy, type SchedulingPolicy } from '../shared/orchestration-model.js';
-import { MachineJobs, cpuBusyNow } from './load-reading.ts';
+import { FLEET_HOLDER, capacityPauseOf, isSchedulingPolicy, loadGuardFactor, schedulingPolicy, type CapacityPause, type SchedulingPolicy } from '../shared/orchestration-model.js';
+import { liveVerifying } from './runs-projection.ts';
+import { sessionReaper } from './runner/reap.ts';
+import { MachineJobs, OwnLoadSampler, cpuBusyNow, heavyOf, type OwnLoadRoots } from './load-reading.ts';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { census, consumeAutostartOnce, fleetProfile, instanceId, instanceUrl, profileFor, readAutostart } from '../shared/instances.mjs';
@@ -26,6 +28,7 @@ import {
   SKILL_DIR,
   STATE_DIR,
   agentEnabled,
+  bootRev,
   checkRoot,
   distRev,
   notifyCommand,
@@ -75,18 +78,18 @@ import {
   automaticResumes, waitClockPhases, waitClockVerdict, waitHoldWhy, WAIT_OVERDUE_GRACE_MS, evidenceFingerprint,
   lockHasLiveLane, lockHeldByLiveRun } from './converge.ts';
 import { evaluateWait, hoursText, parkedMsOf, RESUME_REFUSED_RECHECK_MS, WAIT_OVERDUE_ANNOUNCE_MS } from './runner/wait-budget.ts';
-import { pollableRefs, probeWatchRef } from './watch-refs.ts';
 import { hintedPhases, runEndedBadly, runResumable, type HintedPhase, type ResumeTrigger } from '../shared/run-lifecycle.js';
 import { WatchScheduler, phaseDoneOf, type WatchLandingOutcome } from './watch-scheduler.ts';
-import { VerifyWatch, type VerifyLookup } from './verify-watch.ts';
+import { VERIFY_WATCH_TIMEOUT_MS, VerifyWatch, type VerifyLookup, type VerifyWatchAnswer } from './verify-watch.ts';
 import { UnitProber } from './watch-unit.ts';
 import { proofsFile, readProofs } from './runner/proofs.ts';
 import { answerDeclaredProbe, DECLARED_PROBE_BUDGET_MS, type DeclaredProbeAnswer } from './declared-probe.ts';
 import type { WatchState as WatchStateView } from './watch-refs.ts';
-import { judgeCommand, runSingleCommand } from './runner/verify.ts';
+import { foldCommand, judgeCommand, lineDir, runSingleCommand } from './runner/verify.ts';
 import { shell } from './shell.ts';
 import { planWrite, runWrite } from './writes.ts';
-import { holdBinds, readFleetHold, writeFleetHold, clearFleetHold, type FleetHold } from './fleet-hold.ts';
+import { gitDirsOf } from './git-guard.ts';
+import { holdBinds, holdLapsed, readFleetHold, writeFleetHold, clearFleetHold, type FleetHold } from './fleet-hold.ts';
 import {
   run,
   invalidate,
@@ -156,6 +159,9 @@ import {
   HUMAN_STEP_CLOCK_MS, HUMAN_STEPS_FILE, HumanStepLedger, type DeclareInput, type HumanStep, type TurnRefused,
 } from './human-steps.ts';
 import { raiseTurn as raiseAtTheDoor } from './turn/index.ts';
+import { movedSince, parsePromptRef, promptEpisode, promptStep, SESSION_PROMPT_SOURCE } from './turn/session-prompt.ts';
+import { toolShellSince, turnStateOf } from './sessions/turn-state.ts';
+import { processTable, type ProcessRow } from './pid.ts';
 import { HANDLED_FILE, HandledLedger, handledOfJournal, type HandledInput, type HandledRow, type JournalLineSeen } from './turn/handled.ts';
 import { SETTLED_FILE, SettledStore, settledOfJournal, type SettledRecord } from './turn/settled.ts';
 import { TurnRound, type RoundState } from './turn/round.ts';
@@ -205,8 +211,9 @@ import {
   type InboxReach,
   type InboxView,
 } from './inbox.ts';
-import { STALL_SIGNAL_META, inboxItemId, parseInboxItemId } from '../shared/attention-model.js';
+import { SESSION_PROMPT_ITEM_MS, STALL_SIGNAL_META, inboxItemId, parseInboxItemId } from '../shared/attention-model.js';
 import { deriveEvidence } from '../shared/evidence-model.js';
+import { QA_MODES } from '../shared/plan-vocab.js';
 import {
   planStats,
   portfolio,
@@ -255,7 +262,10 @@ import {
   type RunSettingsPatch,
   type StartOptions,
 } from './runner/runner.ts';
-import { Scheduler, autopilotRunId, lockLapsed, type HolderEta, type LockView } from './runner/scheduler.ts';
+import {
+  Scheduler, autopilotRunId, brakeReleaseOf, lockLapsed, type BrakeReleaseSource, type HeavyJobGrant, type HolderEta, type LockView,
+} from './runner/scheduler.ts';
+import { readConsoleLedgers, readLedger as readVerifyLedger, resolveVerifyLimit, verificationsFile as verifyLedgerFile } from './runner/verify-ledger.ts';
 import { offeredModels } from './runner/models.ts';
 import {
   continueMcpParkedRecord,
@@ -282,12 +292,13 @@ import {
 } from './runner/ladder.ts';
 import type { Actor, McpDegradation, PhaseRecord as RunPhaseRecord } from './runner/state.ts';
 import { gateMarkerPoint, HEALTH_SAMPLE_MS, HEALTH_SERIES_DAYS, HealthSeries } from './health-series.ts';
+import { takeGcSample } from './runtime-probe.ts';
 import { policyPrefsOf } from './runner/policy.ts';
 import { credentialsHeld, probeCredential, type CredentialVerdict } from './credentials-probe.ts';
-import { asActor, describeActor, doorActor, viaOfTrigger, type StartActor } from './actor.ts';
+import { asActor, describeActor, doorActor, pressActor, viaOfTrigger, type StartActor } from './actor.ts';
 import { ceilingSentence, DEFAULT_STARTS_PER_HOUR, DEFAULT_USD_PER_HOUR, probeCeiling, StartCeiling, type CeilingRefusal, type CeilingVerdict } from './start-ceiling.ts';
 import type { WaitBudget } from './runner/wait-budget.ts';
-import { formatScope, normalizeToken, parseScope, repoKeyOf, scopeOfRow, scopesIntersect } from '../shared/scope.js';
+import { formatScope, normalizeToken, parseScope, repoKeyOf, sameGround, scopeOfRow, scopesIntersect } from '../shared/scope.js';
 import {
   KIND_PROFILE,
   NO_HANDOFF_AUTO_RE,
@@ -409,11 +420,16 @@ import {
   type IsolationPreview,
   type OccupiedTree,
   managedRoots,
+  radarContextOf,
   radarPair,
+  realish,
   treeDisk,
+  treeDiskIsTooLarge,
+  pruneKeptRuns,
   worktreeHome,
   worktreesRoot,
   STAGING_BRANCH,
+  type RadarContext,
   type RunGitView,
 } from './runner/worktree.ts';
 import { DEFAULT_MAX_PER_REPO, pairKey, reclaimModeOf, WORKTREE_ROOTS } from '../shared/worktree-model.js';
@@ -428,10 +444,10 @@ import {
   shellQuote,
   type AuthStatus,
 } from './runner/auth.ts';
-import { Accounts, DEFAULT_ACCOUNT_ID, type AccountView, type RunIdentity } from './accounts/index.ts';
+import { Accounts, DEFAULT_ACCOUNT_ID, type AccountUsage, type AccountView, type RunIdentity } from './accounts/index.ts';
 import { ConnectivityProbe } from './connectivity-probe.ts';
 import { CostDrift } from './runner/usage.ts';
-import { HEALTH_TTL_MS, Mcp, type McpServerView } from './mcp/index.ts';
+import { HEALTH_CLOCK_MS, Mcp, type McpServerView } from './mcp/index.ts';
 import { IDLE_POLL_MS as ISSUES_SWEEP_MS } from './issues/fetch.ts';
 import {
   RETENTION_SWEEP_MS,
@@ -439,6 +455,7 @@ import {
   collectRetention,
   keptTreeBytes,
   retentionReport,
+  type KeptTree,
   type RetentionReport,
 } from './retention.ts';
 import { IssuesStore, type IssueProvenance } from './issues/index.ts';
@@ -514,6 +531,7 @@ import {
   autoRecoveryClass,
   bucketLabel,
   describeExit,
+  describeGitUnreadable,
   describeToolInput,
   effortOf,
   gitPorcelain,
@@ -627,6 +645,11 @@ export type BootHold = {
   by: string;
   why: string;
   marker?: StopMarker;
+  /**
+   * What the hold does to declared watches (steady-console phase 45, #664) —
+   * the sentence the hold's card and every waiting card show while it stands.
+   */
+  watches?: string;
 };
 
 /** What the Restart button reads before it is pressed — see `ServiceBase.restartReadiness`. */
@@ -731,6 +754,22 @@ const ADVISORY_ACK_FILE = join(INSTANCE_STATE_DIR, 'policy-advisory.json');
 /** Beside a plan's runs (`runDir`): the last board that answered, for the next process (#96). */
 const LAST_GOOD_BOARD_FILE = 'last-good-board.json';
 
+/**
+ * What a kept board was read against (steady-console phase 6, N-59): `from`,
+ * when the read STARTED — a file written while it ran is newer than the read,
+ * so a board that might predate it is never served as current; `bytes`, the
+ * plan's and its handoffs' (`PlanRecord.bytes`), so a deleted handoff — which
+ * moves no remaining mtime — still tells; `engine`, `phase-graph.sh`'s size
+ * and mtime.
+ */
+interface GoodBoardRead { from: number; bytes: number; engine: string }
+
+/** The last board that answered (#96), and — since N-59 — what it was read against. */
+interface GoodBoard { at: number; board: Board; read?: GoodBoardRead }
+
+/** Beside it: a closed plan's plan-level QA regime as last read, and what it was read against (N-59). */
+const LAST_GOOD_QA_FILE = 'last-good-qa.json';
+
 function readAdvisoryAcks(): Record<string, string> {
   try {
     const parsed = JSON.parse(readFileSync(ADVISORY_ACK_FILE, 'utf8')) as { acknowledged?: unknown };
@@ -807,6 +846,8 @@ export abstract class ServiceBase {
   ): string | null;
   protected abstract armSessionInbox(root: string): void;
   abstract authStatus(force?: boolean): Promise<AuthStatus>;
+  abstract loginRestoredFor(run: RunState): boolean;
+  protected abstract poolAccountAnswering(run: RunState, now: RunIdentity): string | null;
   abstract answerRunHook(
     hook: RelayMechanism | 'stop' | 'compact', authorization: string | undefined, body: unknown,
   ): Promise<{ status: number; body: Record<string, unknown> }>;
@@ -832,7 +873,8 @@ export abstract class ServiceBase {
   protected abstract startTriggers(): void;
   protected abstract stopTriggers(): void;
   abstract emit(event: string, data: unknown): void;
-  protected abstract emitAccounts(): void;
+  /** `tally`: only a usage ledger row moved — no account's state, so no inbox fact (phase 43). */
+  protected abstract emitAccounts(cause?: 'change' | 'tally'): void;
   /** The identity behind an account changed — park every run bound to the previous one (`ServiceRuns`). */
   protected abstract identityChanged(accountId: string, now: RunIdentity): number;
   /** A login a run depends on can no longer be renewed — announce it with the fix (`ServiceRuns`). */
@@ -892,7 +934,7 @@ export abstract class ServiceBase {
     state: RunState,
     phase: number,
     opts?: { verb?: boolean },
-  ): Promise<'proceed' | 'superseded' | 'resolved' | 'unchanged' | 'capped'>;
+  ): Promise<'proceed' | 'superseded' | 'resolved' | 'unchanged' | 'capped' | 'owed'>;
   /** The evidence fingerprint over this console's facts — the converge pass's function (phase 9). */
   protected abstract accountsStampFor(): string | null;
   protected abstract fingerprintFor(
@@ -1024,7 +1066,22 @@ export abstract class ServiceBase {
    * not landed yet (#44). One entry per plan; a board read that timed out also
    * notes when, so its cached answer is retried after `BOARD_RETRY_MS`.
    */
-  protected goodBoards = new Map<string, { at: number; board: Board }>();
+  protected goodBoards = new Map<string, GoodBoard>();
+  /** A closed plan's plan-level QA regime as last read, and what it was read against (N-59) — see `keptQaMode`. */
+  protected goodQaModes = new Map<string, { mode: QaMode; read: GoodBoardRead }>();
+  /** A plan's plan-level QA regime as the engine last answered it, at any revision (#681) — `contextKnown`'s. */
+  protected lastQaModes = new Map<string, QaMode>();
+
+  /**
+   * Drop what was last known in memory about the open root's plans — `open()`
+   * calls it when the root CHANGES. A subclass that keeps more (the inbox's
+   * last build) drops that too.
+   */
+  protected forgetLastKnown(): void {
+    this.goodBoards.clear();
+    this.goodQaModes.clear();
+    this.lastQaModes.clear();
+  }
   protected boardTimeouts = new Map<string, number>();
   /**
    * When a plan's lint last timed out or could not run — the board's #44 rule
@@ -1033,6 +1090,24 @@ export abstract class ServiceBase {
    * a reading that stayed cached for the revision would never be asked again.
    */
   protected lintTimeouts = new Map<string, number>();
+  /**
+   * When a QA-regime read (per `qaMode` key) last could not answer — the same
+   * rule for `qaMode` (steady-console phase 2, #497): an unreadable `unknown`
+   * stays `BOARD_RETRY_MS` at most, never the revision's answer.
+   */
+  protected qaTimeouts = new Map<string, number>();
+
+  /**
+   * The phases a plan's board reads done as this console last read it — the
+   * current revision's settled read, else the last good one — or null when it
+   * holds none (steady-console phase 23, N-14). Never an engine call: the slim
+   * run row reads it to say `done` over a record the reconcile will close.
+   */
+  protected heldBoardDone(slug: string): ReadonlySet<number> | null {
+    const settled = this.boards.get(slug)?.settled;
+    const board = settled && !settled.error ? settled : this.lastGoodBoard(slug)?.board;
+    return board && board.phased !== false && Array.isArray(board.done) ? new Set(board.done) : null;
+  }
 
   /**
    * The last good board this console — or the one before a restart — read for
@@ -1041,17 +1116,22 @@ export abstract class ServiceBase {
    * alone died with the process and a restarted console summarised an
    * unreadable board as 0 %. A copy that does not parse as a board is none.
    */
-  protected lastGoodBoard(slug: string): { at: number; board: Board } | null {
+  protected lastGoodBoard(slug: string): GoodBoard | null {
     const hit = this.goodBoards.get(slug);
     if (hit) return hit;
     if (!this.root) return null;
     try {
       const raw = JSON.parse(readFileSync(join(runDir(this.root.path, slug), LAST_GOOD_BOARD_FILE), 'utf8')) as
-        { at?: unknown; board?: Partial<Board> };
+        { at?: unknown; board?: Partial<Board>; read?: Partial<GoodBoardRead> };
       const board = raw.board;
       if (typeof raw.at !== 'number' || !board || !Array.isArray(board.done) || !Array.isArray(board.ready)
         || !Array.isArray(board.waiting) || !board.states || typeof board.states !== 'object') return null;
-      const entry = { at: raw.at, board: board as Board };
+      const read = raw.read;
+      const entry: GoodBoard = {
+        at: raw.at, board: board as Board,
+        ...(read && typeof read.from === 'number' && typeof read.bytes === 'number' && typeof read.engine === 'string'
+          ? { read: { from: read.from, bytes: read.bytes, engine: read.engine } } : {}),
+      };
       this.goodBoards.set(slug, entry);
       return entry;
     } catch {
@@ -1059,11 +1139,104 @@ export abstract class ServiceBase {
     }
   }
 
-  /** Keep a board that answered — in memory, and on disk for the next process (#96). Never throws. */
-  protected rememberGoodBoard(slug: string, board: Board): void {
-    const entry = { at: Date.now(), board };
+  /**
+   * A CLOSED plan's board without an engine call (steady-console phase 6,
+   * N-59): its last good board, when that board was read after the plan's
+   * newest engine-read file last changed, over the same bytes, and by the same
+   * `phase-graph.sh`. A cold start used to ask the engine for every closed
+   * plan's board — 180 of the hub's 213 — before the list could draw, each a
+   * bash run whose answer could not have moved. An OPEN plan's board is always
+   * read: it can move with the clock (a `date:` gate) while no file changes.
+   */
+  protected keptBoard(record: PlanRecord): Board | null {
+    if (!isClosedStatus(record.plan?.status)) return null;
+    const kept = this.lastGoodBoard(record.slug);
+    return kept?.read && this.readIsCurrent(record, kept.read) ? kept.board : null;
+  }
+
+  /**
+   * A CLOSED plan's QA regime without an engine call — `keptBoard`'s rule for
+   * the plan-level `--qa-mode` read, the other half of a cold start's "2 × 213
+   * engine calls" (N-59). Kept on disk beside the board (`LAST_GOOD_QA_FILE`).
+   */
+  protected keptQaMode(record: PlanRecord): QaMode | null {
+    if (!isClosedStatus(record.plan?.status)) return null;
+    let kept = this.goodQaModes.get(record.slug);
+    if (!kept && this.root) {
+      try {
+        const raw = JSON.parse(readFileSync(join(runDir(this.root.path, record.slug), LAST_GOOD_QA_FILE), 'utf8')) as
+          { mode?: Partial<QaMode>; read?: Partial<GoodBoardRead> };
+        const { mode, read } = raw;
+        if (mode && typeof mode.mode === 'string' && (QA_MODES as readonly string[]).includes(mode.mode) && mode.mode !== 'unknown'
+          && read && typeof read.from === 'number' && typeof read.bytes === 'number' && typeof read.engine === 'string') {
+          kept = {
+            mode: { mode: mode.mode as QaMode['mode'], ...(typeof mode.reason === 'string' ? { reason: mode.reason } : {}) },
+            read: { from: read.from, bytes: read.bytes, engine: read.engine },
+          };
+          this.goodQaModes.set(record.slug, kept);
+        }
+      } catch { /* none kept */ }
+    }
+    return kept && this.readIsCurrent(record, kept.read) ? kept.mode : null;
+  }
+
+  /** Keep a closed plan's plan-level QA regime that answered, for `keptQaMode`. Never throws; an open plan's is never kept. */
+  protected rememberQaMode(record: PlanRecord, mode: QaMode, read: GoodBoardRead): void {
+    if (!isClosedStatus(record.plan?.status) || mode.unreadable || mode.error || mode.mode === 'unknown' || !this.root) return;
+    const kept = { mode: { mode: mode.mode, ...(mode.reason ? { reason: mode.reason } : {}) }, read };
+    this.goodQaModes.set(record.slug, kept);
+    try {
+      const dir = runDir(this.root.path, record.slug);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, LAST_GOOD_QA_FILE);
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(kept));
+      renameSync(tmp, file);
+    } catch (error) {
+      log.warn('engine.board-persist-failed', { slug: record.slug, error: (error as Error).message });
+    }
+  }
+
+  /** What a read of this plan is taken against now — `GoodBoardRead`, with the read's start. */
+  protected readStamp(record: PlanRecord): GoodBoardRead {
+    return { from: Date.now(), bytes: record.bytes, engine: this.engineStamp() };
+  }
+
+  /**
+   * Whether a kept read still answers for the plan: it started after the
+   * plan's newest engine-read file last changed, over the same bytes, by the
+   * same `phase-graph.sh`.
+   */
+  private readIsCurrent(record: PlanRecord, read: GoodBoardRead): boolean {
+    return read.from > (record.engineActivity ?? record.activity) && read.bytes === record.bytes
+      && read.engine !== '' && read.engine === this.engineStamp();
+  }
+
+  /** Which `phase-graph.sh` answers here — its size and mtime; '' when it cannot be read, which no kept board matches. */
+  protected engineStamp(): string {
+    try {
+      const stat = statSync(join(this.flags.scriptsDir, 'phase-graph.sh'));
+      return `${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Keep a board that answered — in memory, and on disk for the next process
+   * (#96). Never throws. `read` is what the board was read against (N-59):
+   * when the read started, the plan's bytes, and the engine's stamp — what
+   * `keptBoard` checks before it serves a closed plan's board with no engine
+   * call. A board kept without one is never reused, only shown stale.
+   */
+  protected rememberGoodBoard(slug: string, board: Board, read?: GoodBoardRead): void {
+    const entry: GoodBoard = { at: Date.now(), board, ...(read ? { read } : {}) };
     this.goodBoards.set(slug, entry);
     if (!this.root) return;
+    // Only a phased plan the store holds has a runs folder to keep it in
+    // (steady-console phase 7, N-39): a board read for anything else made
+    // `runs/<instance>/--help/` out of `docs/plans/--help.md`.
+    if (!this.store?.get(slug)?.plan?.phased) return;
     try {
       const dir = runDir(this.root.path, slug);
       mkdirSync(dir, { recursive: true });
@@ -1230,8 +1403,9 @@ export abstract class ServiceBase {
     return [];
   }
 
-  protected issueProvenance(_nameWithOwner: string, _number: number): IssueProvenance | undefined {
-    return undefined;
+  /** The lookup of which plan filed a number, taken once per `list()` — none in the base and the free tree. */
+  protected issueProvenanceIndex(): (nameWithOwner: string, number: number) => IssueProvenance | undefined {
+    return () => undefined;
   }
   protected listeners = new Set<LiveListener>();
 
@@ -1368,6 +1542,15 @@ export abstract class ServiceBase {
   protected degradedAnnounced = new Set<string>();
   /** Admission control shared by every runner in the pool. See `scheduler.ts`. */
   readonly scheduler: Scheduler;
+  /**
+   * The share of the machine this console's own process trees use — what the
+   * load guard holds on (steady-console phase 21, N-11). Reads `ps` only while
+   * something asks; an unread figure is logged as `load.own-unread`.
+   */
+  private readonly ownLoad = new OwnLoadSampler({
+    roots: () => this.ownLoadRoots(),
+    onUnread: (why) => { log.warn('load.own-unread', { why, rule: 'the guard keeps its machine-wide reading' }); },
+  });
   /** The machine lane ceiling every console acquires against (FLT-7). */
   readonly machineLanes: MachineLanes;
   /** This console's beat into its registry row — started by `index.ts` once the port is bound (FLT-5). */
@@ -1419,6 +1602,20 @@ export abstract class ServiceBase {
   readonly notifications: Notifications;
   readonly terminals: Terminals;
   /**
+   * Who pressed Sign in, per account whose sign-in terminal is still open
+   * (#541) — the licence for the one check that terminal's exit may run, and
+   * spent with it. In memory on purpose: a restart ends the terminal too, and
+   * a sign-in nobody is recorded as pressing is read back and never checked.
+   */
+  protected readonly loginPresses = new Map<string, Actor>();
+  /**
+   * The sign-in door, one account at a time (#543): the press being answered
+   * for each account, which the next press for it waits behind. A terminal is
+   * listed only once its process exists, so two presses inside that moment
+   * each found none open and each started a `claude auth login`.
+   */
+  protected readonly loginOpening = new Map<string, Promise<unknown>>();
+  /**
    * Who is in this repository right now — every Claude session the user-scope
    * hook reports (a person's `claude`, a console agent, an autopilot lane),
    * with its presence. See `sessions/registry.ts`. Per instance, like the
@@ -1468,6 +1665,11 @@ export abstract class ServiceBase {
   /** The installed CLI's version, read once at boot — stamped on every transcript port (ACT-12). */
   protected cliVersionSeen: string | undefined;
   protected accountsEmitTimer: NodeJS.Timeout | null = null;
+  /**
+   * Whether the `accounts` frame now coalescing carries an account's change, or
+   * only today's tally — the usage ledger's rows (steady-console phase 43, #652).
+   */
+  protected accountsChangePending = false;
   /** This instance's MCP servers — registry, credentials, health, per-run configs. */
   readonly mcp: Mcp;
   /**
@@ -1500,6 +1702,11 @@ export abstract class ServiceBase {
   /** When the last digest went out — what its "handled since the last digest" counts from (control-tower phase 138). */
   protected lastDigestAt: number | null = null;
   protected retentionTimer: NodeJS.Timeout | null = null;
+  /**
+   * The kept finished run trees the last daily sweep found past their age or byte budget — what
+   * the inbox's one `kept-run-trees` item lists and Prune sweeps (steady-console phase 7, N-61).
+   */
+  protected keptTrees: KeptTree[] = [];
   /** Logs ▸ Health over time (measured-console phase 31): the series and its sampler's clock. */
   readonly healthSeries = new HealthSeries({ dir: INSTANCE_STATE_DIR });
   protected healthTimer: NodeJS.Timeout | null = null;
@@ -1757,6 +1964,7 @@ export abstract class ServiceBase {
       onPoll: () => {
         this.applyPresenceReconciliations();
         this.sweepHeldTokens();
+        void this.sessionWatch();
       },
     })
       .load()
@@ -1948,6 +2156,22 @@ export abstract class ServiceBase {
       // tokens, so two instances on one laptop cannot each run their own two.
       jobs: new MachineJobs(),
       instanceId: INSTANCE.id,
+      // A lane kept `detached-verify` waits on a session's own long job, which
+      // holds a seat whether or not it took one (#477): read off the live
+      // runners' in-memory state, no file per call.
+      keptJobs: () => {
+        const out: { slug: string; phase: number; runId: string; at: string; command: string }[] = [];
+        for (const runner of this.runners.values()) {
+          const state = runner.current();
+          if (!state) continue;
+          for (const [number, record] of Object.entries(state.phases ?? {})) {
+            const keep = record?.keepsLane;
+            if (keep?.reason !== 'detached-verify') continue;
+            out.push({ slug: state.slug, phase: Number(number), runId: state.id, at: keep.at, command: keep.watch ?? '' });
+          }
+        }
+        return out;
+      },
       // How much longer a holder's plan has — decoration on the queue page,
       // never an input to the decision. Synchronous off the memo above, so a
       // cold answer is `undefined` rather than an await inside the scan.
@@ -1963,8 +2187,10 @@ export abstract class ServiceBase {
       presence: (lock) => this.lockPresenceFor(lock),
       // …and presence speaks with no lock at all (REG-3): a live session in
       // this repository that has not claimed yet is a holder, named.
+      // The entry's tree rides along (#459): an isolated run's own checkout is
+      // held only by a session standing in it.
       peers: (entry) => (this.root?.ok
-        ? this.peersInRepository(this.root.path, { slug: entry.slug, phase: entry.phase }, [], entry.scope)
+        ? this.peersInRepository(this.root.path, { slug: entry.slug, phase: entry.phase }, [], entry.scope, entry.tree)
         : []),
       // The repository guard is a preference, read per call so a flip in the
       // settings page lands on the very next poll. Off never means unguarded
@@ -1991,6 +2217,8 @@ export abstract class ServiceBase {
       // all lands on the very next scan rather than after the next restart.
       // First in both of the scheduler's scans; see `SchedulerDeps.fleetHold`.
       fleetHold: () => this.fleetHold(),
+      // A release gate's hold, once its quiet part lapsed, binds only plans reaching its repository (#434).
+      planRepos: (slug) => this.planRepoDirs(slug),
       onChange: (snapshot) =>
         this.emit('run:queue', {
           max: snapshot.max,
@@ -2011,6 +2239,7 @@ export abstract class ServiceBase {
       // The panic button. Every trigger but the operator's own press finds the
       // console frozen and journals it; see `ConvergeSchedulerDeps.fleetHold`.
       fleetHold: () => this.fleetHold(),
+      holdFor: (slug) => this.fleetHoldFor(slug),
       // The full flattened view rides the event (`convergeView`) — the Pulse
       // writes it straight into its cache, phase by phase, no refetch.
       onReport: (report) => this.emit('run:converge', convergeView(report)),
@@ -2031,6 +2260,8 @@ export abstract class ServiceBase {
       onLanded: (slug, state, phase, landed) => this.onWatchLanded(slug, state, phase, landed),
       onNotRun: (slug, state, phase, verdict) => this.onCiNotRun(slug, state, phase, verdict),
       fleetHold: () => this.fleetHold(),
+      // …and under a boot hold, every plan with no run started since (#664).
+      holdFor: (slug) => this.fleetHoldFor(slug) ?? this.bootHoldFor(slug),
       // A landed offer is HELD while its delivery is still being driven. The
       // healer holds the drive's own promise — which settles exactly when the
       // drive does — so this, and never a stamp signed before the work
@@ -2070,8 +2301,10 @@ export abstract class ServiceBase {
       // `phase:<slug>/<N>` for a plan the pass did not load (#129): that plan's
       // latest run record, then its board when no run holds the phase.
       phaseDone: (slug, phase) => this.phaseDoneAnswer(slug, phase),
-      // `verify:<slug>/<N>`: the declaring phase's red lines on a new head.
+      // `verify:<slug>/<N>`: the declaring phase's red lines on a new head —
+      // and refused at its declaration when no red line is on record (#492).
       verifyProbe: (target) => this.verifyWatch.probe(target),
+      verifyDeclared: (target) => this.verifyWatch.unrecorded(target),
       // `unit:<host>/<unit>` (control-tower phase 121, #181): one ssh master per host.
       unitProbe: (target) => this.unitProber.probe(target),
     });
@@ -2084,7 +2317,7 @@ export abstract class ServiceBase {
         const sha = run.ok ? run.stdout.trim() : '';
         return /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
       },
-      run: (command, cwd, timeoutMs) => runSingleCommand(command, { cwd, timeoutMs }),
+      run: (command, cwd, timeoutMs, at) => this.verifyWatchRun(command, cwd, timeoutMs, at),
     });
     // No flag: reading the issues of the repository you pointed this console at
     // is DISPLAY, exactly like `sessions/registry` and the repo browse surface.
@@ -2095,7 +2328,7 @@ export abstract class ServiceBase {
       stateDir: INSTANCE_STATE_DIR,
       // Which plan filed a number (phase 12) — answered by the Pro half from
       // the plans' issue ledgers, `undefined` from this base and the free tree.
-      provenance: (nameWithOwner, number) => this.issueProvenance(nameWithOwner, number),
+      provenanceIndex: () => this.issueProvenanceIndex(),
       // The desk's "planned in <slug> phase N" (control-tower phase 118): the
       // phase whose `Fixes:` line names the issue, read off the plan store's
       // own parse and re-indexed only when that plan's file moves.
@@ -2156,6 +2389,11 @@ export abstract class ServiceBase {
       // started again (control-tower phase 93, #146). A stop is the operator's
       // to know — its runs are back on the plan's limits, by their own rules;
       // a start lifts the brake a plan window put on the account.
+      // Every real reading — the poller's and a person's refresh — takes the
+      // brake's one release rule, as a session's does (steady-console phase
+      // 10, #565): a window read at 0 % after a reset used to leave the brake
+      // engaged until its clock, days away, or until a session spoke.
+      onReading: (accountId, usage, source) => this.brakeReading(accountId, usage, source),
       onCredits: (view, change) => {
         const name = view.email ?? view.name ?? view.id;
         if (change.carrying) this.scheduler.releaseBrake(view.id === DEFAULT_ACCOUNT_ID ? undefined : view.id);
@@ -2189,6 +2427,28 @@ export abstract class ServiceBase {
       onIdentityChange: (accountId, now) => { this.identityChanged(accountId, now); },
       // A login a run depends on can no longer be renewed (#147 ask 4).
       onLoginAtRisk: (view, risk) => { this.loginAtRisk(view, risk); },
+      // A login nears its own end — the one clock no renewal moves. Told while
+      // there are still days to sign in again, once per end date.
+      onLoginEnding: (view, endsAt) => {
+        const name = view.email ?? view.name ?? view.id;
+        const ends = new Date(endsAt);
+        this.announce('limits', {
+          title: `Login ends soon — ${name}`,
+          body: `${name}'s Claude login ends ${Number.isNaN(ends.getTime()) ? endsAt : ends.toLocaleString()}. `
+            + 'Nothing renews it past that: sign in again before then from Settings → Claude accounts, '
+            + 'or work on it stops there.',
+          tag: tagFor('limits', 'login-ends', view.id, endsAt),
+        });
+      },
+      // Each account's live sessions across every run here — its `in-use` standing and Sign out's
+      // refusal in both editions (steady-console phase 27).
+      liveSessions: () => {
+        const live: Record<string, number> = {};
+        for (const runner of this.runners.values()) {
+          for (const id of runner.laneAccounts()) live[id] = (live[id] ?? 0) + 1;
+        }
+        return live;
+      },
     });
     // The poller's adaptive cadence, wired at last (ACT-3): an account one of
     // this console's runners is spending RIGHT NOW is read every ~90 s, the
@@ -2202,6 +2462,12 @@ export abstract class ServiceBase {
     // Who is set to PAY as each account — the bar's paying mark (control-tower
     // phase 13, #33) — whether or not a lane of it is spending this minute.
     this.accounts.setPayingProbe((accountId) => this.payingAs(accountId));
+    // The sign-in terminal open for each account (#543), so its row says so
+    // and leads back to it rather than offering a second one.
+    this.accounts.setSigningInProbe((accountId) => {
+      const open = this.openLogin(accountId);
+      return open ? { sessionId: open.id, since: new Date(open.createdAt).toISOString() } : undefined;
+    });
     this.probeCeiling = probeCeiling();
     this.startCeiling = new StartCeiling(() => ({
       startsPerHour: this.prefs.ceilingStartsPerHour ?? DEFAULT_STARTS_PER_HOUR,
@@ -2209,6 +2475,8 @@ export abstract class ServiceBase {
     }));
     this.mcp = new Mcp({
       onChange: () => this.emitMcp(),
+      // The load guard's own reading and factor (steady-console phase 7, N-62).
+      load: () => this.loadSample(),
       // The probe spends its OWN budget (control-tower phase 100, #73: "must
       // not share the automatic-start ledger with work sessions"): refused past
       // it — health goes stale, which is what it does overnight anyway — and
@@ -2382,6 +2650,68 @@ export abstract class ServiceBase {
    * lapses on its lease.
    */
 
+  /** The two watches over sessions nobody here drives: a wait past its clock raises an item, and (Pro) a silent one is noted. */
+  async sessionWatch(now: number = Date.now()): Promise<void> {
+    await this.noticeSessionPrompts(now);
+  }
+
+  /**
+   * A person's session stopped at a prompt — permission, question or idle —
+   * past `SESSION_PROMPT_ITEM_MS` raises ONE item of Your turn naming its
+   * terminal (steady-console phase 29, N-6), once per wait episode: the
+   * episode's `since` is kept on the record, so neither a later sweep, a
+   * person's dismissal nor a restart raises it again. An item closes when its
+   * session moves on or ends. A lane of the autopilot is not watched here — it
+   * answers its approval card, and its ask is steered from the run.
+   */
+  protected async noticeSessionPrompts(now: number = Date.now()): Promise<void> {
+    if (!this.root?.ok) return;
+    let records: SessionRecord[];
+    let ledger: HumanStepLedger;
+    try { records = this.sessions.list(); ledger = this.humanStepsNow(); } catch { return; }
+    // One `ps` read at most, and only when a session with a process asks for it.
+    let table: ProcessRow[] | null | undefined;
+    const working = async (record: SessionRecord, since: string): Promise<boolean> => {
+      if (!record.pid) return false;
+      if (table === undefined) table = await processTable();
+      return toolShellSince(table ?? [], record.pid, Date.parse(since));
+    };
+    const byId = new Map(records.map((record) => [record.sessionId, record]));
+    const standing = new Set<string>();
+    for (const step of ledger.open()) {
+      const ref = step.source?.kind === SESSION_PROMPT_SOURCE ? parsePromptRef(step.source.ref) : null;
+      if (!ref) continue;
+      const record = byId.get(ref.sessionId);
+      const over = !record ? 'its session record is gone'
+        : this.sessions.presence(ref.sessionId) === 'ended' ? 'the session ended'
+          : movedSince(record, ref.since) || await working(record, ref.since) ? 'the session moved on — it was answered'
+            : promptEpisode(record) ? null : 'the session moved on — its wait ended';
+      if (over) ledger.move(step.id, 'dismissed', { by: 'console', verb: 'dismiss', note: over });
+      else standing.add(ref.sessionId);
+    }
+    for (const record of records) {
+      if (record.kind === 'autopilot' || record.readOnly || record.probe) continue;
+      const episode = promptEpisode(record);
+      if (!episode || record.promptRaised === episode.since || now - Date.parse(episode.since) < SESSION_PROMPT_ITEM_MS) continue;
+      if (this.sessions.presence(record.sessionId) !== 'live') continue;
+      // The same stand, asked again in other words: the item it raised still stands.
+      if (standing.has(record.sessionId)) {
+        this.sessions.mark(record.sessionId, { promptRaised: episode.since });
+        continue;
+      }
+      if (movedSince(record, episode.at) || await working(record, episode.at)) continue;
+      const plan = this.sessionViews().find((view) => view.sessionId === record.sessionId)?.plan;
+      const raised = this.raiseTurn({
+        slug: plan?.strong ? plan.slug : '', phase: plan?.strong ? plan.phase : 0, birth: 'console',
+        sessionId: record.sessionId, step: promptStep(record, episode),
+      }, {
+        // The ask channel has already told the person of this very prompt: the item is listed, never pushed twice.
+        quiet: record.askAnnounced === episode.since && this.prefs.notify['session-ask'] !== false,
+      });
+      if (raised && !('refused' in raised)) this.sessions.mark(record.sessionId, { promptRaised: episode.since });
+    }
+  }
+
   protected applyPresenceReconciliations(): number {
     if (!this.presenceReady || !this.presenceReconcile.size) return 0;
     const pending = [...this.presenceReconcile];
@@ -2442,10 +2772,35 @@ export abstract class ServiceBase {
     return made;
   }
 
+  /**
+   * Is this plan one the person hid from this console (steady-console phase 7,
+   * N-33, #611)? A display choice kept in `prefs.hiddenPlans`: the lists, the
+   * inbox and the sweeps leave a hidden plan out, and its files are untouched.
+   * A plan a loop is driving is never read as hidden, so a run started on a
+   * plan that was hidden earlier is not silent — its cards and its sweeps
+   * come back with it, and the visibility verb refuses to hide it.
+   */
+  isPlanHidden(slug: string): boolean {
+    return Boolean(this.prefs.hiddenPlans?.includes(slug)) && !this.liveRunner(slug);
+  }
+
   /** The runner DRIVING this plan right now, or null. */
   protected liveRunner(slug: string): Runner | null {
     const runner = this.runners.get(slug);
     return runner?.busy() ? runner : null;
+  }
+
+  /**
+   * The plan's runner when the state object it HOLDS is this run — driving it,
+   * or idle beside it with a wait clock or a watch armed (steady-console phase
+   * 16, #466) — else null. Only the stored-edit writer asks this: an idle
+   * runner's copy is the one its next save writes, so an edit that went round
+   * it to the file was put back by that save. Every other caller means
+   * "driving" and keeps asking `liveRunner`.
+   */
+  protected runnerHolding(slug: string, runId: string): Runner | null {
+    const runner = this.runners.get(slug);
+    return runner && runner.current()?.id === runId ? runner : null;
   }
 
   /**
@@ -2508,6 +2863,41 @@ export abstract class ServiceBase {
 
 
   /**
+   * One real reading of an account's meters against its usage brake
+   * (steady-console phase 10, #565): `brakeReleaseOf` per window the reading
+   * names, and the first that releases ends the brake — logged
+   * `scheduler.brake-released {reason, source}` and journalled
+   * `run.usage-brake-released {reason, source}` on every live run with a lane
+   * or a queued entry on the account. A brake past its clock is cleared as
+   * `reset`. Nothing for an account with no brake.
+   */
+  protected brakeReading(accountId: string, usage: AccountUsage, source: BrakeReleaseSource): void {
+    const key = accountId === DEFAULT_ACCOUNT_ID ? undefined : accountId;
+    const name = key ?? 'default';
+    const now = Date.now();
+    const engaged = this.scheduler.brakeOf(key);
+    if (!engaged) {
+      const lapsed = this.scheduler.releaseBrake(key, { reason: 'reset', source });
+      if (lapsed) for (const runner of this.liveRunners()) runner.noteBrakeReleased(name, 'reset', source, { heldMs: now - lapsed.since });
+      return;
+    }
+    const at = Date.parse(usage.fetchedAt ?? '');
+    if (!Number.isFinite(at)) return;
+    for (const [window, meter] of Object.entries(usage.buckets ?? {})) {
+      const resetsAt = Date.parse(meter.resetsAt ?? '');
+      const reason = brakeReleaseOf(engaged, {
+        window, pct: meter.utilization, resetsAt: Number.isFinite(resetsAt) ? resetsAt : null, at,
+      });
+      if (!reason) continue;
+      this.scheduler.releaseBrake(key, { reason, source });
+      for (const runner of this.liveRunners()) {
+        runner.noteBrakeReleased(name, reason, source, { window, utilizationPct: meter.utilization, heldMs: now - engaged.since });
+      }
+      return;
+    }
+  }
+
+  /**
    * The live runs set to pay as an account (control-tower phase 13, #33) —
    * the paying mark on its view, and the runs a machine-login re-sign-in
    * would end. A run this console is driving, whatever its lanes are doing.
@@ -2519,6 +2909,17 @@ export abstract class ServiceBase {
       if (state && (state.accountId ?? DEFAULT_ACCOUNT_ID) === accountId) out.push({ slug, runId: state.id });
     }
     return out;
+  }
+
+  /**
+   * The sign-in terminal this console has open for an account, while its
+   * process still runs (#543) — what a second press goes back to and what the
+   * account's row says is open. An ended terminal is not one, whether or not
+   * its record is still listed.
+   */
+  protected openLogin(accountId: string): SessionInfo | undefined {
+    return this.terminals.state().sessions.find((session) =>
+      !session.exited && session.meta?.intent === 'login' && session.meta.accountId === accountId);
   }
 
   protected liveRunIds(): Set<string> {
@@ -3091,6 +3492,7 @@ export abstract class ServiceBase {
         // tree whose run is live (#171).
         projectWorktrees: this.root?.ok ? join(worktreesRoot(this.root.path), 'runs') : null,
         treeBytes: (dir, facts) => keptTreeBytes(dir, (tree) => treeDisk(tree), { live: facts?.live ?? false }),
+        tooLarge: (dir) => treeDiskIsTooLarge(dir),
       }),
       loadPrefs().retention,
       Date.now(),
@@ -3116,7 +3518,9 @@ export abstract class ServiceBase {
     const tick = (): void => {
       if (this.fleetHold()) return;
       try {
-        applyRetention(this.retentionNow().actions);
+        const report = this.retentionNow();
+        applyRetention(report.actions);
+        this.keptTrees = report.keptTrees;
       } catch (error) {
         log.warn('retention.failed', { error: (error as Error).message });
       }
@@ -3125,6 +3529,52 @@ export abstract class ServiceBase {
     this.retentionTimer = setInterval(tick, RETENTION_SWEEP_MS);
     this.retentionTimer.unref?.();
     tick();
+  }
+
+  /** The kept trees as the last daily sweep listed them — a copy, for the inbox's facts. */
+  keptTreesNow(): KeptTree[] {
+    return [...this.keptTrees];
+  }
+
+  /**
+   * Prune the kept run trees the inbox lists (steady-console phase 7, N-61, #639): each listed
+   * run's trees go through `sweepStale` with the removal word, so a tree holding uncommitted work
+   * or unlanded commits is held as the sweep always holds it — never forced — and named here.
+   * What was removed leaves the list at once; what was held stays on it.
+   */
+  async pruneKeptTrees(): Promise<{ removed: string[]; held: { dir: string; slug: string; runId: string; why: string }[] }> {
+    const removed: string[] = [];
+    const held: { dir: string; slug: string; runId: string; why: string }[] = [];
+    if (!this.root?.ok) return { removed, held };
+    const root = this.root.path;
+    const live = this.liveRunIds();
+    const bySlug = new Map<string, string[]>();
+    for (const tree of this.keptTrees) bySlug.set(tree.slug, [...(bySlug.get(tree.slug) ?? []), tree.runId]);
+    for (const [slug, runIds] of bySlug) {
+      try {
+        const stateDir = runDir(root, slug);
+        const out = await pruneKeptRuns(root, {
+          homes: WORKTREE_ROOTS.map((mode) => worktreeHome({ mode, root, slug, stateDir })),
+          slug,
+          runIds,
+          liveRunIds: live,
+          children: (runId) =>
+            childrenOf(loadRun(root, slug, runId, live) ?? ({ phases: {} } as RunState)).map((child) => child.pid),
+          probe: (pid) => pidHoldsWork(pid),
+          failed: (runId) => runEndedBadly(loadRun(root, slug, runId, live)),
+          resumable: (runId) => runResumable(loadRun(root, slug, runId, live)),
+        });
+        removed.push(...out.removed);
+        held.push(...out.held);
+      } catch (error) {
+        log.warn('run.worktree-sweep-failed', { slug, trigger: 'prune-trees', error });
+      }
+    }
+    // Only the trees the press took leave the list; the next daily sweep re-reads the rest.
+    const gone = (path: string): boolean => removed.some((dir) => path === dir || path.startsWith(`${dir}/`) || dir.startsWith(`${path}/`));
+    this.keptTrees = this.keptTrees.filter((tree) => !gone(tree.path) || held.some((one) => one.runId === tree.runId));
+    log.info('retention.trees-pruned', { removed, held: held.map((one) => ({ dir: one.dir, why: one.why })) });
+    return { removed, held };
   }
 
   /**
@@ -3145,6 +3595,7 @@ export abstract class ServiceBase {
       this.healthSeries.record('load', Math.round((load.avg5 / Math.max(1, load.cores)) * 100) / 100);
       const persist = takePersistTiming();
       if (persist.meanMs !== null) this.healthSeries.record('persist', persist.meanMs, { note: `${persist.saves} saves, max ${persist.maxMs} ms` });
+      this.sampleMemoryAndGc();
       for (const file of this.gateMarkerFiles()) {
         try {
           const point = gateMarkerPoint(JSON.parse(readFileSync(file, 'utf8')));
@@ -3156,6 +3607,20 @@ export abstract class ServiceBase {
     } catch (error) {
       log.warn('health-series.sample-failed', { error: (error as Error).message });
     }
+  }
+
+  /**
+   * `rss` and `heap` (MB, one decimal) and `gc` — ms of pause in THIS sample's window, with the
+   * count and the longest in its note (steady-console phase 6, N-65): the 2026-12 hub's memory and
+   * pauses were read off a stall's log line because the series had no way to show them over time.
+   */
+  private sampleMemoryAndGc(): void {
+    const mb = (bytes: number): number => Math.round((bytes / 1_048_576) * 10) / 10;
+    const memory = process.memoryUsage();
+    this.healthSeries.record('rss', mb(memory.rss));
+    this.healthSeries.record('heap', mb(memory.heapUsed));
+    const gc = takeGcSample();
+    this.healthSeries.record('gc', gc.ms, { note: `${gc.count} pauses, max ${gc.maxMs} ms` });
   }
 
   /** `scripts/gates.sh`'s marker JSON in this root's git directory and each submodule's (`.git/modules/<name>/`). */
@@ -3178,7 +3643,9 @@ export abstract class ServiceBase {
   }
 
   /**
-   * Probe the registered MCP servers now, and again every health TTL.
+   * Probe the registered MCP servers now, and again when the last probe is an
+   * hour old (steady-console phase 7, N-62: the clock ticks hourly, not every
+   * five minutes; `Mcp.refresh` skips a tick while the machine is loaded).
    *
    * `unref`'d, like every other background clock here: this must never be the
    * reason a process stays up. Idempotent — `open()` can be called again for a
@@ -3205,7 +3672,7 @@ export abstract class ServiceBase {
         .refresh({ cwd })
         .catch((error: unknown) => log.warn('mcp.health.tick-failed', { error: (error as Error).message }));
     };
-    this.mcpHealthTimer = setInterval(tick, HEALTH_TTL_MS);
+    this.mcpHealthTimer = setInterval(tick, HEALTH_CLOCK_MS);
     this.mcpHealthTimer.unref?.();
     tick();
   }
@@ -3447,6 +3914,7 @@ export abstract class ServiceBase {
   concurrency(): {
     max: number;
     live: number;
+    held?: number;
     queued: number;
     throttledUntil: number | null;
     throttledAccounts: { accountId: string; until: number }[];
@@ -3463,8 +3931,10 @@ export abstract class ServiceBase {
       machine: snapshot.machine,
       max: snapshot.max,
       // Lanes, not runs. One run driving three phases is three sessions on this
-      // machine, and the cap is about sessions.
+      // machine, and the cap is about sessions — a lane holding its place
+      // without one is counted apart (steady-console phase 47, #677).
       live: snapshot.live,
+      held: snapshot.held ?? 0,
       queued: snapshot.queued,
       throttledUntil: snapshot.throttledUntil,
       throttledAccounts: snapshot.throttledAccounts,
@@ -3480,6 +3950,9 @@ export abstract class ServiceBase {
    * until the first build.
    */
   protected needsYouCount: { count: number; at: number } | null = null;
+
+  /** Each card's `fingerprint` at the last inbox build, by id — what an ack is stamped with (steady-console phase 10, #532). */
+  protected inboxFingerprints = new Map<string, string>();
 
   /** The category of the first announcement that found no device at all — named once per process (FLT-1). */
   private noDeviceCategory: string | null = null;
@@ -3583,7 +4056,7 @@ export abstract class ServiceBase {
   skillCopy(): SkillCopyReport {
     const now = Date.now();
     if (this.skillCopyMemo && now - this.skillCopyMemo.at < 5_000) return this.skillCopyMemo.report;
-    const report = skillCopyReport({ configDirs: claudeConfigDirs(), consoleRev: distRev() });
+    const report = skillCopyReport({ configDirs: claudeConfigDirs(), consoleRev: distRev(), copyRoot: SKILL_DIR });
     this.skillCopyMemo = { at: now, report };
     return report;
   }
@@ -3634,6 +4107,7 @@ export abstract class ServiceBase {
     };
     return facts;
   }
+
 
   /** `GET /api/instances` — the machine's census, the same report `phase-console list --json` prints. */
   instancesView(): ReturnType<typeof instancesView> {
@@ -3706,6 +4180,11 @@ export abstract class ServiceBase {
       needsYou: this.needsYouCount?.count ?? null,
       lastRemoteAt: accessLedger.lastRemoteAt(),
       build: { version: CONSOLE_VERSION, rev: distRev() },
+      // The copy and the code this process loaded (steady-console phase 11,
+      // N-42/N-43), apart from the client above: an update of the copy finds
+      // its copy-mates by these two.
+      copy: SKILL_DIR,
+      bootRev: bootRev(),
     };
   }
 
@@ -3756,9 +4235,10 @@ export abstract class ServiceBase {
     }, filter);
   }
 
+
   /** The lock files of every plan this console lists that is not closed, read now. */
   protected lockFilesNow(): Lock[] {
-    // `handoffsDir` is only set when the folder existed at open; the first
+    // `handoffsDir` is named even before the folder exists (#556); the first
     // claim in a fresh docs root creates it, and that claim must still show.
     const handoffsDir = this.root?.handoffsDir ?? (this.root?.docsDir ? join(this.root.docsDir, 'handoffs') : null);
     if (!handoffsDir) return [];
@@ -3990,9 +4470,17 @@ export abstract class ServiceBase {
   }
 
   /** Record a thing handled — a failure is logged, never thrown into the act it records. */
+  /**
+   * Your turn's own input revision beyond the inbox's (steady-console phase
+   * 43, #652 item 4): a round that changed the turn (`turn`), a handled row,
+   * a person's press kept as settled. `GET /api/turn`'s memo is keyed on it.
+   */
+  protected turnRevision = 0;
+
   protected recordHandled(input: HandledInput): HandledRow | null {
     try {
       const row = this.handledNow().record(input);
+      if (row) this.turnRevision = (this.turnRevision ?? 0) + 1;
       if (row) count('turn_handled_total', [row.source]);
       return row;
     } catch (error) {
@@ -4265,14 +4753,81 @@ export abstract class ServiceBase {
     const state = this.runners.get(slug)?.current() ?? latestRun(this.root.path, slug, this.liveRunIds());
     const record = state?.phases?.[String(phase)];
     if (!state || !record) return null;
-    const planned = this.store?.get(slug)?.plan?.phases[phase];
+    const plan = this.store?.get(slug)?.plan;
+    const planned = plan?.phases[phase];
     const tree = state.workRoot ?? state.root ?? this.root.path;
+    const cwd = resolve(tree, record.verifiedIn ?? planned?.verifyIn?.trim() ?? '.');
+    const root = this.root.path;
+    // Each line's own limit (steady-console phase 18, #442): what the phase's
+    // last pass stored for it, else the plan's word or its measured history —
+    // `VERIFY_WATCH_TIMEOUT_MS` only for a line nobody spoke for or measured.
+    let ledger: ReturnType<typeof readVerifyLedger> | null = null;
+    const stored = new Map((record.verifyLimit?.commands ?? []).map((entry) => [foldCommand(entry.command), entry.ms]));
     return {
       record,
-      cwd: resolve(tree, record.verifiedIn ?? planned?.verifyIn?.trim() ?? '.'),
-      proofs: readProofs(proofsFile(this.root.path, slug), slug, phase),
+      cwd,
+      proofs: readProofs(proofsFile(root, slug), slug, phase),
       planLines: extractCommands(planned?.verification).commands,
+      limitMs: (command) => {
+        const own = stored.get(foldCommand(command));
+        if (own !== undefined) return own;
+        const directive = verifyTimeoutFor(plan, phase);
+        if (!directive && ledger === null) {
+          try { ledger = readVerifyLedger(verifyLedgerFile(root, slug), slug); } catch { ledger = []; }
+        }
+        const resolved = resolveVerifyLimit({ command, rows: ledger ?? [], ...(directive ? { directive } : {}) });
+        return resolved.source === 'default' ? VERIFY_WATCH_TIMEOUT_MS : resolved.ms;
+      },
+      // The repository a line runs in — its `cd`, its `--prefix` (#492).
+      dirOf: (command) => lineDir(command, cwd).dir,
     };
+  }
+
+  /**
+   * One red line of a `verify:` watch (steady-console phase 18, #492): run
+   * under the §Verification policy (`runSingleCommand`), and — a heavy line —
+   * in a seat of the machine's heavy-job budget, purpose `watch`, NEVER
+   * urgent: a verdict and an awaited baseline go first. The wait is journalled
+   * on the phase's run as `phase.verify-queued`/`phase.verify-dequeued`, and
+   * the seat is given back when the line ends or is cut.
+   */
+  protected async verifyWatchRun(
+    command: string, cwd: string, timeoutMs: number, at: { slug: string; phase: number },
+  ): Promise<VerifyWatchAnswer> {
+    let grant: HeavyJobGrant | null = null;
+    const root = this.root?.ok ? this.root.path : null;
+    if (root) {
+      let rows: ReturnType<typeof readConsoleLedgers> = [];
+      try { rows = readConsoleLedgers(root); } catch { rows = []; }
+      const heavy = heavyOf(command, rows);
+      if (heavy.heavy) {
+        const state = this.runners.get(at.slug)?.current() ?? latestRun(root, at.slug, this.liveRunIds());
+        const shown = foldCommand(command).slice(0, 200);
+        const why = { heavyBy: heavy.by, ...(heavy.worstMs ? { worstMs: heavy.worstMs } : {}) };
+        const journal = state ? Journal.for(root, at.slug, state.id) : null;
+        grant = await this.scheduler.heavyJob({
+          slug: at.slug, phase: at.phase, runId: state?.id ?? '', purpose: 'watch', command: shown, urgent: false, ...why,
+          onQueued: (wait) => {
+            journal?.append('phase.verify-queued', {
+              purpose: 'watch', command: shown, reason: wait.reason, running: wait.running, budget: wait.budget,
+              holders: wait.holders, ...(wait.ahead ? { ahead: wait.ahead } : {}), ...why, sentence: wait.sentence,
+            }, at.phase);
+          },
+        });
+        if ((grant.queued || grant.lockLooks) && grant.id) {
+          journal?.append('phase.verify-dequeued', {
+            purpose: 'watch', command: shown, waitedMs: grant.waitedMs, pastLoad: grant.pastLoad,
+            ...(grant.lockLooks ? { lockLooks: grant.lockLooks, lockWaitMs: grant.lockWaitMs ?? 0 } : {}),
+          }, at.phase);
+        }
+        if (!grant.id) grant = null;
+      }
+    }
+    try {
+      return await runSingleCommand(command, { cwd, timeoutMs });
+    } finally {
+      grant?.release();
+    }
   }
 
   protected watchableRuns(): { slug: string; state: RunState }[] {
@@ -4487,12 +5042,20 @@ export abstract class ServiceBase {
    * going to work a phase claims it, so one that started long ago and claimed
    * nothing is not about to — without the bound, every terminal a person left
    * open in the root held every phase in the repository.
+   *
+   * Two more are left out (steady-console phase 8, #459): a session whose
+   * tools cannot write (`readOnly` — the console's own chat and evaluator,
+   * basis `read-only`), which has nothing for a lease to protect; and, when
+   * `tree` is a run's OWN checkout rather than this root, a session whose cwd
+   * is not inside that tree (`sameGround`) — a terminal at the shared root
+   * cannot edit an isolated run's mirror.
    */
   peersInRepository(
     root: string,
     phase: { slug: string; phase: number } | null,
     excluding: readonly (string | undefined)[] = [],
     scope?: readonly string[],
+    tree?: string,
   ): SessionPeer[] {
     let present: ReturnType<SessionRegistry['inRoot']>;
     try {
@@ -4515,10 +5078,23 @@ export abstract class ServiceBase {
     }
     const wanted = scope?.length ? scope : phase ? (this.scopeOf(phase.slug, phase.phase) ?? ['all']) : ['all'];
     const now = Date.now();
+    // The entry's tree when it is a run's own checkout — one beyond the root's
+    // ground (under its `.worktrees/` home, or outside it) — never the shared
+    // root, where every session of the repository stands (#459). Compared
+    // `realish` on both sides: the tree is what git printed (symlinks
+    // resolved), the root and a session's cwd are what was typed, and on macOS
+    // `$TMPDIR` alone makes those two spellings of one directory differ.
+    const rootReal = realish(root);
+    const treeReal = tree ? realish(tree) : null;
+    const ownTree = treeReal && !sameGround(rootReal, treeReal) ? treeReal : null;
     const out: SessionPeer[] = [];
     for (const record of present) {
       const ownerRun = /^autopilot\/([A-Za-z0-9._-]{1,64})$/.exec(record.owner ?? '')?.[1];
       if (ownerRun && liveIds.has(ownerRun)) continue;
+      // Its tools cannot write: registered, holding nothing (#459).
+      if (record.readOnly) continue;
+      // An isolated run's tree is held only by a session standing in it.
+      if (ownTree && !(record.cwd && sameGround(ownTree, realish(record.cwd)))) continue;
       const plan = correlate(record, locks.map((lock) => ({
         slug: lock.slug, phase: lock.phase, owner: lock.owner, ...(lock.session ? { session: lock.session } : {}),
       })), now, runs) ?? null;
@@ -4619,8 +5195,42 @@ export abstract class ServiceBase {
    * factor is null when the guard is off. The supervisor's `machine-load`
    * detector reads the same reading (#224).
    */
-  loadSample(): { avg5: number; cores: number; factor: number | null; busy: number | null } {
-    return { avg5: loadavg()[1] ?? 0, cores: availableParallelism(), factor: loadGuardFactor(this.prefs), busy: cpuBusyNow() };
+  loadSample(): {
+    avg5: number; cores: number; factor: number | null; busy: number | null; own: number | null; capacityPause: CapacityPause;
+  } {
+    return {
+      avg5: loadavg()[1] ?? 0, cores: availableParallelism(), factor: loadGuardFactor(this.prefs), busy: cpuBusyNow(),
+      // This console's own trees' share (steady-console phase 21, N-11): null
+      // when `ps` could not say, and the guard then keeps its machine-wide rule.
+      own: this.ownLoad.own(), capacityPause: capacityPauseOf(this.prefs),
+    };
+  }
+
+  /**
+   * The processes the load guard counts as this console's own (N-11): the
+   * pids whose trees it counts — its live runs' sessions, verification
+   * commands and baselines, the descendants its reaper recorded, its heavy
+   * seats' tokens — and the process groups those commands lead.
+   */
+  protected ownLoadRoots(): OwnLoadRoots {
+    const pids = new Set<number>();
+    const groups = new Set<number>();
+    const runIds = new Set<string>();
+    const note = (pid: unknown): void => {
+      if (typeof pid === 'number' && Number.isInteger(pid) && pid > 1) { pids.add(pid); groups.add(pid); }
+    };
+    try {
+      for (const runner of this.liveRunners()) {
+        const state = runner.current();
+        if (!state) continue;
+        runIds.add(state.id);
+        for (const child of Object.values(state.children ?? {})) note(child?.pid);
+        for (const lane of Object.values(liveVerifying(state))) { note(lane?.pid); note(lane?.child?.pid); }
+      }
+    } catch { /* a run that cannot be read adds nothing: its trees still hang under this process */ }
+    try { for (const pid of sessionReaper.recordedPids()) pids.add(pid); } catch { /* the reaper recorded nothing readable */ }
+    try { for (const pid of this.scheduler.seatPids(runIds)) note(pid); } catch { /* the seats' tokens lapse with their pids */ }
+    return { pids: [...pids], groups: [...groups] };
   }
 
   /** A plan's scheduling policy: its own, else the console's, else `seniority` (control-tower phase 100). */
@@ -4689,6 +5299,7 @@ export abstract class ServiceBase {
       // The panic button, for the one auto-start the runner owns that the
       // scheduler cannot see — the park poke. See `RunnerDeps.fleetHold`.
       fleetHold: () => this.fleetHold(),
+      planRepos: (slug: string) => this.planRepoDirs(slug),
       maxParallel: () => this.flags.maxSessions,
       // The word on a lock's session, for the boarding belt-check: an ended
       // session's claim is released and boarding goes on. The SAME reader the
@@ -4702,7 +5313,19 @@ export abstract class ServiceBase {
       sessionPresence: (sessionId) => this.declarerPresence(sessionId),
       // The peer belt-check at boarding (REG-3) — the same predicate admission
       // read, for the grant→spawn window.
-      peers: (slug, phase, excluding) => (this.root?.ok ? this.peersInRepository(this.root.path, { slug, phase }, excluding) : []),
+      peers: (slug, phase, excluding, tree) => (this.root?.ok
+        ? this.peersInRepository(this.root.path, { slug, phase }, excluding, undefined, tree)
+        : []),
+      // A lane's own lock, read live off disk — what its session widened its
+      // claim to (`heldScopeOf`, #488 #489). The same read the scheduler's
+      // `liveLock` makes; the handoffs dir resolved now, not at open, because a
+      // root whose first lock is being written had none then.
+      liveLock: (slug, phase) => {
+        const handoffsDir = this.root?.handoffsDir ?? (this.root?.docsDir ? join(this.root.docsDir, 'handoffs') : null);
+        if (!handoffsDir) return null;
+        const lock = readLock(handoffsDir, slug, phase);
+        return lock ? { owner: lock.owner, ...(lock.scope ? { scope: lock.scope } : {}) } : null;
+      },
       // The registry cannot learn a lane's liveness any other way: the run's
       // own settings file displaces the presence hook. See `RunnerDeps
       // .sessionHeartbeat`. Throttling is the registry's, not ours.
@@ -4747,6 +5370,9 @@ export abstract class ServiceBase {
       // boarded on (control-tower phase 83, #103): a red already there is
       // inherited, never charged to it.
       verifyBaseline: () => true,
+      // CI's verdict for a `# ci:` line (steady-console phase 47, #699): off
+      // until an operator turns it on for their own console.
+      ciVerdicts: () => ({ on: this.prefs.ciVerdicts === true, router: this.prefs.ciRouter ?? '' }),
       // …measured beside the session since control-tower phase 105, and held
       // by the same machine-load guard that holds new admissions (phase 100).
       machineLoad: () => this.scheduler.loadReading(),
@@ -4777,6 +5403,9 @@ export abstract class ServiceBase {
       // The plan is the only source for what proves a phase worked, exactly as
       // it is the only source for what the phase should do.
       verificationText: (slug, phase) => this.store?.get(slug)?.plan?.phases[phase]?.verification,
+      // …and its `Verify timeout:`, read by the console's own parser when the
+      // engine cannot answer for it (steady-console phase 2, #485).
+      verifyTimeout: (slug, phase) => verifyTimeoutFor(this.store?.get(slug)?.plan, phase),
       // A person's turn (control-tower phase 41): the ledger, the one push.
       humanStep: (input) => this.raiseTurn(input),
       // A watchdog park arms a minted cmd: ref only when it will run (#121 item 3).
@@ -5172,6 +5801,9 @@ export abstract class ServiceBase {
       // Who each account answers now (control-tower phase 91, #131): a run binds
       // to it at start and compares it before every boarding.
       identityOf: (accountId) => this.accounts.identityOf(accountId),
+      // The press-only belt's one exception, and the in-pool rule (steady-console phase 5).
+      loginRestored: (run) => this.loginRestoredFor(run),
+      poolAnswering: (run, now) => this.poolAccountAnswering(run, now),
       // The healer's availability, for the loop's own exhaustion predicate
       // (LFC-2, phase 10): a rung the loop cannot drive but the healer can is
       // deferred; one neither can drive is exhausted, with the reasons.
@@ -5483,6 +6115,9 @@ export abstract class ServiceBase {
     const payload = {
       title: message.title,
       body: message.body,
+      // The remedy, not only the need: the webhook and the out-of-band
+      // notifier always carried it; the push did not (#739).
+      ...(message.detail === undefined ? {} : { detail: message.detail }),
       tag: message.tag,
       url,
       ...(context.approvalId ? { approvalId: context.approvalId } : {}),
@@ -5566,6 +6201,91 @@ export abstract class ServiceBase {
    * ---------------------------------------------------------------- */
 
   /**
+   * A sign-in terminal this console opened has exited: read back who signed
+   * in, and say what is TRUE of the account now (#541).
+   *
+   * "Is now available to runs" used to follow every sign-in, including one on
+   * an account the breaker still set aside — which then read `unusable` for
+   * half an hour beside a notice that said the opposite. So an account the
+   * classifier's word still holds is asked the question at once
+   * (`Accounts.verifyAfterSignIn`: one one-turn check, as the person who
+   * pressed Sign in, its cost on the start ceiling like every session's), and
+   * the notice says what came of it:
+   *
+   *  - accepted → verified, and available;
+   *  - refused → still refused, with the refusal;
+   *  - still set aside for any other reason (a person's retirement, a
+   *    quarantine, a check that could not get an answer, nobody recorded as
+   *    pressing) → signed in, and still set aside, with where to act;
+   *  - nothing held it → the notice it always sent.
+   *
+   * `press` is absent for a sign-in that did not end well or that nobody is
+   * recorded as starting: the login is still read back, and nothing is spent.
+   */
+  private async finishSignIn(accountId: string, press: Actor | undefined): Promise<void> {
+    let view = await this.accounts.completeLogin(accountId);
+    // `signedIn` is a profile's field. The machine login has no such word on
+    // its view — its login's own state says whether anybody is signed in —
+    // and reading the profile's field for it dropped every machine sign-in
+    // here: read back, then neither checked nor announced.
+    const signedIn = view?.builtIn
+      ? view.loginState !== undefined && view.loginState !== 'signed-out' && view.loginState !== 'expired'
+      : view?.signedIn;
+    if (!view || !signedIn) return;
+    const checked = press
+      ? await this.accounts.verifyAfterSignIn(accountId, { actor: { ...pressActor(press), trigger: 'sign-in' } })
+      : undefined;
+    if (checked?.probe.costUsd) this.startCeiling.spendUsd(checked.probe.costUsd);
+    if (checked) view = checked.account;
+
+    const name = view.email ?? view.name ?? view.id;
+    const tag = tagFor('limits', 'login', accountId);
+    const setAside = view.entitlement.state === 'retired' || view.entitlement.state === 'suspect';
+    if (checked?.probe.status === 'fail') {
+      // The API's own sentence, when it gave one with the refusal (#455): the
+      // console's reason names a class, and the sentence names the remedy.
+      const said = view.entitlement.evidence?.said;
+      this.announce('limits', {
+        title: `Still refused — ${name}`,
+        body: `${name} signed in, but a one-turn check was refused: ${checked.probe.reason.slice(0, 200)}. `
+          + (said ? `The API said: “${said}”. ` : '')
+          + 'It stays set aside. Settings → Claude accounts shows why; clear it there once that is mended.',
+        tag,
+      });
+    } else if (setAside) {
+      // Accepted and still held: another word holds it that this check is not
+      // the one to overrule — a person's retirement, an earlier check's. It
+      // read "could not get an answer (… completed)", which was two things at
+      // once and neither of them true.
+      const held = (view.entitlement.reason ?? 'it was set aside earlier').slice(0, 200);
+      const why = checked?.probe.status === 'ok'
+        ? `a one-turn check was accepted, and it is still held — ${held}`
+        : checked
+          ? `a one-turn check could not get an answer (${checked.probe.reason.slice(0, 160)})`
+          : held;
+      this.announce('limits', {
+        title: `Signed in, still set aside — ${name}`,
+        body: `${name} signed in, but runs still pass it over: ${why}. `
+          + 'Check or clear it from Settings → Claude accounts.',
+        tag,
+      });
+    } else if (checked?.probe.status === 'ok') {
+      this.announce('limits', {
+        title: `Account verified — ${name}`,
+        body: `${name} signed in, and a one-turn check confirmed the API takes its work. `
+          + 'It is available to runs on this console.',
+        tag,
+      });
+    } else if (view.email) {
+      this.announce('limits', {
+        title: 'Account signed in',
+        body: `${view.email} is now available to runs on this console.`,
+        tag,
+      });
+    }
+  }
+
+  /**
    * Every lifecycle moment of every pty, turned into the two things the rest of
    * the system needs: a live event, and — for the ones worth interrupting
    * someone over — a notification.
@@ -5602,6 +6322,22 @@ export abstract class ServiceBase {
     });
 
 
+    // A sign-in terminal's start and end change what its account's row says
+    // (#543): "a sign-in is open", then whoever it became. One closed with its
+    // ✕ ends as `killed`, and the browser step may already have finished — so
+    // the login is read back all the same. Quietly: a terminal a person closed
+    // is never announced.
+    const signIn = session.meta?.intent === 'login' ? session.meta.accountId : undefined;
+    if (signIn && (type === 'created' || type === 'exited' || type === 'killed')) this.emitAccounts();
+    if (signIn && type === 'killed') {
+      // A sign-in somebody closed is nobody's press to act on (#541).
+      this.loginPresses.delete(signIn);
+      void this.accounts
+        .completeLogin(signIn)
+        .catch((error) => log.warn('accounts.login.complete-failed', { account: signIn, error }));
+      return;
+    }
+
     if (type !== 'exited') return;
     const code = session.exited?.code ?? 0;
     const failed = code !== 0 || session.exited?.signal != null;
@@ -5629,17 +6365,11 @@ export abstract class ServiceBase {
     // simply finds no credentials and the card keeps saying "not signed in".
     const loginAccount = session.meta?.intent === 'login' ? session.meta.accountId : undefined;
     if (loginAccount) {
-      void this.accounts
-        .completeLogin(loginAccount)
-        .then((view) => {
-          if (view?.signedIn && view.email) {
-            this.announce('limits', {
-              title: 'Account signed in',
-              body: `${view.email} is now available to runs on this console.`,
-              tag: tagFor('limits', 'login', loginAccount),
-            });
-          }
-        })
+      // The press that opened it is spent with it — and only a sign-in that
+      // ended well carries it on to the check (#541).
+      const press = this.loginPresses.get(loginAccount);
+      this.loginPresses.delete(loginAccount);
+      void this.finishSignIn(loginAccount, failed ? undefined : press)
         .catch((error) => log.warn('accounts.login.complete-failed', { account: loginAccount, error }));
       return;
     }
@@ -5944,6 +6674,12 @@ export abstract class ServiceBase {
     const check = checkRoot(path);
     if (!check.ok) return check;
 
+    // What this console last knew — a plan's last good board, its QA regime —
+    // it knew about the root it had open. A page is now answered from those
+    // while the engine reads (#681), so another root's must not stand in for
+    // a plan that merely shares a slug; each root's own copies are on disk.
+    if (this.root?.path !== check.path) this.forgetLastKnown();
+
     this.root = check;
     this.store = new Store(check);
     this.store.scan();
@@ -6013,6 +6749,12 @@ export abstract class ServiceBase {
     // The watch clock opens BEFORE the re-adoption when the loop runs, so an
     // overdue wait's refs are read with it open, ahead of any resume (SHD-6).
     if (this.convergeAutomatic()) this.watchClock.open();
+    // Every registered login's identity, read once (steady-console phase 5,
+    // N-35): a run bound to an identity its account no longer answers — the
+    // change landed before this boot, or another console told the machine-wide
+    // row first — parks here, before re-adoption or the boot pass could
+    // resume it on somebody else's login.
+    try { this.accounts.seedIdentities(); } catch { /* a read that throws parks nothing; every boarding still compares */ }
     this.bootSettled = this.readoptQueued()
       .catch((error) => log.warn('run.readopt-failed', { error }))
       // After the re-adoption, so a queued run this console just picked up
@@ -6285,6 +7027,51 @@ export abstract class ServiceBase {
    * 'marker-removed'`), and `bootSettled` follows it.
    */
   bootHold(): BootHold | null {
+    const hold = this.bootHoldOf();
+    return hold ? { ...hold, watches: this.bootHoldWatches() } : null;
+  }
+
+  /**
+   * Runs started or resumed while the boot hold stands (steady-console phase
+   * 45, #664): the watch clock asks their watches; every other run's wait for
+   * the release.
+   */
+  protected startedUnderHold = new Set<string>();
+
+  /**
+   * A run of this console went live while the boot hold stands — a person's
+   * start or resume is the only door to that (#664): the watch clock opens for
+   * the watches it declares. The converger stays held.
+   */
+  protected openWatchesUnderHold(slug: string): void {
+    if (!this.flags.allowRun || !this.bootHoldOf()) return;
+    this.startedUnderHold.add(slug);
+    this.watchClock.open();
+    this.watchClock.poke();
+  }
+
+  /**
+   * The boot hold, as it binds one plan's watches (#664): none for a plan with
+   * a run started or resumed since this boot, or one that is live.
+   */
+  protected bootHoldFor(slug: string): BootHold | null {
+    const hold = this.bootHoldOf();
+    if (!hold) return null;
+    return this.startedUnderHold.has(slug) || this.liveRunner(slug) ? null : hold;
+  }
+
+  /** What the boot hold does to declared watches, in one sentence (#664). */
+  protected bootHoldWatches(): string {
+    const started = [...this.startedUnderHold].sort();
+    if (!this.watchClock?.snapshot().open || !started.length) {
+      return 'No declared watch is asked while it stands: a waiting phase wakes only on its own clock. '
+        + "Starting or resuming a run asks that run's watches; releasing the hold asks them all.";
+    }
+    return `Only the watches of runs started or resumed since this boot are asked (${started.join(', ')}); `
+      + "every other run's wait for the release.";
+  }
+
+  protected bootHoldOf(): BootHold | null {
     if (this.bootHoldReleased) return null;
     if (this.stopMarkerCache === undefined || this.stopMarkerCache !== null) {
       const before = this.stopMarkerCache;
@@ -6476,9 +7263,46 @@ export abstract class ServiceBase {
    * rather than `fleetHold()`, because a restart waiting for its lanes holds
    * only the plans whose scope meets theirs (control-tower phase 48, #70).
    */
-  fleetHoldFor(slug: string | null | undefined): FleetHold | null {
+  fleetHoldFor(
+    slug: string | null | undefined,
+    at: { phase?: number | null; start?: 'lane' | 'paperwork' | 'check' | 'heavy' } = {},
+  ): FleetHold | null {
     const hold = this.fleetHold();
-    return holdBinds(hold, slug) ? hold : null;
+    if (!hold) return null;
+    if (hold.kind !== 'gates') return holdBinds(hold, slug, at) ? hold : null;
+    // A start that knows no phase of the gate's own plan (a person's Continue, a recovery) is not bound
+    // here: the scheduler asks again per entry, with its phase, and spares only the owner's.
+    if (at.phase == null && slug != null && slug === hold.owner?.slug) return null;
+    const repos = at.start === 'paperwork' || at.start === 'check' ? undefined : this.planRepoDirs(slug);
+    return holdBinds(hold, slug, { ...at, repos, now: Date.now() }) ? hold : null;
+  }
+
+  private planReposMemo = new WeakMap<object, readonly string[] | undefined>();
+
+  /**
+   * The git common directories of the repositories `slug`'s plan reaches — what a gates hold that has
+   * lapsed is compared with — resolved once per plan revision (the memo is keyed on the parsed plan).
+   * `undefined` when it cannot say (no plan, a scope of `all`, a tree that is no repository), which a
+   * hold reads as binding.
+   */
+  planRepoDirs(slug: string | null | undefined): readonly string[] | undefined {
+    const plan = slug ? this.store?.get(slug)?.plan : undefined;
+    const root = this.root?.ok ? this.root.path : null;
+    if (!slug || !plan || !root) return undefined;
+    if (this.planReposMemo.has(plan)) return this.planReposMemo.get(plan);
+    const tokens = [...new Set(plan.graph.flatMap((row) => scopeOfRow(row.repos)))];
+    let dirs: string[] | undefined;
+    if (tokens.length && !tokens.includes('all')) {
+      const found = new Set<string>();
+      for (const token of tokens) {
+        const common = (gitDirsOf(join(root, token)) ?? gitDirsOf(root))?.commonDir;
+        if (!common) { found.clear(); break; }
+        try { found.add(realpathSync(common)); } catch { found.add(common); }
+      }
+      dirs = found.size ? [...found] : undefined;
+    }
+    this.planReposMemo.set(plan, dirs);
+    return dirs;
   }
 
 
@@ -6508,7 +7332,7 @@ export abstract class ServiceBase {
     by: string | null;
     url?: string | null;
     reachable?: boolean;
-    hold?: FleetHold | null;
+    hold?: (FleetHold & { lapsed?: boolean }) | null;
   } {
     const hold = this.fleetHold();
     // `frozen` is THIS console's own freeze, the console tier's word; a machine
@@ -6667,6 +7491,57 @@ export abstract class ServiceBase {
     });
   }
 
+  /**
+   * A wait clock fired (steady-console phase 18, #481): before the run is
+   * started again, every outstanding ref of every waiting phase is asked —
+   * a `cmd:` one included where the console runs them — folded into its row
+   * and journalled `run.refs-probed`. A ref the wake found landed is never
+   * parked behind again: the wake's own start relaunches the run, and the
+   * relaunch reads the row (`standingWait` restates no wait whose row reads
+   * `landed`), so the phase boards on it. The landing is not offered to the
+   * healer here — that would be a second door racing the start; once the
+   * start has a live loop, `deliverWakeLandings` hands each landing to that
+   * loop's own lanes, and a wake that starts nothing leaves the row to the
+   * watch clock's next pass.
+   */
+  protected async probeRefsAtWake(slug: string, state: RunState, trigger: string): Promise<{
+    refs: { phase: number; ref: string; state: string; detail?: string }[];
+    landed: { phase: number; ref: string }[];
+  }> {
+    if (!this.root?.ok) return { refs: [], landed: [] };
+    let asked: Awaited<ReturnType<WatchScheduler['probeOutstanding']>>;
+    try {
+      asked = await this.watchClock.probeOutstanding(slug, state);
+    } catch (error) {
+      log.warn('run.refs-probe-failed', { slug, runId: state.id, error });
+      return { refs: [], landed: [] };
+    }
+    if (asked.refs.length) {
+      Journal.for(this.root.path, slug, state.id).append('run.refs-probed', {
+        trigger, refs: asked.refs, landed: asked.landed,
+      });
+    }
+    return { refs: asked.refs, landed: asked.landed };
+  }
+
+  /**
+   * What a wake found landed, handed to the loop its own start began (#481):
+   * a phase whose own window is still ahead is not boarded by the relaunch,
+   * so its landing goes to that live loop's lanes (`landWatch`), which resume
+   * its session on it — never to a second drive, and never when the start
+   * left no live loop of this run (the next pass re-delivers the row then).
+   */
+  protected async deliverWakeLandings(slug: string, runId: string, landed: readonly { phase: number; ref: string }[]): Promise<void> {
+    if (!landed.length) return;
+    const live = this.liveRunner(slug)?.current();
+    if (!live || live.id !== runId) return;
+    try {
+      await this.watchClock.deliverLanded(slug, live, landed);
+    } catch (error) {
+      log.warn('run.refs-probe-failed', { slug, runId, error });
+    }
+  }
+
   async resumeOverdueWait(slug: string, runId: string, trigger: ResumeTrigger, opts: { count: boolean }): Promise<boolean> {
     if (!this.flags.allowRun || !this.root?.ok) return false;
     const key = `${slug}:${runId}`;
@@ -6690,20 +7565,12 @@ export abstract class ServiceBase {
       const journal = Journal.for(root, slug, runId);
       const parks = waitClockPhases(state);
 
-      // 1. What the world says now — the refs, with the watch clock open.
+      // 1. What the world says now — every outstanding ref of every waiting
+      //    phase, a `cmd:` one included where the console runs them, folded
+      //    into its row (#481); the start below boards a phase whose ref landed.
       if (this.convergeAutomatic()) this.watchClock.open();
-      const refs: { phase: number; ref: string; state: string; detail?: string }[] = [];
-      for (const record of parks) {
-        for (const target of pollableRefs(record.declared?.watch ?? record.watch).filter((t) => t.kind !== 'cmd').slice(0, 8)) {
-          const answer = await probeWatchRef(target, {
-            lockFree: (lockSlug, lockPhase) => {
-              const lock = this.allLocks().find((l) => l.slug === lockSlug && l.phase === lockPhase);
-              return !lock || lock.expired || this.lockPresenceFor(lock) === 'ended';
-            },
-          });
-          refs.push({ phase: record.phase, ref: answer.ref, state: answer.state, ...(answer.detail ? { detail: answer.detail } : {}) });
-        }
-      }
+      const probed = await this.probeRefsAtWake(slug, state, trigger);
+      const refs = probed.refs.filter((row) => parks.some((record) => record.phase === row.phase));
       const declarers = parks.map((record) => {
         const sessionId = record.resumeSessionId ?? record.sessionId;
         return { phase: record.phase, sessionId: sessionId ?? null, presence: sessionId ? this.sessions.presence(sessionId) : null };
@@ -6810,6 +7677,7 @@ export abstract class ServiceBase {
         skills: state.skills ?? [],
         ...(state.accountId ? { accountId: state.accountId } : {}),
       });
+      await this.deliverWakeLandings(slug, runId, probed.landed);
       return true;
     } catch (error) {
       log.warn('run.limit-resume-failed', { slug, runId, error });
@@ -6867,6 +7735,10 @@ export abstract class ServiceBase {
       return;
     }
     try {
+      // What the world says now, before the run is started again (#481): a
+      // landed ref is folded into its row, so this start boards its phase
+      // instead of re-parking it behind the ref.
+      const probed = await this.probeRefsAtWake(slug, state, 'limit-resume');
       log.info('run.limit-resume', { slug, runId, lateByMs: Math.max(0, lateByMs) });
       Journal.for(this.root.path, slug, runId).append('run.limit-resume', {
         until: state.waitUntil, lateByMs: Math.max(0, lateByMs), trigger: 'timer', overdue: false,
@@ -6884,6 +7756,7 @@ export abstract class ServiceBase {
         // look at is the account that hit it.
         ...(state.accountId ? { accountId: state.accountId } : {}),
       });
+      await this.deliverWakeLandings(slug, runId, probed.landed);
     } catch (error) {
       log.warn('run.limit-resume-failed', { slug, runId, error });
     }
@@ -6940,6 +7813,7 @@ export abstract class ServiceBase {
     // Nothing is admitted after this point, and every pending admission is
     // rejected rather than left holding a promise nobody will settle.
     this.scheduler.close();
+    this.ownLoad.stop();
     // Lets go of the pty broker WITHOUT killing anything (Phase 7). The ptys
     // are its children, not this process's, so a restart now reconnects to the
     // same sessions with their scrollback instead of ending them. With an
@@ -7442,7 +8316,9 @@ export abstract class ServiceBase {
    */
   restart(
     who: Actor | string, force = false,
-    options: { update?: boolean; whenIdle?: boolean; requireUpdate?: boolean; session?: string | null } = {},
+    options: {
+      update?: boolean; whenIdle?: boolean; requireUpdate?: boolean; session?: string | null;
+    } = {},
   ): RestartOutcome {
     const actor = asActor(who, 'Service.restart');
     // Asked from inside a run's own session — the CLI passes the session's id
@@ -7460,8 +8336,10 @@ export abstract class ServiceBase {
     if (!readiness.ok && (readiness.busy || !force)) {
       return { ok: false, reason: readiness.reason, supervisor: readiness.supervisor };
     }
-    return this.carryOutRestart(actor, readiness.supervisor, force);
+    const outcome = this.carryOutRestart(actor, readiness.supervisor, force);
+    return outcome;
   }
+
 
   /**
    * The live run session a restart request names, or null (control-tower

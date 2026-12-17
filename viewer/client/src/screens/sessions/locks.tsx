@@ -250,6 +250,16 @@ function lockColumns(allowWrites: boolean): Column<LockRow>[] {
         <span className="flex min-w-0 flex-col">
           <Mono value={row.owner} className="wrap-anywhere" />
           <span className="text-meta text-ink-muted">{holderText(row)}</span>
+          {/* The conversation that claimed it, opened where this console has it (design §5). */}
+          {row.session ? (
+            <a
+              className="tap-line self-start text-meta text-ink underline-offset-2 hover:underline"
+              href={sessionsHref(row.session)}
+              data-testid="lock-session"
+            >
+              Its session
+            </a>
+          ) : null}
         </span>
       ),
     },

@@ -29,7 +29,14 @@ import { QueueGroup, loadGuardWords, schedulingWords } from './queue';
 
 interface Held {
   policy: { console: string; plans: Record<string, string>; default: string };
-  load: { avg5: number; cores: number; factor: number | null; threshold: number | null; holding: boolean };
+  load: {
+    avg5: number;
+    cores: number;
+    factor: number | null;
+    threshold: number | null;
+    holding: boolean;
+    capacityPause?: string;
+  };
 }
 
 /** A console whose queue answers `held`, and whose door changes it as the server's would. */
@@ -58,11 +65,17 @@ function serve(state: Record<string, unknown> = { allowRun: true }) {
     load: { ...held.load },
   });
   server.reads['POST /api/queue/policy'] = (body: unknown) => {
-    const change = body as { policy?: string | null; slug?: string; loadFactor?: number };
+    const change = body as {
+      policy?: string | null;
+      slug?: string;
+      loadFactor?: number;
+      capacityPause?: string;
+    };
     if (change.slug) {
       if (change.policy === null) delete held.policy.plans[change.slug];
       else if (change.policy) held.policy.plans[change.slug] = change.policy;
     } else if (change.policy) held.policy.console = change.policy;
+    if (change.capacityPause !== undefined) held.load = { ...held.load, capacityPause: change.capacityPause };
     if (change.loadFactor !== undefined) {
       const factor = change.loadFactor === 0 ? null : change.loadFactor;
       held.load = {
@@ -170,7 +183,7 @@ describe('<QueueGroup>', () => {
       'The 5-minute load is 8.1; new work waits at a load over 21 (1.5 times 14 cores).',
     );
     expect((screen.getByLabelText('Load guard') as HTMLInputElement).value).toBe('1.5');
-    for (const key of ['schedulingPolicy', 'schedulingPolicies', 'loadGuardFactor']) {
+    for (const key of ['schedulingPolicy', 'schedulingPolicies', 'loadGuardFactor', 'capacityPause']) {
       expect(container.querySelectorAll(`[data-pref="${key}"]`), key).toHaveLength(1);
     }
     expect(container.textContent).not.toMatch(/—/);
@@ -232,6 +245,26 @@ describe('<QueueGroup>', () => {
     fireEvent.keyDown(factor, { key: 'Enter' });
     await waitFor(() => expect(posted().at(-1)).toEqual({ loadFactor: 0 }));
     await waitFor(() => expect(screen.getByTestId('load-reading')).toHaveTextContent('The guard is off'));
+  });
+
+  it('draws the load this console did not make under the load guard, and posts {capacityPause} to the queue’s door', async () => {
+    const { container } = await mount();
+    const row = await screen.findByLabelText('Load this console did not make');
+    const select = row as HTMLSelectElement;
+    // Under the load guard, beside it in the same group.
+    const guard = screen.getByLabelText('Load guard');
+    expect(guard.compareDocumentPosition(select) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect([...select.options].map((option) => option.text)).toEqual(['Suggest', 'Never']);
+    expect(select.value).toBe('suggest');
+    fireEvent.change(select, { target: { value: 'never' } });
+    await waitFor(() => expect(posted()).toEqual([{ capacityPause: 'never' }]));
+    await waitFor(() =>
+      expect((screen.getByLabelText('Load this console did not make') as HTMLSelectElement).value).toBe(
+        'never',
+      ),
+    );
+    expect(sent(server, 'POST', '/api/prefs')).toEqual([]);
+    expect(container.textContent).not.toMatch(/—/);
   });
 
   it('without --allow-run every control is off, says why, and nothing is sent', async () => {

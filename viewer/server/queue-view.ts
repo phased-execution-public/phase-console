@@ -17,7 +17,9 @@
 import type { Holder, QueueEntry, SchedulerSnapshot } from './runner/scheduler.ts';
 import type { PhaseRecord, QueueControl, RunState } from './runner/state.ts';
 import { seniorityOf } from './runner/queue-episodes.ts';
-import { holderWords, laneWaitOf, queueOrderReason } from '../shared/queue-model.js';
+import { formatScope } from '../shared/scope.js';
+import { hintedHolderOf, hintedHolderWords, holderWords, laneWaitOf, PLACE_WORDS, queueOrderReason } from '../shared/queue-model.js';
+import { loadReason } from '../shared/orchestration-model.js';
 import { runPriority, withdrawnReason } from '../shared/orchestration-model.js';
 
 /** A holder as the view shows it: the lane's wait, when the holder is a lane in a wait chain (#67). */
@@ -46,6 +48,13 @@ export type QueueLane = {
   wait?: NonNullable<ReturnType<typeof laneWaitOf>>;
   /** The entries whose head holder is this lane. */
   behind: { slug: string; phase: number | null }[];
+  /**
+   * The lane holds its PLACE without a session (steady-console phase 47,
+   * #677): its session ended and it only waits for, or runs, the console's own
+   * verification or baseline — not one of `live`'s seats. `words` is
+   * `PLACE_WORDS`, "verifying, no session".
+   */
+  held?: { since: string; for: 'verification' | 'baseline'; words: string };
 };
 
 type Press = { verb: string; method: 'POST'; endpoint: string; body: Record<string, unknown> };
@@ -233,11 +242,41 @@ export function queueView(input: QueueViewInput): QueueView {
       account: grant.accountId ?? 'default', since: iso(grant.at),
       ...(titleOf(grant.slug, grant.phase) ? { title: titleOf(grant.slug, grant.phase)! } : {}),
       ...(wait ? { wait } : {}),
+      ...(grant.place ? { held: { since: iso(grant.place.since), for: grant.place.for, words: PLACE_WORDS } } : {}),
       behind: entries
         .filter((entry) => entry.waitingOn[0]?.kind === 'grant' && entry.waitingOn[0].slug === grant.slug && entry.waitingOn[0].phase === grant.phase)
         .map((entry) => ({ slug: entry.slug, phase: entry.phase })),
     };
   });
+
+  /**
+   * What one hinted phase waits on, from this view's facts (#689): its own
+   * entry's head holder, a sibling's lane and tree, its run's lanes against
+   * its limit, the load guard's reading, the session cap, a heavy seat.
+   */
+  const hintedFacts = (row: QueueViewInput['hinted'][number]): Parameters<typeof hintedHolderOf>[0] => {
+    const entry = snapshot.entries.find((candidate) => candidate.runId === row.runId && candidate.phase === row.phase);
+    const sibling = row.serialBehind != null
+      ? snapshot.grants.find((grant) => grant.runId === row.runId && grant.phase === row.serialBehind)
+      : undefined;
+    const run = runById.get(row.runId);
+    const heavy = snapshot.jobs?.waiting.find((job) => job.own && job.slug === row.slug && job.phase === row.phase);
+    return {
+      head: entry?.waitingOn[0] ?? null,
+      serialBehind: row.serialBehind ?? null,
+      siblingTree: sibling ? (sibling.tree ?? formatScope(sibling.scope)) : null,
+      runLanes: snapshot.grants.filter((grant) => grant.runId === row.runId).length,
+      runMax: run?.maxParallel ?? null,
+      load: snapshot.load ?? null,
+      loadWords: snapshot.load?.holding ? loadReason(snapshot.load) : null,
+      guard: snapshot.guard,
+      live: snapshot.live,
+      max: snapshot.max,
+      heavy: heavy && snapshot.jobs
+        ? { running: snapshot.jobs.running.length, budget: snapshot.jobs.budget, command: heavy.command ?? null }
+        : null,
+    };
+  };
 
   const hinted: QueueHintedRow[] = input.hinted
     .filter((row) => !recordOf(row.runId, row.phase)?.queueControl?.withdrawn)
@@ -248,9 +287,7 @@ export function queueView(input: QueueViewInput): QueueView {
         ...row,
         waitedMs: Math.max(0, now - Date.parse(row.since)),
         ...(titleOf(row.slug, row.phase) ? { title: titleOf(row.slug, row.phase)! } : {}),
-        why: row.serialBehind != null
-          ? `re-boarded, and waiting behind its own run's P${row.serialBehind}`
-          : 're-boarded, and waiting for one of its run\'s lanes',
+        why: `re-boarded; ${hintedHolderWords(hintedHolderOf(hintedFacts(row)))}`,
         ...(control ? { control } : {}),
         queue: { verb: 'bump', method: 'POST', endpoint: '/api/queue/bump', body: { slug: row.slug, phase: row.phase } },
       };

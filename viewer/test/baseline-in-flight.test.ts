@@ -15,6 +15,18 @@
  *       `running`: a read that lacks the live set never paints such a run
  *       `interrupted` — and once the process is gone and the beat is stale or
  *       its console dead, the run is reclaimed exactly as before
+ *
+ * And a baseline line nobody has started is not awaited (steady-console phase
+ * 20, #696). A heavy baseline line still queued for its seat when the session
+ * ended turned urgent and held the verdict until the machine had a seat for it
+ * — though a green verdict never reads it.
+ *
+ * BL-11 a heavy baseline line not started when the verdict begins is
+ *       `deferred`: its seat request is withdrawn and the verdict's own line
+ *       runs first; it is measured on the boarding export
+ *       (`phase.verify-baseline-deferred {why: 'heavy'}`) only when that line is
+ *       red on its final attempt, before the red is attributed — and never when
+ *       it is green
  */
 
 // Redirects XDG_STATE_HOME/XDG_CONFIG_HOME before anything resolves them.
@@ -23,7 +35,7 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -32,6 +44,11 @@ import {
   clearRunFileCache, flushRunSaves, laneInFlight, loadRun, newRun, phaseRecord, saveRun, type RunState, type VerifyingLane,
 } from '../server/runner/state.ts';
 import { forgetPid, processState, warmPids } from '../server/pid.ts';
+import type { VerifyOptions } from '../server/runner/verify.ts';
+import type { VerifySummary } from '../server/runner/state.ts';
+import { journalFile } from '../server/runner/run-paths.ts';
+import { Scheduler, type HeavyJobGrant, type HeavyJobRequest } from '../server/runner/scheduler.ts';
+import { MachineJobs } from '../server/load-reading.ts';
 
 const TRASH: string[] = [];
 const KIDS: ChildProcess[] = [];
@@ -239,4 +256,126 @@ test('BL-4: the runner records the Setup and baseline commands\' processes on th
   }
   assert.equal(state.phases['1']!.status, 'done');
   assert.equal(state.verifying, undefined, 'the entry is gone with the pass');
+});
+
+/* ------------------------------------------------------------------ *
+ * A heavy line nobody started (steady-console phase 20, #696)
+ * ------------------------------------------------------------------ */
+
+const HEAVY = 'npm run verify:local';
+const FAILING = 'suite › test A';
+const sleep = (ms: number) => new Promise<void>((done) => { setTimeout(done, ms); });
+
+/** A quiet 14-core machine — two heavy seats — whose seats another console's suites hold. */
+async function heldMachine() {
+  const env = { ...process.env, XDG_STATE_HOME: scratch() };
+  const quiet = () => ({ avg5: 1, cores: 14, factor: 1.5, busy: 0 });
+  const other = new Scheduler({ max: 4, locks: () => [], load: quiet, jobs: new MachineJobs(env), instanceId: 'hub', heavyPollMs: 10 } as never);
+  const mine = new Scheduler({ max: 4, locks: () => [], load: quiet, jobs: new MachineJobs(env), instanceId: 'pe-hub', heavyPollMs: 10 } as never);
+  const job = (n: number) => other.heavyJob({ slug: 'another-plan', phase: n, runId: 'run-other', purpose: 'verify', command: 'task verify:local' });
+  const held = [await job(1), await job(2)];
+  const asks: { purpose: string; outcome?: 'seated' | 'withdrawn' }[] = [];
+  const real = mine.heavyJob.bind(mine);
+  mine.heavyJob = async (request: HeavyJobRequest): Promise<HeavyJobGrant> => {
+    const ask: { purpose: string; outcome?: 'seated' | 'withdrawn' } = { purpose: request.purpose };
+    asks.push(ask);
+    const grant = await real(request);
+    ask.outcome = grant.id ? 'seated' : 'withdrawn';
+    return grant;
+  };
+  const release = () => { for (const grant of held) grant.release(); };
+  return { mine, asks, release, close: () => { release(); other.close(); mine.close(); } };
+}
+
+/** One phase checking one heavy line; the session ends while the baseline's run of it waits for a seat. */
+async function heavyUnstarted(verdictRed: boolean) {
+  const h = harness();
+  const machine = await heldMachine();
+  const steps: { what: string; cwd: string }[] = [];
+  try {
+    const runner = new Runner({
+      scriptsDir: h.scriptsDir,
+      verifyBaseline: () => true,
+      scheduler: machine.mine,
+      spawn: async () => {
+        const until = Date.now() + 10_000;
+        while (!machine.asks.some((ask) => ask.purpose === 'baseline') && Date.now() < until) await sleep(10);
+        await sleep(50);
+        steps.push({ what: 'session-end', cwd: '' });
+        writeFileSync(join(h.root, '.done-1'), '');
+        return {
+          signal: { subtype: 'success' as const, code: 0, text: 'done' },
+          sessionId: 'sid-bl11', costUsd: 0, turns: 1, resultText: 'done', durationMs: 1, argv: [],
+        };
+      },
+      verify: async (_text: string, opts: VerifyOptions): Promise<VerifySummary> => {
+        const purpose = opts.purpose ?? 'verify';
+        // The other console's suites end as the verdict begins: its own line has a seat at once.
+        if (purpose === 'verify') machine.release();
+        const ran: VerifySummary['ran'] = [];
+        const notRun: VerifySummary['notRun'] = [];
+        if (!opts.only || opts.only.has(HEAVY)) {
+          opts.onStart?.(HEAVY, 0, 1);
+          await opts.gate?.(HEAVY);
+          const skipped = await opts.skip?.(HEAVY);
+          if (skipped) {
+            steps.push({ what: `${purpose}:not-run`, cwd: opts.cwd });
+            notRun.push({ text: HEAVY, reason: skipped } as never);
+          } else {
+            steps.push({ what: `${purpose}:ran`, cwd: opts.cwd });
+            // The failure was on the tree before the session: the baseline reads it too.
+            const red = purpose === 'baseline' || verdictRed;
+            ran.push(red
+              ? { command: HEAVY, ok: false, code: 1, ms: 5, output: `not ok 1 - ${FAILING}`, failures: [FAILING] }
+              : { command: HEAVY, ok: true, code: 0, ms: 5, output: '' });
+          }
+        }
+        const ok = ran.every((row) => row.ok);
+        return { ok, reason: ok ? 'green' : 'red', notRun, ran };
+      },
+      verificationText: () => `- \`${HEAVY}\``,
+    } as never);
+    const state = await runner.start({ slug: 'demo', root: h.root, autonomy: 'keep-going' } as never);
+    await runner.wait();
+    const file = journalFile(h.root, state.slug, state.id);
+    const rows = existsSync(file)
+      ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as { event: string; data: Record<string, unknown> })
+      : [];
+    return { state, steps, asks: machine.asks, rows };
+  } finally {
+    machine.close();
+  }
+}
+
+test('BL-11: a heavy baseline line still queued when the verdict begins is deferred — its request withdrawn, and with a green verdict never run', async () => {
+  const { state, steps, asks, rows } = await heavyUnstarted(false);
+  const baselineAsks = asks.filter((ask) => ask.purpose === 'baseline');
+  assert.equal(baselineAsks.length, 1, `the baseline line asked for a seat beside the session: ${JSON.stringify(asks)}`);
+  assert.equal(baselineAsks[0]!.outcome, 'withdrawn', 'the verdict withdrew its request');
+  assert.deepEqual(steps.map((step) => step.what), ['session-end', 'baseline:not-run', 'verify:ran'],
+    'the verdict\'s own line ran, and the baseline line never did');
+  const record = state.phases['1']!;
+  assert.equal(record.baseline?.commands[0]?.from, 'deferred');
+  const baseline = rows.find((row) => row.event === 'phase.verify-baseline');
+  assert.deepEqual(baseline?.data.deferred, [{ command: HEAVY, why: 'heavy' }], 'the baseline names it deferred');
+  assert.equal(rows.some((row) => row.event === 'phase.verify-baseline-deferred'), false, 'nobody read it, so nobody measured it');
+  assert.equal(record.status, 'done', record.note ?? '');
+});
+
+test('BL-11: a heavy baseline line the verdict began before is measured on the boarding export once the verdict\'s line is red — before the red is attributed', async () => {
+  const { state, steps, rows } = await heavyUnstarted(true);
+  const order = steps.map((step) => step.what);
+  assert.equal(order[1], 'baseline:not-run', `deferred at the verdict: ${order.join(' → ')}`);
+  const measured = order.lastIndexOf('baseline:ran');
+  assert.ok(measured > order.lastIndexOf('verify:ran'), `measured after the verdict's final attempt: ${order.join(' → ')}`);
+  assert.match(steps[measured]!.cwd, /pc-verify-export-/, 'on the boarding export, not the tree the session left');
+  const deferred = rows.findIndex((row) => row.event === 'phase.verify-baseline-deferred');
+  const verdict = rows.findIndex((row) => row.event === 'phase.verify');
+  assert.ok(deferred >= 0 && deferred < verdict, 'phase.verify-baseline-deferred precedes the verdict\'s phase.verify');
+  assert.equal(rows[deferred]!.data.why, 'heavy');
+  assert.deepEqual(rows[deferred]!.data.red, [HEAVY]);
+  const record = state.phases['1']!;
+  assert.equal(record.baseline?.commands[0]?.from, 'measured', 'written into the baseline');
+  assert.equal(record.status, 'done', `the red was there first, so it is inherited: ${record.note ?? ''}`);
+  assert.equal(record.verification?.inherited?.length, 1);
 });

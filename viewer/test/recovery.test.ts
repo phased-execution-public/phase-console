@@ -992,11 +992,16 @@ test('a resume the CLI cannot find is a FAILED rung: verifies nothing, marks the
     });
     await runner.wait();
 
-    // One `--resume`, and nothing after it: no fresh boarding is improvised
-    // here (that is the ladder's next rung), and no second `--resume` either.
+    // One `--resume`, and no second `--resume`. Since steady-console phase 14
+    // (#502) the fresh session with the resume brief — the next step either
+    // way — boards on the grant this recovery already holds, rather than the
+    // recovery giving its lane back and the ladder queueing for another.
     assert.equal(log.filter((c) => c.resume === 'sid-1').length, 1);
-    assert.equal(log.length, 2, 'the boot spawn and the one resume');
-    // Nothing to verify: the session never ran.
+    assert.equal(log.length, 3, 'the boot spawn, the one resume, and the fresh boarding on its grant');
+    assert.equal(log[2]!.resume, undefined, 'fresh');
+    assert.match(log[2]!.prompt, /sid-1/, 'told which session it starts over from');
+    // Nothing to verify: the lost resume never ran, and the fresh session
+    // stopped short of a handoff as the first one did.
     assert.equal(verifies, verifiedBefore, 'a session that never ran has produced nothing to verify');
     // The record says what happened, in the fields the ladder reads.
     const record = state.phases['1'];
@@ -1017,7 +1022,7 @@ test('a resume the CLI cannot find is a FAILED rung: verifies nothing, marks the
   } finally { h.cleanup(); }
 });
 
-test('a transcript that cannot be carried to the account paying spawns nothing at all', async () => {
+test('a transcript that cannot be carried to the account paying is never --resumed: it boards fresh on the recovery\'s grant (#502)', async () => {
   const h = harness();
   try {
     const log: SpawnLog = [];
@@ -1038,9 +1043,17 @@ test('a transcript that cannot be carried to the account paying spawns nothing a
     });
     await runner.wait();
 
-    assert.equal(log.length, before, 'no `--resume` is spawned for a conversation the account cannot see');
+    // Until steady-console phase 14 the recovery spawned nothing here and gave
+    // its grant back; the fresh session the next rung would board now boards on
+    // that grant, with the resume brief — and still never `--resume`s a
+    // conversation the account cannot see.
+    const after = log.slice(before);
+    assert.equal(after.filter((c) => c.resume === 'sid-1').length, 0, 'no `--resume` of a conversation the account cannot see');
+    assert.equal(after.length, 1, 'one fresh session, on the recovery\'s own grant');
+    assert.equal(after[0]!.resume, undefined);
+    assert.match(after[0]!.prompt, /sid-1/, 'its brief names the session it starts over from');
+    assert.match(after[0]!.prompt, /carry on/, 'and carries the recovery\'s words');
     assert.equal(state.phases['1'].sessionGone?.sessionId, 'sid-1');
-    assert.equal(state.status, 'halted');
     const lost = journalOf(h.root, 'demo', started.id).filter((e) => e.event === 'phase.resume-lost');
     assert.equal(lost.length, 1);
     assert.equal(lost[0].data?.account, 'info');

@@ -13,7 +13,7 @@
  * a hidden row that survives a reload is how a plan goes missing for a week.
  */
 
-import { useId } from 'react';
+import { useId, useState } from 'react';
 import { describeWord } from '@shared/status-model.js';
 import { plural } from '@/lib/format';
 import { Button, ButtonGroup, type Everything } from '@/ui';
@@ -30,6 +30,7 @@ import {
   type Filters,
   type GroupBy,
   type HiddenBreakdown,
+  type HiddenPlan,
   type PlansLayout,
   type SortId,
 } from './model';
@@ -47,6 +48,10 @@ export interface PlansToolbarProps {
   repos: readonly string[];
   statuses: readonly string[];
   hiddenBy: HiddenBreakdown;
+  /** The plans this console hides (steady-console phase 7, N-33): *N hidden*, listed with *Unhide*. */
+  hiddenPlans?: readonly HiddenPlan[];
+  /** Show one hidden plan again. */
+  onUnhide?: (slug: string) => void;
   /** How many rows the list draws now. */
   shown: number;
   /** Put every filter back to where the page opens. */
@@ -215,6 +220,59 @@ function LayoutChoice({ layout, onLayout }: Pick<PlansToolbarProps, 'layout' | '
   );
 }
 
+/**
+ * *N hidden* — the plans this console leaves out of every list (steady-console
+ * phase 7, N-33, #611). A button that opens the list of them, each with
+ * *Unhide*; drawn only while there is one, so a console that hides nothing
+ * shows nothing about it.
+ */
+export function HiddenPlansNote({
+  plans,
+  onUnhide,
+}: {
+  plans: readonly HiddenPlan[];
+  onUnhide?: (slug: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  if (!plans.length) return null;
+  return (
+    <>
+      <Button
+        size="sm"
+        variant="ghost"
+        aria-expanded={open}
+        aria-controls={id}
+        data-testid="plans-hidden"
+        onClick={() => setOpen((now) => !now)}
+      >
+        {plans.length} hidden
+      </Button>
+      {open && (
+        <ul id={id} data-testid="plans-hidden-list" className="flex min-w-0 basis-full flex-col gap-1">
+          {plans.map((plan) => (
+            <li
+              key={plan.slug}
+              data-hidden-plan={plan.slug}
+              className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1"
+            >
+              <span className="min-w-0 break-words text-ink">{plan.title}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`Unhide ${plan.title}`}
+                onClick={() => onUnhide?.(plan.slug)}
+              >
+                Unhide
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
 export function PlansToolbar(props: PlansToolbarProps) {
   const { filters, onFilters, sort, onSort, group, onGroup, layout, onLayout, everything, hiddenBy } = props;
   const sortSpec = SORTS.find((s) => s.id === sort) ?? SORTS[0];
@@ -266,15 +324,20 @@ export function PlansToolbar(props: PlansToolbarProps) {
       more={verbs}
       everything={everything}
       note={
-        searched ? (
+        searched || props.hiddenPlans?.length ? (
           <>
-            <span data-testid="plans-filtered" className="min-w-0">
-              {plural(props.shown, 'plan')} {props.shown === 1 ? 'matches' : 'match'}
-              {filters.query.trim() ? ` “${filters.query.trim()}”` : ''}. {hiddenBy.search} left out.
-            </span>
-            <Button size="sm" variant="ghost" onClick={props.onClear}>
-              Clear the filters
-            </Button>
+            {searched && (
+              <>
+                <span data-testid="plans-filtered" className="min-w-0">
+                  {plural(props.shown, 'plan')} {props.shown === 1 ? 'matches' : 'match'}
+                  {filters.query.trim() ? ` “${filters.query.trim()}”` : ''}. {hiddenBy.search} left out.
+                </span>
+                <Button size="sm" variant="ghost" onClick={props.onClear}>
+                  Clear the filters
+                </Button>
+              </>
+            )}
+            <HiddenPlansNote plans={props.hiddenPlans ?? []} onUnhide={props.onUnhide} />
           </>
         ) : undefined
       }

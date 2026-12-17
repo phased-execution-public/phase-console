@@ -13,7 +13,108 @@
  * imports it directly.
  */
 
-import { DEFAULT_PRIORITY, QUEUE_ORDER_KEYS, bumpReason, runPriority } from './orchestration-model.js';
+import {
+  DEFAULT_PRIORITY,
+  LOAD_HOLDER,
+  QUEUE_ORDER_KEYS,
+  SESSION_CAP_HOLDER,
+  bumpReason,
+  runPriority,
+} from './orchestration-model.js';
+
+/**
+ * The words a lane holding its PLACE without a session reads (steady-console
+ * phase 47, #677) — on the queue page's lanes, `GET /api/queue`'s and the
+ * Pulse's: its session ended, it only waits for or runs the console's own
+ * §Verification or baseline, and it holds no seat.
+ */
+export const PLACE_WORDS = 'verifying, no session';
+
+/**
+ * The kinds of holder a hinted phase — re-boarded by a person, not yet
+ * boarded — can wait on (steady-console phase 47, #689), each with its own
+ * words in `hintedHolderWords`. `none` names no holder: nothing holds it now.
+ */
+export const HINTED_HOLDER_KINDS = Object.freeze(
+  /** @type {const} */ (['load', 'cap', 'machine', 'lanes', 'sibling', 'heavy', 'queue', 'none']),
+);
+
+/**
+ * @typedef {{ kind: 'load', reading: string }
+ *   | { kind: 'cap', live: number, max: number }
+ *   | { kind: 'machine', words: string }
+ *   | { kind: 'lanes', busy: number, max: number }
+ *   | { kind: 'sibling', phase: number, tree?: string | null }
+ *   | { kind: 'heavy', running: number, budget: number, command?: string | null }
+ *   | { kind: 'queue', words: string }
+ *   | { kind: 'none' }} HintedHolder
+ */
+
+/**
+ * What holds a hinted phase, in words — the ONE composer (steady-console phase
+ * 47, #689): the queue's hinted row (`server/queue-view.ts`) and a press's
+ * boarding verdict (`RunnerBase.boardingVerdict`) both read it, and no holder
+ * is named by a default sentence — a phase nothing holds says so.
+ * @param {HintedHolder} holder
+ * @returns {string}
+ */
+export function hintedHolderWords(holder) {
+  switch (holder.kind) {
+    case 'load':
+      return `held by the load guard: ${holder.reading}`;
+    case 'cap':
+      return `every session is busy: ${holder.live} of ${holder.max} lanes`;
+    case 'machine':
+      return `the machine's sessions are all busy: ${holder.words}`;
+    case 'lanes':
+      return `all ${holder.max} of its run's lanes are busy (${holder.busy} in flight)`;
+    case 'sibling':
+      return `waiting behind its own run's P${holder.phase} on the same tree${holder.tree ? ` (${holder.tree})` : ''}`;
+    case 'heavy':
+      return `waiting for a heavy seat: ${holder.running} of ${holder.budget} running${holder.command ? `, for \`${holder.command}\`` : ''}`;
+    case 'queue':
+      return `queued behind ${holder.words}`;
+    default:
+      return "nothing holds it now: it boards at its run's next fill";
+  }
+}
+
+/**
+ * Which holder a hinted phase waits on, from what one view of the console
+ * holds (steady-console phase 47, #689), most decisive first: its own entry in
+ * the console's queue (the scan's head holder is the truth), a same-scope
+ * sibling of its run, its run's lane limit, then the console's own — the load
+ * guard, the session cap — and a heavy seat its baseline waits for.
+ * @param {{ head?: { kind: string, slug: string, phase: number | null, owner?: string } | null,
+ *           serialBehind?: number | null, siblingTree?: string | null,
+ *           runLanes?: number, runMax?: number | null,
+ *           load?: { holding?: boolean } | null, loadWords?: string | null, guard?: boolean,
+ *           live?: number, max?: number,
+ *           heavy?: { running: number, budget: number, command?: string | null } | null }} facts
+ * @returns {HintedHolder}
+ */
+export function hintedHolderOf(facts) {
+  const head = facts.head;
+  if (head) {
+    if (head.slug === LOAD_HOLDER)
+      return { kind: 'load', reading: head.owner || facts.loadWords || 'the machine is loaded' };
+    if (head.slug === SESSION_CAP_HOLDER)
+      return { kind: 'cap', live: facts.live ?? facts.max ?? 0, max: facts.max ?? 0 };
+    // `MACHINE_HOLDER` (`server/runner/scheduler.ts`): every console's lanes on the machine are taken.
+    if (head.slug === 'machine cap') return { kind: 'machine', words: head.owner || head.slug };
+    return { kind: 'queue', words: holderWords(/** @type {any} */ (head)) };
+  }
+  if (facts.serialBehind != null)
+    return { kind: 'sibling', phase: facts.serialBehind, tree: facts.siblingTree ?? null };
+  if (facts.runMax != null && (facts.runLanes ?? 0) >= facts.runMax)
+    return { kind: 'lanes', busy: facts.runLanes ?? 0, max: facts.runMax };
+  if (facts.guard !== false && facts.load?.holding)
+    return { kind: 'load', reading: facts.loadWords || 'the machine is loaded' };
+  if (facts.max != null && (facts.live ?? 0) >= facts.max)
+    return { kind: 'cap', live: facts.live ?? 0, max: facts.max };
+  if (facts.heavy) return { kind: 'heavy', ...facts.heavy };
+  return { kind: 'none' };
+}
 
 const MINUTE = 60_000;
 

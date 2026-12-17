@@ -75,17 +75,17 @@ const RUN = {
   },
 } as unknown as RunState;
 
-function mount(variant: 'row' | 'header') {
+function mount(variant: 'row' | 'header', run: RunState = RUN) {
   const client = new QueryClient({
     ...queryClientConfig,
     defaultOptions: { queries: { ...queryClientConfig.defaultOptions?.queries, retry: false } },
   });
   client.setQueryData(keys.state(), STATE);
-  const placed = groupRuns({ runs: [RUN], lanes: lanesOf([RUN], new Map(), NOW), now: NOW }).runs[0]!;
+  const placed = groupRuns({ runs: [run], lanes: lanesOf([run], new Map(), NOW), now: NOW }).runs[0]!;
   render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
-        <RunRow placed={placed} allowRun state={STATE} record={RUN} variant={variant} />
+        <RunRow placed={placed} allowRun state={STATE} record={run} variant={variant} />
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -139,5 +139,29 @@ describe('the run row, at home and as the Run view’s head', () => {
     // One line per label, and a station never narrower than its dot, words and shortest leg.
     expect(track.className).toMatch(/\[&_\.ui-station-label\]:whitespace-nowrap/);
     expect(track.className).toMatch(/\[&>\.ui-station\]:min-w-max/);
+  });
+
+  it('says a phase withdrawn from the queue as a wait line with its age, once (#483)', () => {
+    const run = {
+      ...RUN,
+      status: 'parked',
+      activePhase: null,
+      children: {},
+      phases: {
+        1: { phase: 1, status: 'done', attempts: 1 },
+        2: {
+          phase: 2,
+          status: 'pending',
+          attempts: 0,
+          queueControl: { withdrawn: { at: iso(NOW - 3 * 86_400_000 - 60_000), by: 'script' } },
+        },
+      },
+    } as unknown as RunState;
+    const row = mount('row', run);
+    const waits = [...row.querySelectorAll('[data-testid="strip-wait"][data-wait="withdrawn"]')];
+    expect(waits.map((el) => el.textContent)).toEqual([
+      'P2 withdrawn from the queue 3 days ago by script — Re-queue it on the Queue page',
+    ]);
+    expect(row.querySelector('[data-mark="withdrawn"]')).toBeNull();
   });
 });

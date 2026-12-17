@@ -40,11 +40,12 @@
  * is dropped, never stored as a URL somebody might open.
  */
 
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
 import { redactSecrets } from '../../shared/human-step-model.js';
+import { countRead } from '../read-meter.ts';
 import { HANDLED_LINK_KINDS, HANDLED_SOURCES } from '../../shared/turn-model.js';
 
 export type HandledSource = (typeof HANDLED_SOURCES)[number];
@@ -197,6 +198,37 @@ function foldKey(input: Pick<HandledInput, 'source' | 'slug' | 'phase' | 'runId'
   return [input.source, input.slug ?? '', input.phase ?? '', input.runId ?? '', input.fold].join('\n');
 }
 
+/** Fold one row in: the last line per id wins, keeping its first time and the highest count it reached. */
+function foldRow(byId: Map<string, HandledRow>, row: HandledRow): void {
+  const was = byId.get(row.id);
+  byId.set(row.id, was
+    ? Object.freeze({ ...row, first: was.first < row.first ? was.first : row.first, count: Math.max(was.count, row.count) })
+    : row);
+}
+
+/** A row as the ledger hands it out — frozen with its links, since every caller shares it. */
+function frozenRow(row: HandledRow): HandledRow {
+  return Object.freeze({ ...row, links: Object.freeze(row.links.map((link) => Object.freeze({ ...link }))) as HandledLink[] });
+}
+
+/** The bytes of `path` from `from` to its end — a grown file's new lines, never the whole file. */
+function tailOf(path: string, from: number): string {
+  const fd = openSync(path, 'r');
+  try {
+    const chunks: Buffer[] = [];
+    const chunk = Buffer.alloc(64 * 1024);
+    for (let at = from; ;) {
+      const n = readSync(fd, chunk, 0, chunk.length, at);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(chunk.subarray(0, n)));
+      at += n;
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * The one writer and reader of `handled.ndjson`, and the reader of the
  * sessions' file beside it. Reads fold each rotated copy and live file — the
@@ -206,7 +238,12 @@ function foldKey(input: Pick<HandledInput, 'source' | 'slug' | 'phase' | 'runId'
 export class HandledLedger {
   /** The fold index: key → the row's id, its count and its first time. Built from the file on first use. */
   private folds: Map<string, { id: string; count: number; first: string }> | null = null;
-  private cache: { stamp: string; rows: HandledRow[] } | null = null;
+  /** The last combined answer, and the four files' folds it was built from — rebuilt only when one of them moved. */
+  private cache: { parts: (ReadonlyMap<string, HandledRow> | null)[]; rows: readonly HandledRow[] } | null = null;
+  /** Each file as last read (N-56): its identity, size and mtime, where its last whole line ends, and its fold. */
+  private readonly held = new Map<string, {
+    id: string; size: number; mtimeMs: number; offset: number; rows: ReadonlyMap<string, HandledRow>;
+  }>();
 
   readonly file: string;
   /** The sessions' own file (`HANDLED_SESSION_FILE`, beside `file`) — read, never written, here. */
@@ -249,34 +286,53 @@ export class HandledLedger {
     return row;
   }
 
-  /** Every row, newest first — a folded row once, at its newest. */
-  rows(): HandledRow[] {
-    const stamp = [this.file, `${this.file}.1`, this.sessionFile, `${this.sessionFile}.1`].map((path) => {
-      try { const s = statSync(path); return `${s.size}:${s.mtimeMs}`; } catch { return '-'; }
-    }).join('|');
-    if (this.cache?.stamp === stamp) return this.cache.rows;
-    const byId = new Map<string, HandledRow>();
+  /**
+   * Every row, newest first — a folded row once, at its newest. Frozen, and
+   * shared by every caller until a file moves.
+   *
+   * Each of the four files is held with its fold (steady-console phase 6,
+   * N-56): one that did not move is not read; a live file that only GREW is
+   * read from its last whole line onward and folded onto a copy of its fold;
+   * anything else — a rotation, a shrink, a `.1` that moved — is read whole.
+   * Every `record()` used to cost the next round all four files, whole.
+   */
+  rows(): readonly HandledRow[] {
     const now = this.now().getTime();
     const session = (raw: unknown) => sessionRowOf(raw, now);
-    const reads: [string, (raw: unknown) => HandledRow | null][] = [
+    const parts = ([
       [`${this.file}.1`, rowOf], [this.file, rowOf], [`${this.sessionFile}.1`, session], [this.sessionFile, session],
-    ];
-    for (const [path, read] of reads) {
-      let text = '';
-      try { text = readFileSync(path, 'utf8'); } catch { continue; }
-      for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        let parsed: unknown;
-        try { parsed = JSON.parse(line); } catch { continue; }
-        const row = read(parsed);
-        if (!row) continue;
-        const was = byId.get(row.id);
-        // A folded row keeps its first time and the highest count it reached.
-        byId.set(row.id, was ? { ...row, first: was.first < row.first ? was.first : row.first, count: Math.max(was.count, row.count) } : row);
-      }
+    ] as const).map(([path, read]) => this.fileRows(path, read));
+    if (this.cache && parts.every((part, i) => part === this.cache!.parts[i])) return this.cache.rows;
+    const byId = new Map<string, HandledRow>();
+    for (const part of parts) for (const row of part?.values() ?? []) foldRow(byId, row);
+    const rows = Object.freeze([...byId.values()].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)));
+    this.cache = { parts, rows };
+    return rows;
+  }
+
+  /** One file's rows as held — read only when it moved, and only its new lines when it grew. Null when it is absent. */
+  private fileRows(path: string, read: (raw: unknown) => HandledRow | null): ReadonlyMap<string, HandledRow> | null {
+    let stat;
+    try { stat = statSync(path); } catch { this.held.delete(path); return null; }
+    const id = `${stat.dev}:${stat.ino}`;
+    const was = this.held.get(path);
+    if (was && was.id === id && was.size === stat.size && was.mtimeMs === stat.mtimeMs) return was.rows;
+    const grew = was && was.id === id && stat.size > was.size ? was : null;
+    let text: string;
+    try { text = grew ? tailOf(path, grew.offset) : readFileSync(path, 'utf8'); } catch { this.held.delete(path); return null; }
+    countRead('handled', Buffer.byteLength(text, 'utf8'));
+    // Only whole lines fold: a line still being written is read again, from its start, next time.
+    const whole = text.slice(0, text.lastIndexOf('\n') + 1);
+    const rows = new Map(grew?.rows ?? []);
+    for (const line of whole.split('\n')) {
+      if (!line.trim()) continue;
+      let parsed: unknown;
+      try { parsed = JSON.parse(line); } catch { continue; }
+      const row = read(parsed);
+      if (row) foldRow(rows, frozenRow(row));
     }
-    const rows = [...byId.values()].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
-    this.cache = { stamp, rows };
+    const offset = (grew?.offset ?? 0) + Buffer.byteLength(whole, 'utf8');
+    this.held.set(path, { id, size: stat.size, mtimeMs: stat.mtimeMs, offset, rows });
     return rows;
   }
 

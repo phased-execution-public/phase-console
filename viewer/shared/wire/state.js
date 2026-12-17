@@ -57,7 +57,8 @@
  * a run paying with a different one keeps going.
  * @typedef {object} Concurrency
  * @property {number} max
- * @property {number} live
+ * @property {number} live - The sessions: lanes live or boarding (steady-console phase 47, #674) — never a lane holding its place.
+ * @property {number} [held] - Lanes holding their place without a session — "verifying, no session" (steady-console phase 47, #677). Not in `live`.
  * @property {number} queued
  * @property {number | null} throttledUntil
  * @property {{ accountId: string; until: number }[]} [throttledAccounts]
@@ -78,7 +79,7 @@
  * @property {string | null} by
  * @property {string | null} [url] - The machine's supervisor, when this build knows of one: its loopback URL. Absent on a build without it.
  * @property {boolean} [reachable] - Does a supervisor beat on this machine right now? What offers the machine-wide destination.
- * @property {{ at: string; by: string; scope?: 'machine' | 'restart' } | null} [hold] - A hold on every console of the machine, beside this console's own freeze.
+ * @property {{ at: string; by: string; scope?: 'machine' | 'restart'; kind?: 'gates'; owner?: { slug: string; phase: number }; until?: string; repo?: string; quiet?: boolean; lapsed?: boolean } | null} [hold] - A hold on every console of the machine, beside this console's own freeze. A release gate's `--drain` hold (`kind: 'gates'`, steady-console phase 21, #434) also names its `owner` (the gate's plan and phase, which it never binds), `until` (ISO: its quiet part's ceiling), `repo` (the gated repository's git common directory) and `quiet` (false from the start under `--drain=scope`); `lapsed` is true once `until` has passed or `quiet` is false, when it binds only plans reaching `repo`.
  */
 /**
  * `state.reach` — the Settings card's one line about the fleet's door.
@@ -100,6 +101,7 @@
  * @property {string} by
  * @property {string} why
  * @property {{ resurrect?: string; label?: string; durability?: string }} [marker]
+ * @property {string} [watches] what the hold does to declared watches (steady-console phase 45, #664)
  */
 /**
  * A holder's remaining time, as the queue reports it (`HolderEta` on the
@@ -227,6 +229,10 @@
  * @property {number | null} [busyLimit] - The CPU-busy share new work waits at.
  * @property {boolean} holding
  * @property {'cpu' | 'ceiling' | null} [cause] - What holds: the CPU, the 5-minute ceiling, or nothing.
+ * @property {number | null} [own] - The share of the machine this console's own process trees use, 0–1; null when it could not be read (steady-console phase 21).
+ * @property {number | null} [ownShare] - `own` as a share of the busy CPU, 0–1, or null.
+ * @property {boolean} [foreign] - The machine is over its line and the guard is not holding: the load is not this console's.
+ * @property {'suggest' | 'never'} [capacityPause] - The console setting that says what the supervisor does about load this console did not make.
  */
 /**
  * A lane kept for a phase (control-tower phase 100) — armed once the lane it waits for has ended.
@@ -260,6 +266,7 @@
  * @property {string} [title]
  * @property {QueueLaneWait} [wait]
  * @property {{ slug: string; phase: number | null }[]} behind - The entries whose head holder is this lane.
+ * @property {{ since: string; for: 'verification' | 'baseline'; words: string }} [held] - The lane holds its place without a session (steady-console phase 47, #677): its session ended, it waits for or runs the console's own verification or baseline, and it is not one of `live`'s seats. `words` is "verifying, no session".
  */
 /**
  * @typedef {object} QueueHintedRow
@@ -302,6 +309,18 @@
  * @property {string} text
  */
 /**
+ * The heavy-job queue as `GET /api/queue` carries it (`HeavyJobsView`,
+ * `server/runner/scheduler.ts`; steady-console phase 21, #477): the machine's
+ * budget, what holds a seat, and what waits. `since` is epoch ms (an older
+ * server omits it on a seat: read `at`); `heavyBy` is one of `plan`, `suite`,
+ * `history`, `light-history`, `lead`, `not-a-runner`; `purpose` is `verify`,
+ * `baseline`, `watch`, `session-job` or `kept-job`.
+ * @typedef {object} QueueHeavyJobs
+ * @property {number} budget
+ * @property {{ instance: string; slug: string; phase: number | null; purpose: string; command: string; at: string; since?: number; own: boolean; heavyBy?: string; worstMs?: number }[]} running
+ * @property {{ instance: string; slug: string; phase: number | null; purpose: string; command: string; since: number; urgent: boolean; reason: 'budget' | 'load' | 'hold' | null; own: boolean; heavyBy?: string; worstMs?: number }[]} waiting
+ */
+/**
  * `GET /api/queue`, widened (control-tower phase 99).
  *
  * - `policy`: The scheduling policy — the console's, each plan's own, the default (control-tower phase 100).
@@ -316,6 +335,7 @@
  *   policy?: { console: string; plans: Record<string, string>; default: string };
  *   load?: QueueLoad;
  *   reservations?: QueueReservation[];
+ *   jobs?: QueueHeavyJobs;
  * }} QueueView
  */
 /**
@@ -335,7 +355,7 @@
 /**
  * - `advice`: Present on `GET /api/queue` and deliberately absent from the `state` payload and the `run:queue` event: it costs a board read per queued plan, and those two are emitted on every admission change.
  * @typedef {Concurrency & {
- *   grants: { id: string; slug: string; phase: number | null; runId: string; scope: string[]; at: number }[];
+ *   grants: { id: string; slug: string; phase: number | null; runId: string; scope: string[]; at: number; place?: { since: number; for: 'verification' | 'baseline' } }[];
  *   entries: QueueEntry[];
  *   advice?: QueueAdvice[];
  * }} QueueSnapshot
@@ -399,8 +419,9 @@
  * @property {boolean} [allowWebhooks] - `--allow-webhooks`: whether outbound webhook destinations may be REGISTERED here — and, underneath, whether any POST is made at all. Reading the destination list never needs it.
  * @property {boolean} [allowPublish] - `--allow-publish`: whether a finished phase's `pe/*` branch may be pushed and an issue draft filed on the repository. Off means the landing engine holds and `Issues: file` holds drafts for a person — the launch form says so beside the two controls.
  * @property {boolean} [autopilot]
- * @property {boolean} [serverStale] - True once `server/` on disk is newer than the process serving this page.
+ * @property {boolean} [serverStale] - True once a later revision than `bootRev` touched what the server loads (`viewer/server`, `viewer/shared`, `scripts`, `bin`) — a git fact since steady-console phase 11 (N-44); the files' mtimes only where git cannot answer.
  * @property {string} [bootedAt] - When the process serving this page started — also its identity: a restart is over for a page when the console answers with a different one. Absent from a server before 2026-09-18.
+ * @property {string | null} [bootRev] - The revision the process serving this page booted — its copy's HEAD at start (N-42, N-43); not `distRev`, the client it serves. Null where the copy cannot say. Absent from a server before steady-console phase 11.
  * @property {import('./system.js').RestartUpdateView | null} [restartUpdate] - A restart's update, while it runs and after it answered. Absent where the console cannot update itself.
  * @property {'dist' | 'not-built'} [staticRoot] - Which static root answered — the migration seam, surfaced in Settings.
  * @property {string | null} [distRev] - The commit `dist` was built from (`dist/.build-rev`); null when unstamped.
@@ -424,7 +445,7 @@
  * @property {number} [searchDocs]
  * @property {{ available?: boolean; branch?: string; ahead?: number; behind?: number; dirty?: string[] }} [repo]
  * @property {{ path: string; label: string }[]} [recentRoots]
- * @property {{ healthy?: boolean; watching?: number; expected?: number; failures?: number; ok?: boolean; detail?: string }} [watcher] - The docs watcher: `healthy`, the folders `watching` of `expected`, and its `failures`. `ok`/`detail` are never sent by this server — kept optional for the readers that still ask.
+ * @property {{ healthy?: boolean; watching?: number; expected?: number; failures?: number; pending?: number; ok?: boolean; detail?: string }} [watcher] - The docs watcher: `healthy`, the folders `watching` of `expected`, its `failures`, and the folders `pending` — named but not there yet, armed when they appear (steady-console phase 7, #556). `ok`/`detail` are never sent by this server — kept optional for the readers that still ask.
  * @property {unknown} [health]
  * @property {unknown[]} [runs] - Every live run. The singular `run` field is gone — "the first live run of ANY plan" reads plan B's run while looking at plan A the moment two drive.
  * @property {Concurrency} [concurrency] - How full the console is, straight from the scheduler.
@@ -494,6 +515,8 @@
  * @property {Partial<Record<string, string>>} [policy] - This console's answers to the decision manifest's rows, keyed by decision key (`shared/policy-model.js` `DECISION_ANSWERS`). Read below a plan's `## Decisions` row and above the shipped defaults. Phase 12's policy editor writes it.
  * @property {boolean} [allowUnverifiedPhases] - A phase whose plan states no §Verification boards and passes on its handoff alone. Off by default.
  * @property {boolean} [ladderExtendOnProgress] - One more rung, once per phase, when the newest settled rung landed commits. Off by default.
+ * @property {boolean} [ciVerdicts] - A §Verification line the plan marks `# ci: <check>` takes CI's verdict of that check on the phase's exact head commit (steady-console phase 47, #699). Off by default.
+ * @property {string} [ciRouter] - The operator's read-only command deciding, per marked line, whether CI's verdict is taken (exit 0). Empty takes it for every marked line.
  * @property {number} [convergeEveryMs]
  * @property {number} [budgetAutoRaisePct] - A spent run budget is raised ONCE by this percentage (0 = never) — the resource ladder's `raise-budget` rung.
  * @property {number} [mcpRequireTimeoutMs] - How long a `require` MCP park waits for the server before continuing without it (0 = forever).

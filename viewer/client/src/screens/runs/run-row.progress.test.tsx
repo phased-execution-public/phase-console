@@ -14,7 +14,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ConsoleState, RunState } from '@/data/api';
-import { keys } from '@/data/keys';
+import { keys, runsOfPlanKey } from '@/data/keys';
 import { lanesOf } from '@/data/lanes';
 import { EVENT_EFFECTS } from '@/data/live';
 import { groupRuns } from '@/data/run-groups';
@@ -24,7 +24,7 @@ import { RunRow } from './run-row';
 
 /** The runs list from the cache, never fetched — folded to lanes, placed, one row per run with its record. */
 function Board() {
-  const { data } = useRuns(false);
+  const { data } = useRuns('console-speed', false);
   const runs = data ?? [];
   const placed = groupRuns({ runs, lanes: lanesOf(runs, new Map(), Date.now()), now: Date.now() }).runs;
   return (
@@ -80,7 +80,7 @@ describe('a run:progress frame patches the run’s row, with no refetch', () => 
 
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(keys.state(), { allowRun: true });
-    client.setQueryData(keys.runs(), [run]);
+    client.setQueryData(runsOfPlanKey(run.slug), [run]);
     const invalidate = vi.spyOn(client, 'invalidateQueries');
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
       async () =>

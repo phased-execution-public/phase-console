@@ -13,15 +13,17 @@
   be **resumed** in a terminal here.
 
 Search the list, narrow it with **Filter** by kind, **Group** it by kind or not at all, **Sort** it by
-activity, start or kind, and **Everything** adds every column. **Locks**, beside **Sessions** at the top,
-is every phase claim and who holds it, at `#/sessions/locks`.
+activity, start or kind, and **Everything** adds every column. The toolbar's **Filter** and **Sort** both
+have a *repo* choice, which reads the Repos column and the search box too. **Locks**, beside **Sessions** at
+the top, is every phase claim and who holds it, at `#/sessions/locks`.
 
 Above the list a strip counts the machine at a glance: the live lanes, the shells, the agents, the other
 sessions, how many wait on you, and how many accounts the live sessions spend. The list's columns are
 **Status**, **Session**, **Working on** (a lane, a shell, an agent, a QA review, a recovery or a foreign
-session), **Account**, **Model and effort**, **Progress**, **Spend**, **Context**, **Elapsed** and **Last
-heard**; **Everything** adds **Kind**, **Note**, **Began**, **Attempts**, **Turns**, **Worktree**,
-**Terminal**, **Conversation** and **Doing**. **Inspect** says **What it runs on**: the model and effort the
+session), **Repos** (the repositories it works in, and which of them it holds), **Account**,
+**Model and effort**, **Progress**, **Spend**, **Context**, **Elapsed** and **Last heard**;
+**Everything** adds **Kind**, **Note**, **Began**, **Attempts**, **Turns**, **Worktree**, **Terminal**,
+**Conversation** and **Doing**. **Inspect** says **What it runs on**: the model and effort the
 session itself reported, over what it was asked for.
 
 **Locks** has a **Map** too (`#/sessions/locks?view=map`): which plan holds which repository right now,
@@ -35,6 +37,29 @@ Only the middle two are processes this console holds a terminal for, so only tho
 **Stop**, and, in an open session's panel, **Close**. A
 foreign row's own address is `#/sessions/<conversation id>`, which resolves to the pty once one is
 running that conversation — so the link keeps working after you open it, and after a restart.
+
+## What the Repos column draws
+
+The **Repos** column, after *Working on*, says which repositories the session works in and which of them
+it holds — each repository a mono token with one of four marks:
+
+- **A lock on the token** — the session HOLDS a phase lock on that repository.
+- **A pencil** — it has edited there in this session, with no lock of its own (its plan's scope).
+- **A dashed lock in the failed hue** — its lease lapsed: still on disk, holding for no reason.
+- **A dotted token, muted** — another console claims that repository.
+
+Where the marks compete, the strongest wins: held, then lapsed, then another console's, then edited. A
+console-owned read-only session shows *holds nothing* in the faint ink; a shell or a session in no
+repository shows —. A lock scoped to everything reads *everything*. The cell draws the first two tokens,
+then *N more*.
+
+The row's Expand — and each token's tooltip — lists every lock with its repository, how it is held, the
+phase, the branch and the time left on the lease (or *lapsed N min ago*), and who is queued behind it —
+another console's queued phases included. On the **Locks** table, the **Holder** column links each claim
+to its session.
+
+A person's own terminal is told apart by its tty and pid: the row, the inspector and the session's ask
+item read *ttys003, pid 1234* under its name, because a terminal is not a session id.
 
 Nothing here attaches to a session someone else is typing in: there is no multiplexer, and a
 terminal belongs to the tty that started it. Resuming starts a *second* `claude` on the same
@@ -69,6 +94,18 @@ detaches the socket; the process keeps working. Reopening reattaches to it, scro
 
 The cap of **8** counts live processes only, so records of finished work never crowd out a new
 session.
+
+## A session waiting at a prompt asks for you
+
+A session that sits at a permission, question or idle prompt for **10 minutes** raises one item on
+**Your turn**, with one push. It is closed when the session moves on or ends, and is said once across
+restarts — an autopilot lane never raises one, because its approval card is its door. The item gets no
+reminder series, and a prompt the ask channel already pushed raises its item quietly.
+
+The same clock draws the lane row while a person's card waits: the row reads *awaiting a person
+«elapsed»*, and the card says when it expires. An idle session is not a suspect — the stuck check names a
+session only when it is live with a living process, not waiting at a prompt, its transcript shows neither
+an open nor a finished turn, and neither a hook event nor a heartbeat has arrived for 20 minutes.
 
 ## On a phone
 

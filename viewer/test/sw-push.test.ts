@@ -66,6 +66,18 @@ test('a malformed payload degrades to the default rather than throwing', () => {
   }
 });
 
+test('the remedy rides the push: a payload with detail renders it under the body (#739)', () => {
+  const data = parsePayload(JSON.stringify({
+    title: 'Approval needed',
+    body: 'Bash(git push:*)',
+    detail: 'Approve the command, or fix the plan.',
+    tag: 'approval-7',
+    url: '/#/plan/x/run',
+    category: 'approval',
+  }));
+  assert.equal(notificationOptions(data).body, 'Bash(git push:*)\nApprove the command, or fix the plan.');
+});
+
 test('a real payload is carried through to the notification', () => {
   const data = parsePayload(JSON.stringify({
     title: 'Approval needed',

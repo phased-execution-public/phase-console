@@ -31,11 +31,12 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync,
-  unlinkSync, writeFileSync,
+  statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 
+import { trackedPaths, type TrackedListing } from '../git.ts';
 import { log } from '../log.ts';
 import { processState } from '../pid.ts';
 import { toolStanding } from '../../shared/cli-tools.js';
@@ -619,6 +620,9 @@ function toolNameMatches(pattern: string, toolName: string): boolean {
 /** `key:value`, where the key is a real identifier — not a command prefix. */
 const PARAM = /^([A-Za-z_][\w]*):(.*)$/s;
 
+/** The tool a rule names: a built-in's word, or `mcp__` and a server (and its tool), hyphens allowed. */
+const TOOL_NAME_RE = /^(?:mcp__[A-Za-z0-9_*][\w*-]*|[A-Za-z_*][\w*]*)$/;
+
 /**
  * Read one rule, or return null if it is not a rule at all.
  *
@@ -639,7 +643,11 @@ export function parseRule(raw: string, known?: ReadonlySet<string>): ParsedRule 
     tool = rule.slice(0, open).trim();
     spec = rule.slice(open + 1, -1);
   }
-  if (!/^[A-Za-z_*][\w*]*$/.test(tool)) return null;
+  // A hyphen is part of a name only after `mcp__` (#559): an MCP server is
+  // named by whoever configured it — `chrome-devtools`, `a-b_c` — and the CLI
+  // offers its tools as `mcp__chrome-devtools__<tool>`, so a rule naming one
+  // must parse. A built-in tool's name never holds one.
+  if (!TOOL_NAME_RE.test(tool)) return null;
 
   const isMcp = tool.startsWith('mcp__');
   const hooked = HOOK_TOOLS.includes(tool);
@@ -810,13 +818,27 @@ export function policyAdvisory(policy: AutopilotPolicy, struck: PolicyRemovals):
   return out;
 }
 
-/** The editor's refusal: rules that would parse and never match. */
+/** What the editor says of an entry the rule syntax does not read at all (#559). */
+export const NOT_A_RULE_NOTE = 'not a rule the policy syntax accepts — a rule names a tool, alone or with its spec in brackets: Bash(git push:*), WebFetch, mcp__<server>';
+
+/**
+ * The editor's refusal, naming every rule it refused: rules that would parse
+ * and never match, and (#559) entries that are no rule at all — each in
+ * `rules` with its note, so the answer is one shape for both.
+ */
 export class PolicyRuleError extends Error {
   readonly rules: { raw: string; note: string }[];
-  constructor(rules: { raw: string; note: string }[]) {
-    super(`${rules.length === 1 ? 'A rule' : `${rules.length} rules`} would never match: ${rules.map((r) => `${r.raw} (${r.note})`).join('; ')}`);
+  constructor(rules: { raw: string; note: string }[], unparsed: string[] = []) {
+    const said: string[] = [];
+    if (unparsed.length) {
+      said.push(`${unparsed.length === 1 ? 'An entry is' : `${unparsed.length} entries are`} not a rule the policy syntax accepts: ${unparsed.map((raw) => JSON.stringify(raw)).join(', ')} — a rule names a tool, alone or with its spec in brackets (Bash(git push:*), WebFetch, mcp__<server>)`);
+    }
+    if (rules.length) {
+      said.push(`${rules.length === 1 ? 'A rule' : `${rules.length} rules`} would never match: ${rules.map((r) => `${r.raw} (${r.note})`).join('; ')}`);
+    }
+    super(said.join('. '));
     this.name = 'PolicyRuleError';
-    this.rules = rules;
+    this.rules = [...unparsed.map((raw) => ({ raw, note: NOT_A_RULE_NOTE })), ...rules];
   }
 }
 
@@ -1189,6 +1211,12 @@ export const GATE_FORGE_RULE = 'gate-forge';
 
 /** The gate file of a plan's work-state — `docs/handoffs/<slug>/gate-status.md` — which `gate-approve.sh` alone writes. */
 const GATE_FILE = /(?:^|\/)docs\/handoffs\/[^/]+\/gate-status\.md$/;
+/**
+ * The two files beside it that `gate-approve.sh` alone writes too (steady-console
+ * phase 26): a plan's delegation grants (#564) and the approvals' whole notes (#568).
+ */
+const GATE_DELEGATIONS_FILE = /(?:^|\/)docs\/handoffs\/[^/]+\/gate-delegations\.md$/;
+const GATE_NOTE_FILE = /(?:^|\/)docs\/handoffs\/[^/]+\/gate-notes\/[^/]+$/;
 
 /**
  * Why a call would forge a gate approval, or null (control-tower phase 107,
@@ -1217,6 +1245,12 @@ export function gateForgeCall(toolName: string, input: unknown): string | null {
     const path = fields.file_path ?? fields.notebook_path;
     if (typeof path === 'string' && GATE_FILE.test(path)) {
       return 'it writes gate-status.md, which only gate-approve.sh writes — a manual gate is approved on the Gate card or in a person\'s own terminal';
+    }
+    if (typeof path === 'string' && GATE_DELEGATIONS_FILE.test(path)) {
+      return 'it writes gate-delegations.md, which only gate-approve.sh writes — a delegation is granted in Settings ▸ Permissions or in a person\'s own terminal, never by a session';
+    }
+    if (typeof path === 'string' && GATE_NOTE_FILE.test(path)) {
+      return 'it writes a gate approval\'s note (gate-notes/), which only gate-approve.sh writes, with the approval it belongs to';
     }
   }
   return null;
@@ -1266,68 +1300,418 @@ const WRITING_LEADS = new Set(['rm', 'unlink', 'truncate', 'tee', 'shred']);
 const TARGET_LEADS = new Set(['cp', 'mv', 'install', 'ln', 'rsync']);
 /** Leads that delete what they are handed — the test-deletion half. */
 const DELETING_LEADS = new Set(['rm', 'unlink', 'shred']);
+/** The file tools, which name the one path they write. */
+const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+/** `find` selectors no listing resolves: a deleting `find` that selects with one is refused (#433, fail closed). */
+const FIND_UNRESOLVED = new Set(['-regex', '-iregex', '-path', '-ipath', '-iname', '-wholename', '-iwholename']);
+/** `find`'s own options before its start paths (BSD and GNU). */
+const FIND_OPTION = /^-(?:[HLPEXdsx]|O\d*)$/;
+/** A shell glob or a git pathspec wildcard in a path. */
+const GLOB = /[*?[]/;
+/** A git pathspec magic (`:/`, `:(glob)…`, `:!…`, `:^…`) — or any word git would read as one. */
+const MAGIC = /^:/;
+
+/** One path a guarded call reaches: as the call spelled it, and where it lies. */
+type Reach = {
+  /** As the call spelled it. */
+  path: string;
+  /**
+   * Its absolute spellings — one for each directory the line may stand in when
+   * it runs (its `cwd`, and each `cd` before it) — or null when only the shell
+   * knows it: a variable, a substitution, a `cd` the guard cannot follow.
+   */
+  at: string[] | null;
+};
 
 /**
- * Why a call writes a protected file or deletes a test, or null (C4). The file
- * tools by their path; Bash by the shell's own reading — a redirection's
- * target, a writing lead's arguments (`rm`, `tee`, `truncate`, a copy's or a
- * move's last argument, `sed -i`, `perl -i`), `git rm` and `git mv` — through
- * every `bash -c` payload and substitution the reader resolves. A read (`cat`,
- * `grep`, a test runner) names the file and writes nothing, and is not denied.
- * `mayDeleteTests` (the phase's `- **May delete tests:** yes`) lifts the test
- * half only: a baseline is never writable by a session.
+ * What a guarded call would delete, move, or rewrite from another revision,
+ * and the paths the decision must list (#433, #537) — pure: the shell's own
+ * reading of the line, no file system and no git. `protectedFileCall` decides
+ * over it with the listing `trackedPaths` answers for `list`.
  */
-export function protectedFileCall(
-  toolName: string, input: unknown, opts: { mayDeleteTests?: boolean } = {},
-): string | null {
-  const fields = (input ?? {}) as Record<string, unknown>;
-  if (toolName === 'Edit' || toolName === 'Write' || toolName === 'MultiEdit' || toolName === 'NotebookEdit') {
-    const path = fields.file_path ?? fields.notebook_path;
-    if (typeof path === 'string' && protectedPath(path)) return protectedWords(path);
-    return null;
+export type ProtectedTargets = {
+  /** Refused before anything is listed: the whole tree, a pathspec magic, a selector or a path the guard cannot read. */
+  refused: string | null;
+  /** Paths the call writes or deletes, judged by name: a protected file is never written, tracked or not. */
+  named: string[];
+  /** Test files deleted by name; `own` — an `rm`/`unlink`, which may take the session's own untracked probe (#537). */
+  testDeletes: (Reach & { own: boolean })[];
+  /** Directories and globs deleted or rewritten from another revision, resolved by the listing — `find`'s `-name` filters with them. */
+  resolved: (Reach & { verb: 'deletes' | 'rewrites from another revision'; names: string[] | null })[];
+  /** Moves (`mv`, `git mv`): a source, where it goes, and whether the target is a directory by the call's own words. */
+  moves: { from: Reach; to: Reach; intoDir: boolean }[];
+  /** Every absolute path the decision lists through `trackedPaths`; empty when the call needs no listing. */
+  list: string[];
+};
+
+/** A command's flags and operands, `--` honoured; `valued` names the flags that take the next word. */
+function operands(words: readonly string[], valued: ReadonlySet<string> = new Set()): { flags: string[]; args: string[]; values: Map<string, string> } {
+  const flags: string[] = [];
+  const args: string[] = [];
+  const values = new Map<string, string>();
+  let options = true;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? '';
+    if (options && word === '--') { options = false; continue; }
+    if (options && word.startsWith('-') && word !== '-') {
+      flags.push(word);
+      if (valued.has(word) && i + 1 < words.length) { values.set(word, words[i + 1] ?? ''); i += 1; }
+      continue;
+    }
+    args.push(word);
   }
-  if (toolName !== 'Bash' || typeof fields.command !== 'string') return null;
+  return { flags, args, values };
+}
+
+/**
+ * What a guarded call would reach (#433, #537): its writes by name, and — for
+ * a delete (`rm`, `unlink`, `shred`, `git rm`, `find … -delete`, `find … -exec
+ * rm`), a move (`mv`, `git mv`) or a checkout or restore FROM ANOTHER REVISION
+ * (`<rev> --`, `--source`, `-s`) — the targets a listing must resolve. A target
+ * that is the whole tree (`.`, `..`, `/`, `~`, the line's own directory or an
+ * ancestor of it), a pathspec magic, a selector no listing resolves (`-regex`,
+ * `-path`, `-iname` …), a path only the shell knows, or paths a pipe hands
+ * `xargs` are refused here, before any listing. A checkout or restore from the
+ * index deletes nothing and is judged by name, as it always was.
+ */
+export function protectedFileTargets(
+  toolName: string, input: unknown, opts: { cwd?: string; home?: string } = {},
+): ProtectedTargets {
+  const out: ProtectedTargets = { refused: null, named: [], testDeletes: [], resolved: [], moves: [], list: [] };
+  const fields = (input ?? {}) as Record<string, unknown>;
+  if (FILE_TOOLS.has(toolName)) {
+    const path = fields.file_path ?? fields.notebook_path;
+    if (typeof path === 'string') out.named.push(path);
+    return out;
+  }
+  if (toolName !== 'Bash' || typeof fields.command !== 'string') return out;
   const reading = readShell(fields.command);
-  for (const target of reading.writes) if (protectedPath(target)) return protectedWords(target);
+  out.named.push(...reading.writes);
+  const home = opts.home ?? homedir();
+  const refuse = (why: string) => { out.refused ??= why; };
+  // The directories the line may stand in: its own, and each `cd` it makes —
+  // kept beside the ones before, since a `cd` inside `( … )` ends with the group.
+  let here: (string | null)[] = [opts.cwd ?? '.'];
+  const reach = (path: string, dirs: readonly (string | null)[]): Reach => {
+    if (/[$`]/.test(path) || (path.startsWith('~') && !/^~(?:\/|$)/.test(path))) return { path, at: null };
+    const spelled = path.startsWith('~') ? `${home}${path.slice(1)}` : path;
+    if (isAbsolute(spelled)) return { path, at: [posix.normalize(spelled)] };
+    if (dirs.includes(null)) return { path, at: null };
+    return { path, at: [...new Set(dirs.map((dir) => posix.normalize(posix.join(dir ?? '.', spelled))))] };
+  };
+  const wholeTree = (target: Reach, dirs: readonly (string | null)[]): boolean => {
+    const plain = posix.normalize(target.path.replace(/\\/g, '/'));
+    if (MAGIC.test(target.path) || /^(?:\.|\/|~|~\/)$/.test(plain) || /^(?:\.\.\/)*\.\.\/?$/.test(plain)) return true;
+    return (target.at ?? []).some((at) => dirs.some((dir) => dir !== null && dir !== '.' && (dir === at || dir.startsWith(at.endsWith('/') ? at : `${at}/`))));
+  };
+  const resolveOne = (
+    path: string, dirs: readonly (string | null)[], verb: ProtectedTargets['resolved'][number]['verb'], names: string[] | null = null,
+  ) => {
+    const target = reach(path, dirs);
+    const what = verb === 'deletes' ? 'deletes' : 'rewrites';
+    if (wholeTree(target, dirs)) {
+      refuse(`it ${what} ${path}, which reaches the whole tree or is a pathspec the guard does not resolve (\`.\`, \`..\`, \`/\`, \`~\`, \`:/\`, \`:(…)\`, \`:!\`, \`:^\`) — name the files or the directories themselves`);
+    } else if (target.at === null) {
+      refuse(`it ${what} ${path}, a path only the shell knows (a variable, a substitution, a \`~user\` or a \`cd\` the guard cannot follow) — spell the path literally`);
+    } else {
+      out.resolved.push({ ...target, verb, names });
+    }
+  };
   for (const command of reading.commands) {
-    const words = gitCanonical(command.lead) ?? command.lead;
-    const lead = basename(words[0] ?? '');
-    const args = words.slice(1).filter((word) => !word.startsWith('-'));
-    // A move writes its target and takes its sources away: a protected file
-    // moved is a protected file written, while a test moved is still a test.
-    let written: string[] = [];
-    let deleted: string[] = [];
-    if (WRITING_LEADS.has(lead)) written = args;
-    if (DELETING_LEADS.has(lead)) deleted = args;
-    if (TARGET_LEADS.has(lead)) written = lead === 'mv' ? args : args.slice(-1);
-    if ((lead === 'sed' || lead === 'perl') && words.some((word) => /^-[A-Za-z]*i/.test(word) || word === '--in-place')) written = args;
-    if (lead === 'git' && (words[1] === 'rm' || words[1] === 'mv')) {
-      written = words.slice(2).filter((word) => !word.startsWith('-'));
-      if (words[1] === 'rm') deleted = written;
+    if (command.suffix) continue;
+    const lead0 = basename(command.lead[0] ?? '');
+    if (lead0 === 'cd' || lead0 === 'pushd') {
+      const dest = command.lead.slice(1).find((word) => !/^-[LPe@]*$/.test(word));
+      const next = dest === undefined ? [home] : dest === '-' || /[$`]/.test(dest) ? [null] : here.map((dir) => {
+        const spelled = dest.startsWith('~') ? `${home}${dest.slice(1)}` : dest;
+        return dir === null ? null : posix.normalize(isAbsolute(spelled) ? spelled : posix.join(dir, spelled));
+      });
+      here = [...new Set([...here, ...next])];
+      if (here.length > 16) here = [...here.slice(0, 15), null];
+      continue;
     }
-    // `git checkout -- <path>` and `git restore <path>` rewrite a file from another commit.
-    if (lead === 'git' && (words[1] === 'checkout' || words[1] === 'restore')) {
-      written = words.slice(2).filter((word) => !word.startsWith('-'));
-    }
-    // `find … -delete` deletes what it names: a protected file, or a test, by its `-name` pattern.
-    if (lead === 'find' && words.includes('-delete')) {
-      written = words.filter((word, i) => i > 0 && !word.startsWith('-'));
-      deleted = written;
-    }
-    // A recursive delete of a whole test directory deletes every test in it.
-    if (DELETING_LEADS.has(lead) && words.some((word) => /^-[A-Za-z]*[rR]/.test(word) || word === '--recursive')) {
-      const dir = args.find((path) => TEST_DIR.test(path.replace(/\/+$/, '')));
-      if (dir && !opts.mayDeleteTests) {
-        return `it deletes the test directory ${dir} — a phase deletes tests only when its plan section says `
-          + '`- **May delete tests:** yes`';
+    // git's own `-C <dir>` moves where its pathspecs are read from.
+    let dirs = here;
+    if (lead0 === 'git') {
+      for (let i = 1; i < command.lead.length && (command.lead[i] ?? '').startsWith('-'); i += 1) {
+        const flag = command.lead[i] ?? '';
+        if (flag === '-C') {
+          const dir = command.lead[i + 1] ?? '';
+          dirs = /[$`]/.test(dir) ? [null] : dirs.map((at) => (at === null ? null : posix.normalize(isAbsolute(dir) ? dir : posix.join(at, dir))));
+        }
+        if (flag === '-C' || flag === '-c' || flag === '--git-dir' || flag === '--work-tree' || flag === '--namespace') i += 1;
       }
     }
-    for (const path of [...written, ...deleted]) if (protectedPath(path)) return protectedWords(path);
-    if (!opts.mayDeleteTests) {
-      const test = deleted.find((path) => TEST_FILE.test(path));
-      if (test) {
-        return `it deletes the test file ${test} — a phase deletes a test only when its plan section says `
-          + '`- **May delete tests:** yes`; otherwise fix the test, or record why it should go with `phase-outcome.sh … ruling --kind deferral`';
+    const words = gitCanonical(command.lead) ?? command.lead;
+    const lead = basename(words[0] ?? '');
+    const fed = command.words.slice(0, command.words.length - command.lead.length).some((word) => /^(?:xargs|parallel)$/.test(basename(word)));
+    if (DELETING_LEADS.has(lead)) {
+      const { flags, args } = operands(words.slice(1));
+      out.named.push(...args);
+      if (fed) refuse('it deletes the paths a pipe hands `xargs`, which the guard cannot read — name the files themselves');
+      const recursive = lead === 'rm' && flags.some((flag) => /^-[A-Za-z]*[rR]/.test(flag) || flag === '--recursive');
+      for (const arg of args) {
+        if (recursive || GLOB.test(arg)) resolveOne(arg, dirs, 'deletes');
+        if (TEST_FILE.test(arg)) out.testDeletes.push({ ...reach(arg, dirs), own: lead !== 'shred' });
+      }
+      continue;
+    }
+    if (WRITING_LEADS.has(lead)) { out.named.push(...words.slice(1).filter((word) => !word.startsWith('-'))); continue; }
+    if (lead === 'mv' || (lead === 'git' && words[1] === 'mv')) {
+      const { args, values } = operands(words.slice(lead === 'mv' ? 1 : 2), new Set(['-t', '--target-directory', '-S', '--suffix']));
+      out.named.push(...args);
+      const into = values.get('-t') ?? values.get('--target-directory');
+      const sources = into === undefined ? args.slice(0, -1) : args;
+      const target = into ?? args[args.length - 1];
+      if (target !== undefined) {
+        for (const from of sources) {
+          out.moves.push({ from: reach(from, dirs), to: reach(target, dirs), intoDir: into !== undefined || sources.length > 1 || target.endsWith('/') });
+        }
+      }
+      continue;
+    }
+    if (TARGET_LEADS.has(lead)) { out.named.push(...words.slice(1).filter((word) => !word.startsWith('-')).slice(-1)); continue; }
+    if ((lead === 'sed' || lead === 'perl') && words.some((word) => /^-[A-Za-z]*i/.test(word) || word === '--in-place')) {
+      out.named.push(...words.slice(1).filter((word) => !word.startsWith('-')));
+      continue;
+    }
+    if (lead === 'git' && words[1] === 'rm') {
+      const { flags, args } = operands(words.slice(2));
+      out.named.push(...args);
+      if (fed) refuse('it deletes the paths a pipe hands `xargs`, which the guard cannot read — name the files themselves');
+      if (flags.some((flag) => flag.startsWith('--pathspec-from-file'))) refuse('it deletes the paths a file lists (`--pathspec-from-file`), which the guard does not read — name them');
+      const recursive = flags.some((flag) => /^-[A-Za-z]*r/.test(flag));
+      for (const arg of args) {
+        if (recursive || GLOB.test(arg) || MAGIC.test(arg)) resolveOne(arg, dirs, 'deletes');
+        else if (TEST_FILE.test(arg)) out.testDeletes.push({ ...reach(arg, dirs), own: false });
+      }
+      continue;
+    }
+    if (lead === 'git' && (words[1] === 'checkout' || words[1] === 'restore')) {
+      const restore = words[1] === 'restore';
+      const { flags, args, values } = operands(words.slice(2), new Set(restore ? ['-s', '--source'] : ['-b', '-B', '--orphan', '--conflict']));
+      const dashes = words.indexOf('--', 2);
+      let revision: string | null = null;
+      let paths: string[] = args;
+      if (restore) {
+        const glued = flags.map((flag) => /^--source=(.+)$/.exec(flag)?.[1] ?? /^-s(.+)$/.exec(flag)?.[1]).find((value) => value !== undefined);
+        revision = values.get('--source') ?? values.get('-s') ?? glued ?? null;
+      } else if (dashes !== -1) {
+        const before = operands(words.slice(2, dashes), new Set(['-b', '-B', '--orphan', '--conflict'])).args;
+        revision = before[0] ?? null;
+        paths = words.slice(dashes + 1);
+      } else if (args.length >= 2) {
+        revision = args[0] ?? null;
+        paths = args.slice(1);
+      }
+      out.named.push(...paths);
+      if (revision !== null) {
+        if (flags.some((flag) => flag.startsWith('--pathspec-from-file'))) refuse('it rewrites from another revision the paths a file lists (`--pathspec-from-file`), which the guard does not read — name them');
+        for (const path of paths) resolveOne(path, dirs, 'rewrites from another revision');
+      }
+      continue;
+    }
+    if (lead === 'find') {
+      const exec = words.findIndex((word, i) => /^-(?:exec|execdir|ok|okdir)$/.test(word) && (
+        DELETING_LEADS.has(basename(words[i + 1] ?? '')) || (basename(words[i + 1] ?? '') === 'git' && words[i + 2] === 'rm')));
+      if (!words.includes('-delete') && exec === -1) continue;
+      const starts: string[] = [];
+      let i = 1;
+      for (; i < words.length; i += 1) {
+        const word = words[i] ?? '';
+        if (FIND_OPTION.test(word)) continue;
+        if (word === '-D') { i += 1; continue; }
+        if (word === '-f') { starts.push(words[i + 1] ?? ''); i += 1; continue; }
+        break;
+      }
+      for (; i < words.length && !/^[-(!),]/.test(words[i] ?? ''); i += 1) starts.push(words[i] ?? '');
+      const selector = words.find((word) => FIND_UNRESOLVED.has(word));
+      if (selector) {
+        refuse(`it deletes what \`find ${selector}\` selects, which the guard cannot resolve against the tracked files — select with \`-name\` under a named directory`);
+        continue;
+      }
+      const names = words.flatMap((word, at) => (word === '-name' && at + 1 < words.length ? [words[at + 1] ?? ''] : []));
+      out.named.push(...names);
+      const negated = words.some((word) => word === '!' || word === '-not');
+      for (const start of starts.length ? starts : ['.']) resolveOne(start, dirs, 'deletes', names.length && !negated ? names : null);
+    }
+  }
+  const listed = new Set<string>();
+  for (const target of out.resolved) for (const at of target.at ?? []) listed.add(at);
+  for (const target of out.testDeletes) if (target.own) for (const at of target.at ?? []) listed.add(at);
+  for (const move of out.moves) for (const at of move.from.at ?? []) listed.add(at);
+  out.list = [...listed];
+  return out;
+}
+
+/** What the decision is handed beside the call (#433, #537): the listing, the phase's first boarding, and two reads of the file system. */
+export type ProtectedFileFacts = {
+  /** The phase's `- **May delete tests:** yes`: lifts the test half only. */
+  mayDeleteTests?: boolean;
+  /** `trackedPaths`' answer for `ProtectedTargets.list`; absent where a listing is needed reads as `unreadable`. */
+  tracked?: TrackedListing;
+  /** The phase's first boarding (`startedAt`; the local hook's `PE_PHASE_STARTED_AT`). */
+  phaseStartedAt?: string | number | null;
+  /** The directory the call runs in (the hook input's `cwd`). */
+  cwd?: string;
+  home?: string;
+  /** A file's birth time in ms, or null when it is missing or the file system cannot give one. */
+  bornAt?: (path: string) => number | null;
+  /** Whether a path is a directory that exists. */
+  isDir?: (path: string) => boolean;
+};
+
+/** Whether `file` is `target` or lies under it — a glob matched as git's pathspec matches it (`*` crosses `/`), on the file or any directory above it. */
+function underTarget(file: string, target: string): boolean {
+  if (!GLOB.test(target)) return file === target || file.startsWith(target.endsWith('/') ? target : `${target}/`);
+  const pattern = new RegExp(`^${globSource(target, true)}(?:/.*)?$`);
+  return pattern.test(file);
+}
+
+/** A glob as a regular expression's source; `crossing` — `*` and `?` match `/` too, as a git pathspec's do. */
+function globSource(glob: string, crossing: boolean): string {
+  let out = '';
+  for (let i = 0; i < glob.length; i += 1) {
+    const c = glob[i] ?? '';
+    if (c === '*') out += crossing ? '.*' : '[^/]*';
+    else if (c === '?') out += crossing ? '.' : '[^/]';
+    else if (c === '[') {
+      const close = glob.indexOf(']', i + 2);
+      if (close === -1) { out += '\\['; continue; }
+      const body = glob.slice(i + 1, close).replace(/^!/, '^').replace(/\\/g, '\\\\');
+      out += `[${body}]`;
+      i = close;
+    } else out += c.replace(/[.+^${}()|\\]/g, '\\$&');
+  }
+  return out;
+}
+
+/** The working tree a listed file lies in: the longest top that holds it. */
+function topOf(file: string, tops: readonly string[]): string | null {
+  let best: string | null = null;
+  for (const top of tops) if ((file === top || file.startsWith(`${top}/`)) && (best === null || top.length > best.length)) best = top;
+  return best;
+}
+
+/** A test by its name (`*.test.*`, `*.spec.*`) or by where it lies (under `test/`, `tests/`, `__tests__/`, `spec/`, `specs/`, `e2e/` in its tree). */
+function testInTree(file: string, tops: readonly string[]): boolean {
+  if (TEST_FILE.test(file)) return true;
+  const top = topOf(file, tops);
+  const inTree = top === null ? file : posix.relative(top, file);
+  return inTree.split('/').slice(0, -1).some((dir) => TEST_DIR.test(dir));
+}
+
+/**
+ * Why a call writes a protected file or takes a test away, or null (C4; #433,
+ * #537 — the table is phase 24's handoff). A protected file is never written,
+ * whatever its phase says: by name, through a directory or a glob a listing
+ * resolves, or through a checkout from another revision. A test — `*.test.*`,
+ * `*.spec.*`, or a tracked file under a test directory — is deleted, rewritten
+ * from another revision or moved out of the tree (or out of being a test by
+ * name) only where the phase says `- **May delete tests:** yes`; an untracked
+ * test file born at or after the phase's first boarding is the session's own
+ * probe, and its `rm` is allowed. Where a listing is needed and cannot be read,
+ * the call is refused (Rule 1). A read names a file and writes nothing.
+ */
+export function protectedFileCall(toolName: string, input: unknown, opts: ProtectedFileFacts = {}): string | null {
+  const targets = protectedFileTargets(toolName, input, { cwd: opts.cwd, home: opts.home });
+  for (const path of targets.named) if (protectedPath(path)) return protectedWords(path);
+  if (targets.refused) return targets.refused;
+  const listing: TrackedListing = targets.list.length ? (opts.tracked ?? 'unreadable') : { files: [], tops: [] };
+  for (const target of targets.resolved) {
+    if (listing === 'unreadable') {
+      return `it ${target.verb} ${target.path}, and the guard could not list the tracked files it reaches (\`git ls-files\` did not answer) — `
+        + 'a listing that cannot be read is never an answer; name the files themselves';
+    }
+    for (const at of target.at ?? []) {
+      for (const file of listing.files) {
+        if (!underTarget(file, at)) continue;
+        if (target.names && !target.names.some((name) => {
+          const pattern = new RegExp(`^${globSource(name, false)}$`);
+          return posix.relative(GLOB.test(at) ? posix.dirname(at) : at, file).split('/').some((part) => pattern.test(part));
+        })) continue;
+        if (protectedPath(file)) return protectedWords(`${file} (through ${target.path})`);
+        if (!opts.mayDeleteTests && testInTree(file, listing.tops)) {
+          return `it ${target.verb === 'deletes' ? 'deletes' : 'rewrites from another revision'} the test file ${file} (through ${target.path}) — `
+            + 'a phase deletes tests only when its plan section says `- **May delete tests:** yes`; otherwise fix the test, '
+            + 'or record why it should go with `phase-outcome.sh … ruling --kind deferral`';
+        }
+      }
+    }
+  }
+  if (opts.mayDeleteTests) return null;
+  const started = typeof opts.phaseStartedAt === 'number' ? opts.phaseStartedAt : Date.parse(opts.phaseStartedAt ?? '');
+  for (const target of targets.testDeletes) {
+    // The session's own probe (#537): untracked, and born in this phase.
+    if (target.own && listing !== 'unreadable' && target.at && Number.isFinite(started)) {
+      const tracked = target.at.some((at) => listing.files.includes(at));
+      const births = target.at.map((at) => opts.bornAt?.(at) ?? null).filter((born): born is number => born !== null && born > 0);
+      if (!tracked && births.length && births.every((born) => born >= started)) continue;
+    }
+    return `it deletes the test file ${target.path} — a phase deletes a test only when its plan section says `
+      + '`- **May delete tests:** yes`; otherwise fix the test, or record why it should go with `phase-outcome.sh … ruling --kind deferral`';
+  }
+  for (const move of targets.moves) {
+    const moved = moveTakesTest(move, listing, opts.isDir);
+    if (moved) {
+      return `it moves the test ${moved.file} to ${moved.dest}, ${moved.outside ? 'out of its repository' : 'where it is no longer a test by name'} — `
+        + 'a move that takes a test away is a deletion, and a phase deletes a test only when its plan section says `- **May delete tests:** yes`';
+    }
+  }
+  return null;
+}
+
+/**
+ * The guard's one decision for both doors — the HTTP hook and the local
+ * `guard-hook.sh` (#433, #537): the pure pass, then, only when it needs one,
+ * ONE bounded listing through `trackedPaths` from the call's own directory, and
+ * the decision over it with the file system's two answers (a file's birth, a
+ * directory's existence). `list` is the listing's seam.
+ */
+export async function protectedFileVerdict(
+  toolName: string, input: unknown,
+  opts: { cwd: string; mayDeleteTests?: boolean; phaseStartedAt?: string | number | null; list?: typeof trackedPaths },
+): Promise<string | null> {
+  const targets = protectedFileTargets(toolName, input, { cwd: opts.cwd });
+  const tracked: TrackedListing | undefined = targets.list.length
+    ? await (opts.list ?? trackedPaths)(opts.cwd, targets.list).catch((): TrackedListing => 'unreadable')
+    : undefined;
+  return protectedFileCall(toolName, input, {
+    mayDeleteTests: opts.mayDeleteTests, tracked, phaseStartedAt: opts.phaseStartedAt, cwd: opts.cwd,
+    bornAt: (path) => {
+      try { const born = statSync(path).birthtimeMs; return born > 0 ? born : null; } catch { return null; }
+    },
+    isDir: (path) => {
+      try { return statSync(path).isDirectory(); } catch { return false; }
+    },
+  });
+}
+
+/** The first tracked test a move takes out of its tree or out of being a test by name, or null (#537). */
+function moveTakesTest(
+  move: ProtectedTargets['moves'][number], listing: TrackedListing, isDir?: (path: string) => boolean,
+): { file: string; dest: string; outside: boolean } | null {
+  const testByName = (path: string) => TEST_FILE.test(path) || TEST_DIR.test(path.replace(/\/+$/, ''));
+  // Unreadable — the listing, the source or the target: a test by its name is
+  // held unless it plainly stays a test inside the tree.
+  if (listing === 'unreadable' || move.from.at === null || move.to.at === null) {
+    if (!testByName(move.from.path)) return null;
+    const dest = move.intoDir ? posix.join(move.to.path, posix.basename(move.from.path)) : move.to.path;
+    const inside = !isAbsolute(move.to.path) && !posix.normalize(move.to.path).startsWith('..') && !/[$`~]/.test(move.to.path);
+    return inside && testByName(dest) ? null : { file: move.from.path, dest, outside: !inside };
+  }
+  for (const from of move.from.at) {
+    for (const file of listing.files) {
+      if (!underTarget(file, from) || !testInTree(file, listing.tops)) continue;
+      const top = topOf(file, listing.tops);
+      for (const to of move.to.at) {
+        const rest = GLOB.test(from) || file === from ? posix.basename(file) : posix.relative(from, file);
+        const into = move.intoDir || Boolean(isDir?.(to));
+        const dest = posix.normalize(into
+          ? posix.join(to, GLOB.test(from) || file === from ? rest : posix.join(posix.basename(from), rest))
+          : file === from ? to : posix.join(to, rest));
+        const inside = top !== null && (dest === top || dest.startsWith(`${top}/`));
+        if (!inside || !testInTree(dest, [top ?? ''])) return { file, dest, outside: !inside };
       }
     }
   }
@@ -1969,6 +2353,9 @@ export function consoleForgeCall(
  */
 export function consoleForgeException(rules: readonly string[], forge: Pick<ConsoleForge, 'verb' | 'names'>): string | null {
   if (forge.verb === CONSOLE_FILES_VERB) return null;
+  // A row no agent's door ever presses — a delegation's grant, the evaluator
+  // turned off (steady-console phase 26) — is no plan's to hand out either.
+  if (AUTHORITY_ROUTES.some((row) => row.verb === forge.verb && row.agentsRefused)) return null;
   const named = new Set([...forge.names.map((form) => `Bash(phase-console ${form}:*)`), `Console(${forge.verb})`]);
   return rules.find((rule) => named.has(rule)) ?? null;
 }
@@ -2540,17 +2927,23 @@ export function editPolicy(
   const current = policyExtras(file);
   // Refused before anything is read or written (phase 12, TRS-12): a rule
   // the editor accepted and the hook never matched is a widening the
-  // operator believes is in force. Junk the syntax rejects is still dropped
-  // — it was never a rule — but a rule that PARSES and matches nothing is a
-  // rule somebody meant, and the answer is a refusal naming why.
+  // operator believes is in force, so a rule that PARSES and matches nothing
+  // is refused naming why. So is an entry the syntax does not read at all
+  // (#559): dropping it answered 200 with nothing written — a `deny` the
+  // operator believed in force, or an `allow` that never came — so it is
+  // named too, in every list alike. A blank entry names nothing and is
+  // still passed over; a removal of a string no list holds stays a no-op.
   const inert: { raw: string; note: string }[] = [];
+  const unparsed: string[] = [];
   for (const list of ['deny', 'ask', 'allow'] as const) {
     for (const rule of strings(edit.add?.[list])) {
+      if (!rule.trim()) continue;
       const parsed = parseRule(rule, edit.known);
-      if (parsed?.support === 'ignored') inert.push({ raw: parsed.raw, note: parsed.note ?? 'matches nothing' });
+      if (!parsed) unparsed.push(rule.trim());
+      else if (parsed.support === 'ignored') inert.push({ raw: parsed.raw, note: parsed.note ?? 'matches nothing' });
     }
   }
-  if (inert.length) throw new PolicyRuleError(inert);
+  if (inert.length || unparsed.length) throw new PolicyRuleError(inert, unparsed);
   const resets = new Set(strings(edit.reset));
   const drop = (list: string[], removals: string[]) => {
     const gone = new Set(removals.map((rule) => rule.trim()));
@@ -2861,6 +3254,12 @@ export type Approval = {
    * answered before, and on one the console settled by itself.
    */
   decidedDoor?: PressDoor;
+  /**
+   * The grant a delegate answered this card under (steady-console phase 26,
+   * N-23) — `decidedBy` is then the delegate the grant names. Absent on every
+   * card a person, the manifest or the console answered.
+   */
+  delegation?: string;
   reason?: string;
   /** Set on a card the console restarted under and kept answerable: when it was restored, and when it was first raised. */
   recovered?: { at: string; from: string };

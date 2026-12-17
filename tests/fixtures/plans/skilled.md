@@ -15,7 +15,7 @@ must re-inject those skills into every boot prompt + the QA brief. Phase 2's
 
 ## Session budget
 **Target model:** `claude-opus-5`  ·  **Budget:** ~1M working set/session  ·  **Branch:** current branch (no new branch)
-**Skills (every session):** `design-system`, `some-plugin:test-first`
+**Skills (every session):** `design-system`, `some-plugin:test-first`, `BOOT_TOKEN`
 
 ## Phase graph
 
@@ -31,6 +31,7 @@ must re-inject those skills into every boot prompt + the QA brief. Phase 2's
 
 ### Phase 2 — b
 - **Size:** S
-- **Skills:** `tdd`, `design-system`
+- **Skills:** invoke `wave-tool-authoring` at boot — recipe R (a diagnostic code: the `STAGE_TABLE` row, the
+  sidecar, the template ×6, the three committed rosters moving together); invoke `wave-backend-db-schema-change`
 - **Verification:**
   - `true`

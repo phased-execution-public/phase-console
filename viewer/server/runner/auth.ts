@@ -83,34 +83,49 @@ export async function checkAuthFor(
   return status;
 }
 
-function probe(cwd: string, env: NodeJS.ProcessEnv | null = null): Promise<AuthStatus> {
-  return new Promise<AuthStatus>((resolve) => {
-    const checkedAt = new Date().toISOString();
+async function probe(cwd: string, env: NodeJS.ProcessEnv | null = null): Promise<AuthStatus> {
+  const checkedAt = new Date().toISOString();
+  const run = await runAuth(['auth', 'status'], cwd, env);
+  if (run.failed) return { loggedIn: false, checkedAt, detail: run.failed };
+  return parseAuth(run.out, run.err, checkedAt);
+}
+
+/** What one `claude auth …` call answered — or why it could not be asked. */
+type AuthRun = { code: number | null; out: string; err: string; failed?: string };
+
+/**
+ * One `claude auth …` call: spawned with `env` over the console's own, killed at the 20s
+ * timeout. The status probe and the sign-out (steady-console phase 27, #548) both go through
+ * it, so the CLI's login is only ever asked about — or ended — the one way.
+ */
+function runAuth(args: string[], cwd: string, env: NodeJS.ProcessEnv | null): Promise<AuthRun> {
+  const verb = `claude ${args.join(' ')}`;
+  return new Promise<AuthRun>((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn('claude', ['auth', 'status'], {
+      child = spawn('claude', args, {
         cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
         ...(env ? { env: { ...process.env, ...env } } : {}),
       });
     } catch (error) {
-      resolve({ loggedIn: false, checkedAt, detail: `could not run \`claude auth status\`: ${(error as Error).message}` });
+      resolve({ code: null, out: '', err: '', failed: `could not run \`${verb}\`: ${(error as Error).message}` });
       return;
     }
 
     let out = '';
     let err = '';
     let settled = false;
-    const finish = (status: AuthStatus) => {
+    const finish = (run: AuthRun) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(status);
+      resolve(run);
     };
 
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
-      finish({ loggedIn: false, checkedAt, detail: '`claude auth status` did not answer within 20s' });
+      finish({ code: null, out, err, failed: `\`${verb}\` did not answer within 20s` });
     }, PROBE_TIMEOUT_MS);
     timer.unref?.();
 
@@ -121,16 +136,40 @@ function probe(cwd: string, env: NodeJS.ProcessEnv | null = null): Promise<AuthS
 
     child.on('error', (error: NodeJS.ErrnoException) => {
       finish({
-        loggedIn: false,
-        checkedAt,
-        detail: error.code === 'ENOENT'
+        code: null, out, err,
+        failed: error.code === 'ENOENT'
           ? 'the `claude` CLI is not on PATH for this process'
-          : `could not run \`claude auth status\`: ${error.message}`,
+          : `could not run \`${verb}\`: ${error.message}`,
       });
     });
 
-    child.on('close', () => finish(parseAuth(out, err, checkedAt)));
+    child.on('close', (code) => finish({ code, out, err }));
   });
+}
+
+/** What `claude auth logout` did (steady-console phase 27, #548). */
+export type SignOutAnswer =
+  | { ok: true; detail: string }
+  | { ok: false; missingVerb: boolean; detail: string };
+
+/** The CLI's words for a subcommand it does not have. */
+const UNKNOWN_VERB = /unknown (sub)?command|not a (known )?command|invalid command|no such command/i;
+
+/**
+ * Sign one login out the CLI's own way (#548): `claude auth logout`, with `env` naming the
+ * profile's `CLAUDE_CONFIG_DIR` and nothing else. The console never edits the CLI's store — the
+ * CLI empties its own. A CLI with no `auth logout` says so (`missingVerb`): the caller answers
+ * 501, naming the verb, rather than reaching into the store itself.
+ */
+export async function signOutFor(env: NodeJS.ProcessEnv, cwd: string): Promise<SignOutAnswer> {
+  const run = await runAuth(['auth', 'logout'], cwd, env);
+  const said = `${run.out}\n${run.err}`.trim().split('\n').filter(Boolean).slice(-3).join(' ').slice(0, 300);
+  if (run.failed) return { ok: false, missingVerb: false, detail: run.failed };
+  if (run.code === 0) return { ok: true, detail: said || 'signed out' };
+  if (UNKNOWN_VERB.test(said)) {
+    return { ok: false, missingVerb: true, detail: `this \`claude\` has no \`auth logout\` (${said})` };
+  }
+  return { ok: false, missingVerb: false, detail: `\`claude auth logout\` exited ${run.code}${said ? `: ${said}` : ''}` };
 }
 
 /**

@@ -59,3 +59,34 @@ guard() { printf '%s' "$1" | "$SYS_BASH" "$PE_SCRIPTS/guard-hook.sh"; }
   [ "$status" -ne 0 ]
   [[ "$output" == *'no node'* ]]
 }
+
+@test "a delete or a revision checkout reaches the classifier even when it names nothing protected, and is judged by what it reaches (#433)" {
+  repo="$BATS_TEST_TMPDIR/repo"
+  mkdir -p "$repo/viewer/client/src"
+  printf 'x\n' > "$repo/viewer/client/src/card.test.tsx"
+  printf 'x\n' > "$repo/README.md"
+  git -C "$repo" init -q
+  git -C "$repo" add -A
+  git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q -m one
+  input="{\"tool_name\":\"Bash\",\"cwd\":\"$repo\",\"tool_input\":{\"command\":\"rm -rf viewer/client\"}}"
+  # The widened cheap gate hands both calls on: with no node to ask, they fail.
+  PE_NODE=/nonexistent/node PATH=/usr/bin:/bin run guard "$input"
+  [ "$status" -ne 0 ]
+  PE_NODE=/nonexistent/node PATH=/usr/bin:/bin run guard '{"tool_name":"Bash","tool_input":{"command":"git checkout HEAD~1 -- ."}}'
+  [ "$status" -ne 0 ]
+  # …and the classifier lists what they reach.
+  run guard "$input"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"permissionDecision":"deny"'* ]]
+  [[ "$output" == *'card.test.tsx'* ]]
+  run guard "{\"tool_name\":\"Bash\",\"cwd\":\"$repo\",\"tool_input\":{\"command\":\"git checkout HEAD~1 -- .\"}}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'whole tree'* ]]
+  run guard "{\"tool_name\":\"Bash\",\"cwd\":\"$repo\",\"tool_input\":{\"command\":\"rm -rf node_modules\"}}"
+  [ "$status" -eq 0 ]
+  [ "$output" = "{}" ]
+  # A call that runs no such verb is still answered without node.
+  PE_NODE=/nonexistent/node PATH=/usr/bin:/bin run guard '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}'
+  [ "$status" -eq 0 ]
+  [ "$output" = "{}" ]
+}

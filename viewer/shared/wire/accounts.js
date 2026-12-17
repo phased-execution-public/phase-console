@@ -42,6 +42,8 @@
  * @property {RetirementEvidence} [evidence] - `retired` and `suspect` (#57): what the verdict stood on — `api` or `text`, the words that matched, whose stop it was
  * @property {{ at?: string; by?: string; reason?: string }} [retired] - `suspect` only: the retirement it demoted
  * @property {{ at: string; by: string; reason: string }} [contradicted] - `suspect` only: the green read or check that contradicts the retirement
+ * @property {string} [clearsAt] - `suspect` only: ISO — when the contradiction will have stood long enough; the first good read from then on clears it (#541)
+ * @property {{ at: string; strikes: number; reason: string }} [quarantine] - the breaker's quarantine after its credential refusals, while it stands (steady-console phase 27, #546)
  */
 
 /**
@@ -49,6 +51,7 @@
  * @typedef {object} RetirementEvidence
  * @property {'api' | 'text'} source
  * @property {string} matched
+ * @property {string} [said] - `api` only: the API's own sentence beside the kind it returned — one bounded line, absent when the kind came bare (#455)
  * @property {string} [session]
  * @property {number} [phase]
  * @property {string} [slug]
@@ -147,6 +150,8 @@
  * @property {string} [plan]
  * @property {boolean} [signedIn] - profiles only: whether `claude auth login` has completed in it
  * @property {(typeof import('../ops-vocab.js').AUTH_STATES)[number]} [authState] - where the login stands — a setup-token's is read from its age since phase 91; `unusable` is a retired credential
+ * @property {(typeof import('../ops-vocab.js').AUTH_STATES)[number]} [loginState] - the login's OWN word, which `authState` covers with `unusable` while the breaker holds the credential; `ok` here under `unusable` there means a new sign-in is not the remedy. Absent from an older server
+ * @property {string} [loginEndsAt] - login-backed accounts: ISO — when the login itself ends, about a month after the sign-in; no renewal moves it, and the account reads `expiring` in its last five days. Past on a signed-out account: when the login the CLI has since emptied ended. Absent from an older server, and where the credential names no end
  * @property {EntitlementView} [entitlement] - the breaker's word; the server always sends it, optional so an older server's list still renders
  * @property {AccountUsage} [usage]
  * @property {AccountForecast} [forecast] - each window's forecast and who is burning the account (control-tower phase 92); absent from an older server
@@ -163,6 +168,23 @@
  * @property {string} [unattended] - login-backed accounts: the unattended path, offered — a long-lived token does not lapse between sessions (#147)
  * @property {(typeof import('../ops-vocab.js').METER_STATES)[number]} [meter] - what its meter can say whatever its buckets (control-tower phase 13, #33); the server always sends it, absent from an older server
  * @property {{ slug: string; runId: string }[]} [paying] - the live runs set to pay as this account (phase 13); the server always sends it, absent from an older server
+ * @property {number} [sessions] - the live sessions running as the account now — its lanes, as the runner counts them (steady-console phase 27); absent from an older server
+ * @property {{ sessionId: string; since: string }} [signingIn] - the sign-in terminal this console has open for the account, while one is: the session to go back to and when it was opened (ISO)
+ * @property {boolean} [checking] - a one-turn check of this account is running right now; its answer replaces the breaker's word in seconds (#541)
+ * @property {NotUsedMark} [notUsed] - a person marked it *Not used here* (steady-console phase 27, N-26): in no pool and raising no Your turn item while it stands; absent when unmarked
+ */
+
+/**
+ * A person's *Not used here* (steady-console phase 27, N-26): when, and who.
+ * @typedef {object} NotUsedMark
+ * @property {string} at - ISO
+ * @property {string} by
+ */
+
+/**
+ * `POST /api/accounts/:id/not-used`: set (`true`) or clear (`false`) the mark.
+ * @typedef {object} AccountNotUsedBody
+ * @property {boolean} notUsed
  */
 
 /**
@@ -189,6 +211,7 @@
  * @property {string} command - the exact command, for the operator to run themselves when nothing opened
  * @property {'embedded' | 'external' | 'command' | 'replace-token' | 'warn'} mode - `embedded` a pty on the Agent page; `external` Terminal.app opened; `command` copy-paste; `replace-token` a token account, whose credential is replaced (phase 13); `warn` the machine login while a live run pays as it — nothing ran, `warning` says why (#131)
  * @property {{ sessionId: string; token: string; expiresAt: number }} [terminal]
+ * @property {boolean} [reused] - `embedded` only: the sign-in already open for this account was handed back — nothing new was started
  * @property {string} [detail]
  * @property {string} [warning]
  * @property {string[]} [runs]
@@ -260,6 +283,8 @@ export const WIRE_ROUTES = Object.freeze({
   'POST /api/accounts/refresh': { response: 'AccountRefreshAnswer' },
   'POST /api/accounts/:id/clear-retired': { response: 'AccountAnswer' },
   'POST /api/accounts/:id/probe-entitlement': { response: 'AccountProbeResult' },
+  'POST /api/accounts/:id/sign-out': { response: 'AccountAnswer' },
+  'POST /api/accounts/:id/not-used': { body: 'AccountNotUsedBody', response: 'AccountAnswer' },
   'POST /api/accounts': { response: 'AccountAnswer' },
   'DELETE /api/accounts/:id': { response: 'AccountRemoved' },
   'DELETE /api/accounts': { response: 'AccountRemoved' },

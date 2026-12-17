@@ -28,7 +28,7 @@ import test from 'node:test';
 
 import { VIEWER_DIR } from '../server/config.ts';
 import type { Entry } from '../server/log.ts';
-import { sandbox, spawnConsole } from './spawn-console.ts';
+import { endConsoles, sandbox, spawnConsole } from './spawn-console.ts';
 
 /* The three shapes every spawned-console test needs. Local, like access.test.ts's. */
 
@@ -92,7 +92,7 @@ test('every request leaves one line, and it is a span the rest of the handler jo
   const { child } = spawnConsole(VIEWER_DIR, port, ['--log-file', logFile], {
     sandbox: box, withRoot: true, env: { PHASE_CONSOLE_DEBUG: 'http' },
   });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await waitFor(port)) assert.fail('the console did not come up');
 
@@ -130,7 +130,7 @@ test('a 404 is written at info, so nobody has to have turned a channel on first'
   const box = sandbox('access-404');
   const logFile = join(box.stateHome, 'access.ndjson');
   const { child } = spawnConsole(VIEWER_DIR, port, ['--log-file', logFile], { sandbox: box, withRoot: true });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await waitFor(port)) assert.fail('the console did not come up');
 
@@ -151,7 +151,7 @@ test('x-request-id is answered, and a caller\'s own id is honoured', async (t) =
   const { child } = spawnConsole(VIEWER_DIR, port, ['--log-file', logFile], {
     sandbox: box, withRoot: true, env: { PHASE_CONSOLE_DEBUG: 'http' },
   });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await waitFor(port)) assert.fail('the console did not come up');
 
@@ -177,7 +177,7 @@ test('a stream says open and close ONCE each, because it has no status to report
   const { child } = spawnConsole(VIEWER_DIR, port, ['--log-file', logFile], {
     sandbox: box, withRoot: true, env: { PHASE_CONSOLE_DEBUG: 'http' },
   });
-  t.after(() => { child.kill('SIGKILL'); box.cleanup(); });
+  t.after(async () => { await endConsoles(box, [child]); });
 
   if (!await waitFor(port)) assert.fail('the console did not come up');
 

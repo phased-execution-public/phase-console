@@ -108,7 +108,13 @@ export const CURATED: Omit<CatalogEntry, 'source'>[] = [
     id: 'chrome-devtools', label: 'Chrome DevTools', category: 'Browser',
     description: 'Performance traces, console, network and the DOM of a running Chrome — debugging '
       + 'a page rather than merely driving it.',
-    transport: 'stdio', command: 'npx', args: ['-y', 'chrome-devtools-mcp@latest'],
+    // The package, pinned at or above 1.15.0 (steady-console phase 33, N-24) —
+    // the version the register's evidence saw the hub run, never below it — and
+    // network headers redacted by default, so a trace cannot leak an
+    // Authorization line to a session. npm read 2026-12-17: latest 1.16.0; the
+    // flag is documented in the config schema the package's `--help` prints.
+    transport: 'stdio', command: 'npx', args: ['-y', 'chrome-devtools-mcp@>=1.15.0', '--redactNetworkHeaders'],
+    pin: { package: 'chrome-devtools-mcp', min: '1.15.0' },
     auth: 'none', homepage: 'https://github.com/ChromeDevTools/chrome-devtools-mcp',
   },
   {

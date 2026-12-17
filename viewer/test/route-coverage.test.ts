@@ -76,6 +76,18 @@ const NON_UI_ROUTES: NonUiRoute[] = [
     caller: 'viewer/shared/verb-model.js',
     reason: 'a long poll for a script (`phase-console run wait`); a page has the live event stream instead',
   },
+  {
+    route: 'run/tree-config',
+    via: 'inbox',
+    caller: 'viewer/server/inbox.ts',
+    reason: 'Remove and Confirm on the planted-config Your-turn item (steady-console phase 22, #460) — the item mints the endpoint, and no page draws the verb anywhere else',
+  },
+  {
+    route: 'run/tree-lock',
+    via: 'inbox',
+    caller: 'viewer/server/inbox.ts',
+    reason: 'Move it aside on the orphaned-index.lock Your-turn item (steady-console phase 45, #682) — the item mints the endpoint, and no page draws the verb anywhere else',
+  },
 ];
 
 

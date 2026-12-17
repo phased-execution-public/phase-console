@@ -373,3 +373,55 @@ describe('PhaseGate — the card for a caller that knows only the phase', () => 
     expect(gate).not.toHaveBeenCalled();
   });
 });
+
+describe('the note is kept whole (steady-console phase 26, #568)', () => {
+  const NOTE = ['Checked the copy on every page.', 'The prices match the till.', 'Nothing else moved.'].join(
+    '\n\n',
+  );
+
+  it('sends a note of three paragraphs as written, counted against the one limit', async () => {
+    card(true, {}, { ...GATE, noteMax: 200 });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Approval note' }), { target: { value: NOTE } });
+    expect(screen.getByTestId('gate-note-count')).toHaveTextContent(`${NOTE.length} of 200 characters`);
+    fireEvent.click(screen.getByRole('button', { name: 'Approve the gate' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent(/gate-notes\//);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve the gate' }));
+    await waitFor(() =>
+      expect(approveGate).toHaveBeenCalledWith('demo', 4, { approve: true, note: NOTE, continueRun: false }),
+    );
+  });
+
+  it('turns Approve off over the limit, and the count says why — a note is never cut', () => {
+    card(true, {}, { ...GATE, noteMax: 10 });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Approval note' }), {
+      target: { value: 'x'.repeat(11) },
+    });
+    expect(screen.getByTestId('gate-note-count')).toHaveTextContent(/11 of 10 characters — 1 over the limit/);
+    expect(screen.getByRole('button', { name: 'Approve the gate' })).toBeDisabled();
+    expect(approveGate).not.toHaveBeenCalled();
+  });
+
+  it('names a delegation that reaches the gate (#564)', () => {
+    const grant = {
+      id: 'abcdef012345',
+      slug: 'demo',
+      delegate: 'pat',
+      phases: [4],
+      class: null,
+      covers: ['gates'],
+      expires: '2026-12-20T00:00:00Z',
+      by: 'mobin',
+      granted: '2026-12-13T09:00:00Z',
+      door: 'console',
+      revoked: null,
+      state: 'live',
+      why: 'until 2026-12-20T00:00:00Z',
+      reaches: 'yes',
+    } as NonNullable<GateStatus['delegations']>[number];
+    card(true, {}, { ...GATE, delegations: [grant] });
+    expect(screen.getByTestId('gate-delegated')).toHaveTextContent(
+      'pat may approve it until 2026-12-20T00:00:00Z',
+    );
+  });
+});

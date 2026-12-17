@@ -128,3 +128,4 @@ function FrozenBanner({ state }: { state: ConsoleState }) {
     </Banner>
   );
 }
+

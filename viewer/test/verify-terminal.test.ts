@@ -212,3 +212,61 @@ test('a live run is never edited under its driver — the exit is announced only
     } finally { svc.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+/** The red line twice — its first attempt and its retry, as the verifier records a red (#517). */
+function retriedRed(root: string): RunState {
+  const state = failedRun(root);
+  phaseRecord(state, 1).verification!.ran = [
+    { command: 'npm test', ok: false, code: 1, ms: 40, output: '1 failing' },
+    { command: 'npm test', ok: false, code: 1, ms: 41, output: '1 failing', retry: true },
+  ];
+  // …and a streak its verdicts had raised for it (N-32): a green run in the terminal settles that too.
+  state.unverifiedLines = {
+    'npm test': { command: 'npm test', phases: [1, 2, 3], first: { phase: 1, at: '2026-12-12T08:00:00.000Z', source: 'baseline' }, raised: '2026-12-12T09:00:00.000Z' },
+  };
+  saveRun(state);
+  return state;
+}
+
+test('#517: one green exit settles EVERY recorded entry of its command — the verdict reads green and the re-check fires', async () => {
+  const root = scratch();
+  try {
+    const svc = service(root);
+    const state = retriedRed(root);
+    const rechecks: number[] = [];
+    (svc as never as Record<string, unknown>).recoverPhase =
+      async (_slug: string, phase: number) => { rechecks.push(phase); return null; };
+    try {
+      (svc as never as { reflectVerifyCommand: (v: unknown, code: number, output: string) => void })
+        .reflectVerifyCommand({ slug: 'alpha', phase: 1, runId: state.id, command: 'npm test' }, 0, 'all 12 passing\n');
+      const after = listRuns(root, 'alpha', null as never)[0]!;
+      const verification = after.phases['1'].verification!;
+      assert.equal(verification.ran.length, 2, 'both entries kept');
+      assert.deepEqual(verification.ran.map((entry) => [entry.ok, entry.code, entry.via]), [[true, 0, 'terminal'], [true, 0, 'terminal']]);
+      assert.equal(verification.ok, true, 'no entry of the command is left red');
+      assert.deepEqual(rechecks, [1], 'the re-check fires');
+      assert.equal(after.unverifiedLines, undefined, 'its unverified streak — and the heads-up — are gone');
+    } finally { svc.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#517: a red exit leaves both entries red, with that exit code, and fires nothing', async () => {
+  const root = scratch();
+  try {
+    const svc = service(root);
+    const state = retriedRed(root);
+    const rechecks: number[] = [];
+    (svc as never as Record<string, unknown>).recoverPhase =
+      async (_slug: string, phase: number) => { rechecks.push(phase); return null; };
+    try {
+      (svc as never as { reflectVerifyCommand: (v: unknown, code: number, output: string) => void })
+        .reflectVerifyCommand({ slug: 'alpha', phase: 1, runId: state.id, command: 'npm test' }, 2, '2 failing\n');
+      const after = listRuns(root, 'alpha', null as never)[0]!;
+      const verification = after.phases['1'].verification!;
+      assert.deepEqual(verification.ran.map((entry) => [entry.ok, entry.code]), [[false, 2], [false, 2]]);
+      assert.equal(verification.ok, false);
+      assert.deepEqual(rechecks, []);
+      assert.ok(after.unverifiedLines?.['npm test'], 'a red run settles no streak');
+    } finally { svc.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

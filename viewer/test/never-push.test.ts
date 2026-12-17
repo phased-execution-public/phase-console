@@ -177,8 +177,10 @@ const FORBIDDEN = [...REMOTE_VERBS, ...MUTATING_VERBS];
  *    exempted for exactly ONE argv (`fetchTrunk`): the landing proof refreshes
  *    `origin/<trunk>` before it compares, because a mirror nobody fetched called
  *    a merged branch unlanded. It opens with `PROOF_FETCH_ARGV` (no tags, no
- *    FETCH_HEAD, no submodules), names the remote `origin` and one refspec, and
- *    exists in this file alone — the SHAPE test at the bottom holds all four.
+ *    FETCH_HEAD, no submodules), names the remote `origin` and the trunk's
+ *    refspec — plus at most one more of the same shape, the judged branch's own
+ *    remote-tracking ref (steady-console phase 10, N-9) — and exists in this
+ *    file alone — the SHAPE test at the bottom holds all four.
  *    `fetch` stays banned in every other file.
  *  - `config` is the seventeenth (measured-console phase 14, #441), for ONE
  *    argv, `originPin`'s `config --list --includes --show-origin --show-scope
@@ -311,6 +313,10 @@ test('no argument list OUTSIDE the worktree module may mutate the repository', (
     // `['wait', 'switch', 'pause']` in runner/state.ts is a vocabulary of run
     // situations, not an argv — which is why `switch` is not on the list. Any
     // future collision gets the same treatment: name it, do not widen the ban.
+    // A verb already ON the ban stays there and the vocabulary is named in
+    // `NOT_AN_ARGV` below: `HEALTH_MEASURES` holds `gc` as a measure's name,
+    // and `git gc` is still the verb that destroys unreachable commits.
+    .filter((argv) => !namedAsNoArgv(argv))
     .map((argv) => `${argv.file}:${argv.line} ${JSON.stringify(argv.args)}`);
 
   assert.deepEqual(offences, [], 'a repository-mutating git verb reached an argument list');
@@ -365,18 +371,36 @@ test('the one fetch is SHAPED: the proof head, the remote `origin`, one refspec,
   assert.match(source, /'--no-recurse-submodules', 'origin', refspec\];/, 'the remote, then exactly one refspec');
   assert.match(source, /const refspec = `\+refs\/heads\/\$\{trunk\}:refs\/remotes\/origin\/\$\{trunk\}`;/,
     'the refspec moves the trunk\'s remote-tracking ref and nothing else');
+  // At most ONE more refspec, of the same shape (steady-console phase 10, N-9):
+  // the judged branch's own remote-tracking ref, added to the same argv once —
+  // and taken off again for the trunk-alone retry, never anything else.
+  assert.match(source,
+    /const branchRefspec = branch && branch !== trunk && fetchableBranch\(branch\)\n\s+\? `\+refs\/heads\/\$\{branch\}:refs\/remotes\/origin\/\$\{branch\}`\n\s+: '';/,
+    'the branch refspec moves that branch\'s remote-tracking ref and nothing else');
+  assert.deepEqual(source.match(/argv\.(push|unshift|splice|concat)\([^)]*\)/g), ['argv.push(branchRefspec)'],
+    'the fetch argv gains the branch refspec and nothing else');
+  assert.deepEqual(source.match(/argv\.pop\(\)/g), ['argv.pop()'], 'the one retry drops that refspec, once');
   assert.ok(!only!.args.some((a) => /^--(all|prune|tags|update-head-ok|unshallow|mirror)$/.test(a) || a === '-p'),
     'no flag that fetches more than the trunk, or deletes a ref');
   assert.deepEqual([...PROOF_FETCH_ARGV], ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules']);
 });
 
-test('the config exemption is the LIST form — a read — and nothing else', () => {
+test('the config exemption is the LIST form — a read — and the one-entry unset, and nothing else', () => {
   const uses = ARGVS.filter((argv) => argv.args[0] === 'config');
   assert.ok(uses.length > 0, 'config is exempted but no argument list uses it');
   assert.deepEqual(uses.map((argv) => argv.file).filter((f) => f !== EXEMPT_FILE), [], 'config runs in the worktree module alone');
-  assert.ok(uses.every((argv) => argv.args[1] === '--list'
-    && argv.args.slice(2).every((a) => ['--includes', '--show-origin', '--show-scope', '-z'].includes(a))),
-  `every git config invocation must be the --list read: ${uses.map((argv) => `${argv.file}:${argv.line} ${JSON.stringify(argv.args)}`).join(', ')}`);
+  const read = (argv: { args: string[] }) => argv.args[1] === '--list'
+    && argv.args.slice(2).every((a) => ['--includes', '--show-origin', '--show-scope', '-z'].includes(a));
+  // The one write (steady-console phase 22, #460): a person's *Remove it and
+  // retry* unsets exactly one planted entry, key at its value as written, in
+  // the one file that holds it — never `--global`, never a pattern, never
+  // `--remove-section` (`unsetConfigEntry`).
+  // The scan keeps the literals alone: the file, the key and the value are the
+  // three operands it cannot see.
+  const unset = (argv: { args: string[] }) => JSON.stringify(argv.args) === JSON.stringify(['config', '--file', '--fixed-value', '--unset-all']);
+  assert.equal(uses.filter(unset).length, 1, `exactly one unset form, #460's Remove: ${uses.map((argv) => `${argv.file}:${argv.line} ${JSON.stringify(argv.args)}`).join(', ')}`);
+  assert.ok(uses.every((argv) => read(argv) || unset(argv)),
+    `every git config invocation must be the --list read or the one-entry unset: ${uses.map((argv) => `${argv.file}:${argv.line} ${JSON.stringify(argv.args)}`).join(', ')}`);
 });
 
 test('the branch exemption is the DELETE form, and -D appears nowhere', () => {
@@ -408,10 +432,12 @@ test('no argument list in viewer/server passes --git to a script', () => {
 });
 
 /**
- * String-literal arrays whose head is a git verb and which are NOT an argv —
- * each named exactly (file and whole literal) with why, so a real `git grep`
- * anywhere else, or a second literal in the same file, is still an offence.
- * The `['wait', 'switch', 'pause']` treatment above: name it, do not widen.
+ * String-literal arrays that hold a git verb and are NOT an argv — each named
+ * exactly (file and whole literal) with why, so a real `git grep` anywhere
+ * else, or a second literal in the same file, is still an offence. The
+ * allow-list test below skips them, and so does the mutating-verb test above,
+ * for an array that holds a banned verb's word anywhere in it. The
+ * `['wait', 'switch', 'pause']` treatment above: name it, do not widen.
  */
 const NOT_AN_ARGV: { file: string; args: string[]; why: string }[] = [
   {
@@ -431,19 +457,29 @@ const NOT_AN_ARGV: { file: string; args: string[]; why: string }[] = [
     args: ['rm', 'unlink', 'shred'],
     why: '`DELETING_LEADS`, the test-deletion half of the same guard (measured-console phase 6); nothing spawns it',
   },
+  {
+    file: 'health-series.ts',
+    args: ['gate', 'load', 'persist', 'reconcile', 'rss', 'heap', 'gc'],
+    why: '`HEALTH_MEASURES`, the names the health series files its points under (steady-console phase 6, N-65) — '
+      + '`gc` is the GC-pause measure, a word in `{ m, at, v }`; nothing spawns it',
+  },
 ];
+
+/** Whether an array is one `NOT_AN_ARGV` names — its file and its whole literal, exactly. */
+function namedAsNoArgv(argv: Argv): boolean {
+  return NOT_AN_ARGV.some((row) => row.file === argv.file
+    && JSON.stringify(row.args) === JSON.stringify(argv.args));
+}
 
 test('the git verbs the console runs are exactly the reads plus the two file-writers', () => {
   const offences: string[] = [];
   const used = new Set<string>();
-  const named = (argv: Argv) => NOT_AN_ARGV.some((row) => row.file === argv.file
-    && JSON.stringify(row.args) === JSON.stringify(argv.args));
   for (const row of NOT_AN_ARGV) {
     assert.equal(ARGVS.filter((argv) => argv.file === row.file && JSON.stringify(argv.args) === JSON.stringify(row.args)).length, 1,
       `${row.file} ${JSON.stringify(row.args)} is named as no argv, and the scan finds it exactly once (${row.why})`);
   }
   for (const argv of ARGVS) {
-    if (named(argv)) continue;
+    if (namedAsNoArgv(argv)) continue;
     const verb = argv.args.find((a) => GIT_VERBS.has(a));
     if (!verb || argv.args[0] !== verb) continue;
     used.add(verb);

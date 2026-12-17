@@ -237,6 +237,27 @@ export async function groupMembers(pgid: number): Promise<{ pid: number; comm?: 
 /** One row of the machine's process table (one-pool phase 26, #222). */
 export type ProcessRow = { pid: number; ppid: number; pgid: number; startedMs: number | null; command: string };
 
+/** Test seam for `processTable` (steady-console phase 18, #480): a table, or null for "could not ask". */
+export type ProcessTableReader = () => ProcessRow[] | null | Promise<ProcessRow[] | null>;
+
+let tableReader: ProcessTableReader | null = null;
+
+/**
+ * Replace the process-table read (tests) — a suite that needs a descendant
+ * no signal can end wraps the real table with it. Null restores `ps`.
+ * Returns the previous seam.
+ */
+export function setProcessTableReader(reader: ProcessTableReader | null): ProcessTableReader | null {
+  const previous = tableReader;
+  tableReader = reader;
+  return previous;
+}
+
+/** The real table, whatever seam is installed — what a seam wraps. */
+export function realProcessTable(): Promise<ProcessRow[] | null> {
+  return shellTable();
+}
+
 /**
  * Every process on the machine — pid, parent, group, when it started and its
  * whole command line — in ONE `ps`, for the session reaper
@@ -246,6 +267,13 @@ export type ProcessRow = { pid: number; ppid: number; pgid: number; startedMs: n
  * could not answer.
  */
 export async function processTable(): Promise<ProcessRow[] | null> {
+  if (tableReader) {
+    try { return await tableReader(); } catch { return null; }
+  }
+  return shellTable();
+}
+
+async function shellTable(): Promise<ProcessRow[] | null> {
   const stdout = await shellPs(['-A', '-ww', '-o', 'pid=,ppid=,pgid=,lstart=,command=']);
   if (stdout === null) return null;
   const rows: ProcessRow[] = [];
@@ -259,6 +287,41 @@ export async function processTable(): Promise<ProcessRow[] | null> {
     });
   }
   return rows;
+}
+
+/** One row of the CPU table: a process, its parent and group, and the share of one core it is using (percent). */
+export type CpuRow = { pid: number; ppid: number; pgid: number; pcpu: number };
+
+/** Test seam for `cpuTable` (steady-console phase 21, N-11): a table, or null for "could not ask". */
+export type CpuTableReader = () => CpuRow[] | null | Promise<CpuRow[] | null>;
+
+let cpuReader: CpuTableReader | null = null;
+
+/** Replace the CPU-table read (tests). Null restores `ps`. Returns the previous seam. */
+export function setCpuTableReader(reader: CpuTableReader | null): CpuTableReader | null {
+  const previous = cpuReader;
+  cpuReader = reader;
+  return previous;
+}
+
+/**
+ * Every process on the machine with the CPU it uses — `ps -A -o
+ * pid=,ppid=,pgid=,pcpu=`, ONE call — for the load guard's own-load sampler
+ * (`OwnLoadSampler`). Null when `ps` could not answer: an unread table is
+ * never an empty one.
+ */
+export async function cpuTable(): Promise<CpuRow[] | null> {
+  if (cpuReader) {
+    try { return await cpuReader(); } catch { return null; }
+  }
+  const stdout = await shellPs(['-A', '-o', 'pid=,ppid=,pgid=,pcpu=']);
+  if (stdout === null) return null;
+  const rows: CpuRow[] = [];
+  for (const line of stdout.split('\n')) {
+    const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s*$/.exec(line);
+    if (row) rows.push({ pid: Number(row[1]), ppid: Number(row[2]), pgid: Number(row[3]), pcpu: Number(row[4]) });
+  }
+  return rows.length ? rows : null;
 }
 
 function parsePs(out: string): PsRow | null {
@@ -542,4 +605,175 @@ export function forgetPid(pid?: number): void {
   if (pid == null) { cache.clear(); inflight.clear(); return; }
   cache.delete(pid);
   inflight.delete(pid);
+}
+
+/**
+ * One TCP listener on the machine (steady-console phase 18, #480 · N-33): the
+ * port, the process holding it and what that process is.
+ */
+export type Listener = { port: number; pid: number; command: string };
+
+/** Test seam for `listeners()`: an answer, or null for "could not ask". */
+export type ListenersReader = () => Listener[] | null | Promise<Listener[] | null>;
+
+let readListeners: ListenersReader = defaultListeners;
+
+/** Replace the listener reader (tests). Returns the previous one so a suite can restore it. */
+export function setListenersReader(reader: ListenersReader | null): ListenersReader {
+  const previous = readListeners;
+  readListeners = reader ?? defaultListeners;
+  return previous;
+}
+
+/**
+ * Every TCP port something listens on, with the pid and command holding it —
+ * asked HERE because this file is the one place that asks about a process.
+ * A cut §Verification line's dev server that outlived the ladder is named by
+ * it (#480), and a line red on `EADDRINUSE` learns who holds the port (N-33).
+ * `lsof -nP -iTCP -sTCP:LISTEN`, else `ss -ltnp` where there is no `lsof`;
+ * null when neither could answer — "could not read" is never "nothing listens".
+ */
+export async function listeners(): Promise<Listener[] | null> {
+  try {
+    return await readListeners();
+  } catch {
+    return null;
+  }
+}
+
+function defaultListeners(): Promise<Listener[] | null> {
+  return new Promise((resolve) => {
+    execFile('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '+c', '0', '-Fpcn'], { encoding: 'utf8', timeout: 5_000, maxBuffer: 8 * 1024 * 1024 },
+      (error, stdout) => {
+        // `lsof` exits 1 having found nothing (or with a warning beside what it
+        // found) — an answer either way; only a missing `lsof` falls through.
+        if (!error || typeof (error as { code?: unknown }).code === 'number') {
+          resolve(parseLsofListeners(String(stdout ?? '')));
+          return;
+        }
+        execFile('ss', ['-ltnpH'], { encoding: 'utf8', timeout: 5_000, maxBuffer: 8 * 1024 * 1024 },
+          (ssError, ssOut) => resolve(ssError ? null : parseSsListeners(String(ssOut))));
+      });
+  });
+}
+
+/** `lsof -F pcn`: a `p<pid>` line, its `c<command>`, then one `n<address>:<port>` per socket. */
+export function parseLsofListeners(stdout: string): Listener[] {
+  const out: Listener[] = [];
+  const seen = new Set<string>();
+  let pid = 0;
+  let command = '';
+  for (const line of stdout.split('\n')) {
+    const tag = line.charAt(0);
+    const value = line.slice(1).trim();
+    if (tag === 'p') { pid = Number(value); command = ''; continue; }
+    if (tag === 'c') { command = value; continue; }
+    if (tag !== 'n' || !pid) continue;
+    const port = Number(/:(\d+)$/.exec(value)?.[1]);
+    if (!Number.isInteger(port) || port <= 0) continue;
+    const key = `${pid}:${port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ port, pid, command });
+  }
+  return out;
+}
+
+/** `ss -ltnpH`: `LISTEN 0 511 127.0.0.1:3101 0.0.0.0:* users:(("node",pid=1234,fd=20))`. */
+export function parseSsListeners(stdout: string): Listener[] {
+  const out: Listener[] = [];
+  for (const line of stdout.split('\n')) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 5) continue;
+    const port = Number(/:(\d+)$/.exec(cols[3] ?? '')?.[1]);
+    if (!Number.isInteger(port) || port <= 0) continue;
+    for (const user of line.matchAll(/\("([^"]*)",pid=(\d+)/g)) {
+      out.push({ port, pid: Number(user[2]), command: user[1] ?? '' });
+    }
+  }
+  return out;
+}
+
+/** Test seam for `cwdOf`: a directory, or null for "could not ask". */
+export type CwdReader = (pid: number) => string | null | Promise<string | null>;
+
+let readCwd: CwdReader = defaultCwd;
+
+/** Replace the working-directory reader (tests). Returns the previous one. */
+export function setCwdReader(reader: CwdReader | null): CwdReader {
+  const previous = readCwd;
+  readCwd = reader ?? defaultCwd;
+  return previous;
+}
+
+/**
+ * The working directory of a live process, or null (N-33) — what tells whose
+ * a port's holder is: a console's run tree, its verification export, a plan's
+ * repository. `/proc/<pid>/cwd` on Linux, `lsof -a -p <pid> -d cwd` elsewhere.
+ */
+export async function cwdOf(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  try {
+    return await readCwd(pid);
+  } catch {
+    return null;
+  }
+}
+
+function defaultCwd(pid: number): Promise<string | null> {
+  if (process.platform === 'linux') {
+    return import('node:fs').then((fs) => {
+      try { return fs.readlinkSync(`/proc/${pid}/cwd`); } catch { return null; }
+    });
+  }
+  return new Promise((resolve) => {
+    execFile('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', timeout: 5_000 },
+      (error, stdout) => {
+        if (error) { resolve(null); return; }
+        const line = String(stdout).split('\n').find((row) => row.startsWith('n'));
+        resolve(line ? line.slice(1).trim() || null : null);
+      });
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * Who holds a file open (steady-console phase 24, N-29)
+ * ------------------------------------------------------------------ */
+
+/** The pids that hold a file open, or `unreadable` when `lsof` could not answer — never read as "nobody" (Rule 1). */
+export type FileHolders = number[] | 'unreadable';
+
+/** Test seam for `fileHolders`, as `setPsReader` is for `ps`. */
+export type FileHoldersReader = (path: string) => FileHolders | Promise<FileHolders>;
+
+let holdersReader: FileHoldersReader | null = null;
+
+/** Replace the holder read (tests); null restores `lsof`. Returns the previous seam. */
+export function setFileHoldersReader(reader: FileHoldersReader | null): FileHoldersReader | null {
+  const previous = holdersReader;
+  holdersReader = reader;
+  return previous;
+}
+
+/**
+ * The processes that hold `path` open — `lsof -t -- <path>`, asked before the
+ * console removes an `index.lock` of its own (N-29). `lsof` exits 1 having
+ * found nobody: with nothing printed on either stream that is an empty
+ * answer. One that cannot start, times out, or fails with words of its own is
+ * `unreadable`, and the lock it asked about stays where it is.
+ */
+export async function fileHolders(path: string): Promise<FileHolders> {
+  if (holdersReader) {
+    try { return await holdersReader(path); } catch { return 'unreadable'; }
+  }
+  return new Promise((resolve) => {
+    execFile('lsof', ['-t', '--', path], { encoding: 'utf8', timeout: 5_000, maxBuffer: 1024 * 1024 },
+      (error, stdout, stderr) => {
+        const pids = String(stdout ?? '').split('\n').map((line) => Number(line.trim())).filter((pid) => Number.isInteger(pid) && pid > 0);
+        if (!error) { resolve(pids); return; }
+        const code = (error as { code?: unknown }).code;
+        if (code === 1 && !pids.length && !String(stderr ?? '').trim()) { resolve([]); return; }
+        resolve(pids.length ? pids : 'unreadable');
+      });
+  });
 }

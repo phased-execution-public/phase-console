@@ -132,7 +132,7 @@ missing_docs_root() {
   run pg gatecheck --boot-prompt 1
   [ "$status" -eq 0 ] || false
   [ "$(printf '%s\n' "$output" | grep -F "$SREF/phase-lock.sh" | grep -c -- '--git')" -eq 2 ]
-  ! printf '%s\n' "$output" | grep -q "FILE-ONLY under this autopilot"
+  ! printf '%s\n' "$output" | grep -q "FILE-ONLY under this autopilot" || false
 }
 
 @test "boot-prompt: the docs root is declared scope — the plan's per-slug token is named (#88)" {
@@ -141,10 +141,10 @@ missing_docs_root() {
   [ "$status" -eq 0 ] || false
   assert_contains "$output" '`docs/handoffs/scoped` — your handoff and lock writes'
   assert_contains "$output" "docs repo ARE your scope"
-  ! printf '%s\n' "$output" | grep -q "are NOT"
+  ! printf '%s\n' "$output" | grep -q "are NOT" || false
   # Declared, never claimed: the claim line carries the Repos cell alone.
   printf '%s\n' "$output" | grep -F "$SREF/phase-lock.sh scoped claim 1" | grep -q -- '--scope "api-server"'
-  ! printf '%s\n' "$output" | grep -F "$SREF/phase-lock.sh" | grep -q "docs/handoffs"
+  ! printf '%s\n' "$output" | grep -F "$SREF/phase-lock.sh" | grep -q "docs/handoffs" || false
 }
 
 @test "boot-prompt: a phase scoped \`all\` already covers the docs root, so no token is named beside it" {
@@ -152,7 +152,7 @@ missing_docs_root() {
   run pg gatecheck --boot-prompt 1
   [ "$status" -eq 0 ] || false
   assert_contains "$output" "from the plan's Repos column): all"
-  ! printf '%s\n' "$output" | grep -q "plus, in the docs root"
+  ! printf '%s\n' "$output" | grep -q "plus, in the docs root" || false
 }
 
 # HF-5 (control-tower phase 85, #115): a booting session is handed its full prompt;

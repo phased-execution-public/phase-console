@@ -41,6 +41,7 @@ import { DEFAULT_DENY } from '../server/runner/approvals.ts';
 import { SKILL_DIR } from '../server/config.ts';
 import { verifyPhase } from '../server/runner/verify.ts';
 import { parsePlan } from '../server/parse/plan.ts';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const SCRIPTS = join(SKILL_DIR, 'scripts');
 const ENV = loadVerifyEnv(SCRIPTS);
@@ -1118,7 +1119,7 @@ test('the plan-wide Setup line is unioned into every phase, plan first', () => {
 
 test('SETUP_LEADS and the carve-out are the SAME strings bash reads', async () => {
   const { execFileSync } = await import('node:child_process');
-  const fromBash = (key: string) => execFileSync('bash', [
+  const fromBash = (key: string) => execFileSync(vettedBash(), [
     '-c', `. "${SCRIPTS}/verify.env"; printf '%s' "\${${key}}"`,
   ], { encoding: 'utf8' });
 

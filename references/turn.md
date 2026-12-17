@@ -28,6 +28,15 @@ Before you declare, try. If the attempt fails, the failure is your evidence (`--
 stopped you, that is a permission block, not a step (§A permission block). If the act is done and
 only needs proving, the proof already holds and nothing is raised (exit 3).
 
+**A person's step never depends on a live tab of the session's MCP browser.** That browser ends with
+your session, and a resume starts a new one, so a tab's state — a page you opened, a sign-in you began
+there — does not survive the turn the step waits through, and a person cannot act in a tab that is
+gone. A step that needs a browser's state names a **persistent profile or a stored token**, never a
+tab: the result of a sign-in the person completes in their own browser or terminal, a cookie or
+credential under a `credential:<id>` the proof reads by presence, a file the person writes — anything
+that outlives the session. Write the guide's commands so they work in a fresh browser or terminal of
+the person's own.
+
 ## The declaration
 
 ```bash
@@ -183,6 +192,15 @@ declare no outcome, so a question left there still reaches a person, once (measu
   options are *Go with the recommended answers* and *Answer them myself*. Closing courtesy ("Let me
   know if …?") is not a question. Declaring `needs-human --step decision` yourself is still the
   better road: you name the options and the proof.
+- **A recovery session's question** (steady-console phase 25). A recovery the console opens in a
+  terminal runs without the question tool (`AskUserQuestion` is disallowed); its brief tells it to
+  END ITS TURN on a real question in the same shape — the question on its own line ending in `?`, the
+  choices lettered beneath it, `(Recommended)` after one. At each of its `Stop`s the console reads
+  those closing words from its transcript and raises ONE Decision on the recovery's plan and phase
+  (`source: terminal-question`, journalled `terminal.question-raised`); the same words again raise
+  nothing, and a later turn that asks nothing closes it. The answer is TYPED into that terminal — the
+  option's label and a carriage return — and the item reads Passed; with the terminal ended it is
+  refused and the item closes saying so. The terminal stays a second way to answer.
 - **gstack at its gate.** A last `GSTACK_RESULT: skill=<s> status=gate_pending run=<dir>` line is a
   run stopped at its gate. With an absolute `run=` whose `decisions.jsonl` holds a row `kind:
   "approval", status: "pending"` of the newest `gate_rev`, the first such row is an **Approval**, each
@@ -251,6 +269,17 @@ the usual cause, which the lint names at plan time (**F46** `proof-script-run-br
 proof the check reader would refuse every time (**F45** `proof-unparsable`). Both read the ref the way
 the check does: `shared/proof-words.js` `cmdOfRef`, and its bash twin `scripts/cmd-ref.sh`.
 
+**A proof that reads the run reads it through the console** (#694). A run's record is stored as a
+whole file, `run-<id>.json`, plus a delta log of the saves since the last full write
+(`run-<id>.json.delta`) — so the raw file alone can be minutes behind: a waiver stored on a halted run
+sat in the delta, and a `jq` over the base said "not yet" while the run view showed it. Point a proof
+that asks about the run — its waivers, a phase's status, a note — at the read that folds the record:
+`GET /api/run/<slug>` (`curl -s http://127.0.0.1:<port>/api/run/<slug> | jq -e …`), never the raw
+`run-<id>.json`. The console folds the delta into the whole file before a person's press evaluates a
+probe (*I've done this — check*, *Done — continue* on an errand), so an older proof that names the raw
+file still reads the record whole when a person asks; the fold is logged `run.delta-folded`. The
+watch clock's own periodic read does not fold — a proof on the raw file may land late, never early.
+
 ## The guard
 
 Seven rules, run at the declaration's pre-check and again when the console takes it in:
@@ -282,7 +311,9 @@ bash "$PE_SCRIPTS/phase-outcome.sh" <slug> <N> blocked --needs permission \
 The console raises ONE `permission` item when the declaration cites a wall it recorded for your lane —
 a deny rule or a guard of its own hook, or the CLI's own refusal (a tool outside the allow list, an MCP
 tool this run was not given, the CLI's copy of a deny rule); a refused landing push reads as a
-capability that is off. One that cites nothing recorded is refused (G5, exit 4). The item says "raised
+capability that is off. One that cites nothing recorded is refused (G5, exit 4). An MCP tool the CLI
+refused is cited by its name — `--rule "mcp__<server>"` or `--command "mcp__<server>__<tool>; …"`
+listing the tools — since a call with no input leaves no command to quote. The item says "raised
 because the AI lacks permission to …", with your command, your phase, your `--reason`, the wall and its
 risk tier. The person answers it one of three ways: *Grant*, at a scope — `call` (this one call, spent
 on use), `phase` (until your phase settles, 24 hours at most), `plan`, `repository` or `always`; *Deny*;
@@ -368,7 +399,11 @@ The authority verbs are `grant`, `answer`, `decline`, `attest`, `override`, `pol
 key enrolled, `local` presses what it always could; with one, a press through a door that may not make
 it is a request the owner confirms on the item. Whatever the plan's own manifest already allows is
 carried out through any door but `checker` and `console` — except `override`, `owner-key` and `grant`,
-which no manifest hands to anybody.
+which no manifest hands to anybody. A person's DELEGATION (a grant in `gate-delegations.md`, made in Settings ▸
+Permissions or the person's own terminal) is carried the same way for the delegate it names: a gate's approval or a card's *Allow
+once* / *Deny* that names a live grant reaching it, pressed through `local` or `supervisor` — never your
+`session` door, whatever `by` says — and never a grant, an override or a remembered rule. What it approves is
+recorded as what it is: `Door: delegated:<grant id>`, under the delegate's name.
 
 Your door presses no authority verb in either mode, and the hook enforces it before the CLI does:
 `console-forge` denies a supervised session's call to any route or verb in `AUTHORITY_ROUTES` — through

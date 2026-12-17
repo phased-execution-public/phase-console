@@ -14,8 +14,9 @@
  *          file) is `contained` `by: merge-commit`, `at` the squash;
  *   LPF-3  a branch nothing on the trunk holds stays `ahead`, naming its file;
  *   LPF-4  a fetch that fails proves against the last fetch and says so;
- *   LPF-5  the fetch moves the trunk's remote-tracking ref and nothing else:
- *          no other remote branch, no tag, no FETCH_HEAD.
+ *   LPF-5  the fetch moves the trunk's remote-tracking ref, and the proved
+ *          branch's own (steady-console phase 10, N-9), and nothing else: no
+ *          other remote branch, no tag, no FETCH_HEAD.
  */
 
 import './state-sandbox.ts';
@@ -125,7 +126,7 @@ test('LPF-4: a fetch that fails proves against the last fetch, and says so', asy
   assert.match(proof!.detail ?? '', /the fetch failed .*proved against the last fetch/);
 });
 
-test('LPF-5: the fetch moves origin/<trunk> alone — no other remote branch, no tag, no FETCH_HEAD', async () => {
+test('LPF-5: the fetch moves origin/<trunk> and the proved branch\'s own ref alone — no other remote branch, no tag, no FETCH_HEAD', async () => {
   const { work, other } = estate();
   git(other, 'fetch', '-q', 'origin');
   git(other, 'switch', '-q', '-c', 'feature/elsewhere');
@@ -133,8 +134,16 @@ test('LPF-5: the fetch moves origin/<trunk> alone — no other remote branch, no
   git(other, 'commit', '-q', '-am', 'a branch the proof must not fetch');
   git(other, 'tag', 'v9.9.9');
   git(other, 'push', '-q', 'origin', 'feature/elsewhere', 'v9.9.9');
+  // The run branch moves on the remote: its own remote-tracking ref is the one more the fetch may move (N-9).
+  git(other, 'switch', '-q', '-c', 'pe/demo', 'origin/pe/demo');
+  writeFileSync(join(other, 'ledger.py'), 'one\ntwo\nthree\nfour\n');
+  git(other, 'commit', '-q', '-am', 'the run branch, pushed from elsewhere');
+  git(other, 'push', '-q', 'origin', 'pe/demo');
+  const local = git(work, 'rev-parse', 'refs/heads/pe/demo');
   rmSync(join(work, '.git', 'FETCH_HEAD'), { force: true });
   await landingProofs({ root: work, runBranch: 'pe/demo' });
+  assert.equal(git(work, 'rev-parse', 'refs/remotes/origin/pe/demo'), git(other, 'rev-parse', 'pe/demo'), 'the branch\'s remote-tracking ref moved');
+  assert.equal(git(work, 'rev-parse', 'refs/heads/pe/demo'), local, 'its local branch did not');
   assert.equal(git(work, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin/feature'), '', 'no other remote branch arrived');
   assert.equal(git(work, 'tag', '--list'), '', 'no tag arrived');
   assert.ok(!existsSync(join(work, '.git', 'FETCH_HEAD')), 'no FETCH_HEAD written');

@@ -4,7 +4,8 @@
  * repository.
  */
 
-import { relative } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 
 import { shell } from './shell.ts';
 
@@ -575,6 +576,15 @@ export async function addedBy(root: string, path: string): Promise<string | null
   return out?.trim() || null;
 }
 
+/**
+ * The commit a superproject's `rev` records for its submodule at `path` (steady-console phase 24,
+ * #495) — the base of that mounted repository's share of a phase — or null when `rev` records none.
+ */
+export async function gitlinkAt(root: string, rev: string, path: string): Promise<string | null> {
+  const out = await gitRaw(root, ['rev-parse', '--verify', '--quiet', `${rev}:${path}`], REVIEWED);
+  return out?.trim() || null;
+}
+
 /** `commit`, `blob`, … — what this repository holds under `rev`, or null when it holds nothing. */
 export async function objectType(root: string, rev: string): Promise<string | null> {
   const out = await gitRaw(root, ['cat-file', '-t', rev], REVIEWED);
@@ -630,4 +640,79 @@ export async function pathsAt(root: string, rev: string, dir: string): Promise<s
 /** `rev`'s whole tree as a tar at `file` — a read of the object store that writes only that file. */
 export async function exportTreeTo(root: string, rev: string, file: string): Promise<GitExport> {
   return gitWrite(root, ['archive', '--format=tar', `--output=${file}`, rev], 300_000);
+}
+
+/* ------------------------------------------------------------------ *
+ * What a guarded call would reach (steady-console phase 24, #433 #537)
+ * ------------------------------------------------------------------ */
+
+/**
+ * What `trackedPaths` answers: every TRACKED file the asked paths name — a
+ * file, or every tracked file under a directory or matched by a glob — as an
+ * absolute path, and the repository tops it read; or `unreadable` (Rule 1: a
+ * listing that cannot be read is never an answer, so the guard refuses).
+ */
+export type TrackedListing = { files: readonly string[]; tops: readonly string[] } | 'unreadable';
+
+/** The listing's bounds: one call's clock, the paths it may ask about, and the bytes it may read. */
+export const TRACKED_PATHS_LIMITS = Object.freeze({ timeoutMs: 2_000, paths: 200, bytes: 4 * 1024 * 1024, repositories: 4 });
+
+const GLOB_CHAR = /[*?[]/;
+
+/**
+ * The working tree a path lies in, by the file system alone: the nearest
+ * ancestor holding a `.git` (a directory, or the file a submodule or a
+ * worktree has) — the repository `git ls-files` run there answers for. Null
+ * when no ancestor holds one: no repository tracks anything there.
+ */
+export function repositoryTopOf(path: string): string | null {
+  // A glob names no directory of its own: its fixed prefix does.
+  const segments = path.split(sep);
+  const fixed = segments.findIndex((part) => GLOB_CHAR.test(part));
+  let dir = fixed === -1 ? path : segments.slice(0, fixed).join(sep) || sep;
+  for (;;) {
+    if (existsSync(resolve(dir, '.git'))) return dir;
+    const up = dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+}
+
+/**
+ * The tracked files `paths` name, read from the git index (#433, #537): ONE
+ * bounded `git ls-files -z --recurse-submodules -- <paths>` through the one
+ * git door, from the top of the working tree they lie in — so a directory, a
+ * glob, a parent or a submodule's path is answered by git's own pathspec
+ * matching, which is what `git rm` and `git checkout` act on. Relative paths
+ * are read from `cwd` (the hook's own). A path no repository holds names no
+ * tracked file. Paths in more than one working tree (a session reaching into
+ * a sibling checkout) are asked of each, at most four.
+ *
+ * Bounded — 2 s, 200 paths, 4 MiB — and a call that runs past any bound, exits
+ * non-zero or cannot start answers `unreadable`: a capped listing is not the
+ * whole listing, and the guard refuses on it.
+ */
+export async function trackedPaths(cwd: string, paths: readonly string[]): Promise<TrackedListing> {
+  if (paths.length === 0) return { files: [], tops: [] };
+  if (paths.length > TRACKED_PATHS_LIMITS.paths) return 'unreadable';
+  const byTop = new Map<string, string[]>();
+  for (const path of paths) {
+    const absolute = normalize(isAbsolute(path) ? path : resolve(cwd, path));
+    const top = repositoryTopOf(absolute);
+    if (top === null) continue;
+    const spec = relative(top, absolute) || '.';
+    byTop.set(top, [...(byTop.get(top) ?? []), spec]);
+  }
+  if (byTop.size > TRACKED_PATHS_LIMITS.repositories) return 'unreadable';
+  const files: string[] = [];
+  for (const [top, specs] of byTop) {
+    const run = await shell('git', ['ls-files', '-z', '--recurse-submodules', '--', ...specs], {
+      channel: 'git', intent: 'read', cwd: top, timeout: TRACKED_PATHS_LIMITS.timeoutMs,
+      capture: { keep: TRACKED_PATHS_LIMITS.bytes, mode: 'head' },
+      expectFailure: true,
+    });
+    if (!run.ok || run.timedOut || run.truncatedBytes > 0) return 'unreadable';
+    for (const name of run.stdout.split('\0')) if (name) files.push(resolve(top, name));
+  }
+  return { files, tops: [...byTop.keys()] };
 }

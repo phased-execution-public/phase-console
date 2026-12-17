@@ -43,6 +43,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { GitHubRemote } from './inventory.ts';
+import { countRead } from '../read-meter.ts';
 import { shell } from '../shell.ts';
 import type { ISSUE_CATEGORIES, ISSUE_PLAN_STATES, ISSUE_SEVERITY_WORDS } from '../../shared/issues-model.js';
 
@@ -428,7 +429,9 @@ export function cacheDir(stateDir: string): string {
 
 export function readCache(stateDir: string, nameWithOwner: string): IssueCache | null {
   try {
-    const raw = JSON.parse(readFileSync(join(cacheDir(stateDir), cacheFileName(nameWithOwner)), 'utf8'));
+    const text = readFileSync(join(cacheDir(stateDir), cacheFileName(nameWithOwner)), 'utf8');
+    countRead('issue-cache');
+    const raw = JSON.parse(text);
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.issues)) return null;
     const issues = raw.issues.map(normalizeIssue).filter((i: Issue | null): i is Issue => i !== null);
     // A body survives the round trip; `normalizeIssue` deliberately does not

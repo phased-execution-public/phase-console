@@ -20,7 +20,7 @@ import { execFile, spawn as spawnChild, spawnSync } from 'node:child_process';
 import { instanceForPort, instanceUrl, updateInstance } from '../shared/instances.mjs';
 import {
   INSTANCE, INSTANCE_STATE_DIR, SKILL_DIR, claimInstance, electInstance, flagsRefusal, flagsWarning, parseFlags,
-  probeConsole, resolvePort,
+  primeBootRev, probeConsole, resolvePort,
   staticRoot, staticRootDir, VIEWER_DIR,
 } from './config.ts';
 import { releaseBootMarker, settleBootMarkers, writeBootMarker } from './crash-ledger.ts';
@@ -42,6 +42,10 @@ import { HOOK_TIMEOUT_SECONDS } from './runner/approvals.ts';
 import { agentClassOf } from './api/actor.ts';
 import { count } from './counters.ts';
 import { bind, current, parseTraceparent, withSpan } from './trace.ts';
+
+// First: the commit this process boots (steady-console phase 11, N-42/N-43) —
+// read once, before anything can move the copy under it.
+primeBootRev();
 
 const flags = parseFlags(process.argv.slice(2));
 const portWasNamed = process.argv.includes('--port') || process.argv.includes('-p')
@@ -70,7 +74,7 @@ if (wideBind) process.stderr.write(`\n  phase-console: ${wideBind}\n\n`);
 // as an incoherent access flag is — and it is not sticky: the next start reads
 // the registry, finds itself non-default, and comes up on its own derived port
 // and its own `instances/<id>` directory.
-const election = electInstance();
+const election = electInstance(INSTANCE, { flagPort: flags.port });
 if (election.lost) {
   const winner = election.winner ?? 'another console';
   process.stderr.write(
@@ -195,6 +199,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (requestId) { try { res.setHeader('x-request-id', requestId); } catch { /* already sent */ } }
 
   const path = (req.url ?? '/').split('?')[0];
+  // A hook call is one request (#536): every answer to one — a refusal at the
+  // gate included — closes its socket, so the CLI never writes a later call
+  // onto a socket this server has closed.
+  if (path.startsWith('/hooks/')) { try { res.setHeader('connection', 'close'); } catch { /* already sent */ } }
   const streaming = STREAM_PATHS.has(path);
   const base = {
     method: req.method ?? 'GET',
@@ -256,7 +264,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   // Ahead of the API and the static files alike: a refused caller should not be
   // able to tell which routes exist, and `/events` is as worth guarding as any
-  // of them. A no-op unless --remote is set.
+  // of them. It runs in every mode: without --remote it admits the loopback
+  // names alone, which is what refuses a DNS-rebinding page (DX-001).
   const verdict = classify(req, flags);
   if (!verdict.ok) {
     // A silent refusal on a phone is unfixable, so every one of these is on
@@ -279,7 +288,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
 
   try {
-    if (await handleApi({ service }, req, res, url)) return;
+    if (await handleApi({ service, limitPageReads: true }, req, res, url)) return;
   } catch (error) {
     log.error('api.unhandled', { url: req.url, error });
     if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' });
@@ -386,9 +395,10 @@ npm run build</pre>
  * the one surface that would break silently and late. These come from
  * VALIDATED CONFIG, never from the Host header: `parseFlags` lowercases every
  * `--remote` host and `flagsRefusal` refuses one that fails its hostname
- * regex, so nothing a caller sends can reach this string. The Host header is
- * not validated at all on a local-only console (`classify` answers ok before
- * it is read), which is exactly why it is not used here.
+ * regex, so nothing a caller sends can reach this string. `classify` now holds
+ * the Host to the same names in every mode (DX-001), but it judges the
+ * hostname alone, not the port or the spelling around it — so the header is
+ * still not what this list is built from.
  *
  * Loopback and `--remote` are the whole list because they are the only origins
  * this console can be reached on: `flagsRefusal` refuses to start on a
@@ -500,7 +510,18 @@ function sendNotBuilt(res: import('node:http').ServerResponse, pathname: string)
  * socket forever: the window, plus a minute for the answer to be written.
  */
 server.requestTimeout = (HOOK_TIMEOUT_SECONDS + 60) * 1000;
-server.headersTimeout = 60_000;
+
+/**
+ * A kept-alive socket outlives the client's idea of it (steady-console phase
+ * 9, #536). Node's default `keepAliveTimeout` is 5 s: a client that reuses an
+ * idle socket a moment after this server closed it writes into a reset —
+ * `read ECONNRESET` — and a hook with `onFailure: "block"` refuses the tool
+ * call over it (seven calls in five runs, 0–27 ms each). A hook answer closes
+ * its socket (`Connection: close`, below and in `routes.ts`); every other
+ * client keeps one for 65 s, with `headersTimeout` above it.
+ */
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
 server.on('error', (error: NodeJS.ErrnoException) => {
   if (error.code === 'EADDRINUSE') {

@@ -29,6 +29,11 @@
  * and stay at `debug`. Everything else surfaces at `info` when it fails,
  * because an unexpected git failure is the single most useful thing this log
  * can tell anyone, and it must not need a debug channel turned on in advance.
+ * A DEATH is louder than both (steady-console phase 2, N-53): a command that
+ * ended on a signal, or exited above 128, and was not cut by its ceiling
+ * is written at `warn` with its tail whatever `expectFailure` says — an engine
+ * read that died is not an answer its caller expected, and #509's exit 139s
+ * were in no log because every one of them was a debug line.
  *
  * **Argv literals stay at the call sites.** `never-push.test.ts` reads the
  * server's source *syntactically* — it extracts array literals and refuses any
@@ -85,6 +90,16 @@ export type ShellOptions = {
    * one `du` the console runs at a time).
    */
   ceiling?: 'kill' | 'ladder';
+  /**
+   * What the command reads on its standard input, written once and closed.
+   *
+   * Absent — every caller but one — stdin is `ignore`, as it always was. It is
+   * here for the commands that answer MANY questions in one process when the
+   * questions arrive on stdin (`git merge-tree --stdin`): a hundred merges
+   * asked one process each were two hundred spawns on the console's one
+   * thread (#681), and a spawn is the one cost of a child that thread pays.
+   */
+  input?: string;
 };
 
 /** How long a laddered ceiling's SIGTERM gets before the SIGKILL. */
@@ -199,9 +214,10 @@ function lineTail(run: ShellRun): string {
  * Run a command and write one line about it.
  *
  * The line is `<channel>.command`, at `debug` — except an unexpected failure,
- * which is `info` so it is visible with no channel turned on, and a timeout,
- * which is `warn` because a command that had to be killed is a fault whatever
- * the caller expected of its exit code.
+ * which is `info` so it is visible with no channel turned on, and a timeout or a
+ * death (a signal, an exit above 128), which is `warn` because a command
+ * that had to be killed, or that died, is a fault whatever the caller expected
+ * of its exit code.
  */
 export async function shell(file: string, argv: readonly string[], options: ShellOptions): Promise<ShellRun> {
   const started = Date.now();
@@ -315,14 +331,23 @@ export async function shell(file: string, argv: readonly string[], options: Shel
           ...(options.channel === 'git' ? gitTraceEnv(gitTraceDir()) : {}),
           ...envCarrier(),
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         // Its own process group, so the ceiling can address everything it
-        // started (`-pid`). Nothing reads a terminal here: stdin is ignored.
+        // started (`-pid`). Nothing reads a terminal here: stdin is ignored,
+        // or is the one string `input` names.
         detached: true,
       });
     } catch (error) {
       finish({ ok: false, code: null, signal: null, error: error as Error });
       return;
+    }
+
+    if (options.input !== undefined && child.stdin) {
+      // A command that exits before it has read everything closes the pipe
+      // under the write (EPIPE). Its exit is the answer; the write's error is
+      // not news, and unhandled it would be an uncaught exception.
+      child.stdin.on('error', () => undefined);
+      child.stdin.end(options.input);
     }
 
     child.stdout?.on('data', (chunk: Buffer) => out.push(chunk));
@@ -391,7 +416,13 @@ function record(file: string, argv: readonly string[], options: ShellOptions, ru
     ...(run.truncatedBytes ? { truncatedBytes: run.truncatedBytes } : {}),
   };
 
-  if (run.timedOut) {
+  // Cut by its ceiling, or died on its own: a fault on every channel, with its
+  // tail. A death is a signal, or an exit ABOVE 128 — 128 plus the signal's
+  // number, how a shell reports a child the kernel killed. 128 itself is not
+  // one: it is git's exit for every fatal error, the failure a caller who
+  // declared `expectFailure` was expecting.
+  const died = !run.timedOut && (run.signal !== null || (run.code !== null && run.code > 128));
+  if (run.timedOut || died) {
     write.warn({ ...data, tail: lineTail(run) });
     return;
   }

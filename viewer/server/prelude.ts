@@ -100,6 +100,12 @@ export type PreludeStep = {
   credential?: string;
   /** The watch ref it is `upcoming` until (control-tower phase 121); phase 0 is the plan's own. */
   due?: string;
+  /**
+   * The phases still open at the door that the earliest phase it unblocks
+   * waits on (steady-console phase 23, #486): it is `upcoming` until the board
+   * reads every one done (`dueAfterOf`). Absent when it is due at once.
+   */
+  dueAfter?: number[];
   /*
    * Everything else the bullet says (turn-by-turn phase 2) — carried to the
    * ledger item whole, where the 7.0 door dropped it: why only a person fits
@@ -357,10 +363,10 @@ export function scopedSteps(
  * otherwise.
  */
 export async function doorSteps(
-  listed: readonly { phase: number; step: HumanStepDirective }[],
+  listed: readonly { phase: number; step: HumanStepDirective; dueAfter?: readonly number[] }[],
   probe: ((ref: string) => Promise<{ landed: boolean; read: string }>) | undefined,
 ): Promise<PreludeStep[]> {
-  return Promise.all(listed.map(async ({ phase, step }): Promise<PreludeStep> => {
+  return Promise.all(listed.map(async ({ phase, step, dueAfter }): Promise<PreludeStep> => {
     const base: PreludeStep = {
       phase, kind: step.kind, what: step.what, where: step.where, state: 'unchecked',
       ...(step.open ? { open: isOpenableUrl(step.open) ? { url: step.open.trim() } : { command: step.open.trim() } } : {}),
@@ -369,6 +375,7 @@ export async function doorSteps(
       ...(step.autoOpen ? { autoOpen: step.autoOpen } : {}),
       ...(step.credential ? { credential: step.credential } : {}),
       ...(step.due ? { due: step.due } : {}),
+      ...(dueAfter?.length ? { dueAfter: [...dueAfter] } : {}),
       ...(step.why ? { why: step.why } : {}),
       ...(step.effortMinutes !== undefined ? { effortMin: step.effortMinutes } : {}),
       ...(step.unblocks?.length ? { unblocks: [...step.unblocks] } : {}),
@@ -386,6 +393,28 @@ export async function doorSteps(
       return { ...base, read: `the proof could not run: ${String((error as Error)?.message ?? error).slice(0, 200)}` };
     }
   }));
+}
+
+/**
+ * When a plan bullet that names what it unblocks and no `due:` comes due
+ * (steady-console phase 23, #486): once the earliest phase it unblocks is next
+ * — every phase that one depends on reads done. The answer is those of them
+ * still open at the door; `[]` is "due at once" (it unblocks a phase that waits
+ * on nothing open). Undefined for a bullet with a `due:` (its own start), with
+ * no `unblocks:`, or naming a phase the graph does not have — asked at the door,
+ * as before. Measured: an `operator-act` for phase 7, declared at launch while
+ * phase 3 ran, was reminded and flagged unopened for a day before anybody could
+ * have done it.
+ */
+export function dueAfterOf(
+  step: Pick<HumanStepDirective, 'due' | 'unblocks'>,
+  depsOf: (phase: number) => readonly number[] | undefined,
+  done: readonly number[] = [],
+): number[] | undefined {
+  if (step.due || !step.unblocks?.length) return undefined;
+  const deps = depsOf(Math.min(...step.unblocks));
+  if (!deps) return undefined;
+  return [...new Set(deps)].filter((phase) => !done.includes(phase)).sort((a, b) => a - b);
 }
 
 /**
@@ -407,8 +436,10 @@ export function planStepInput(step: PreludeStep, guideText?: string): Record<str
     ...(step.windowMinutes !== undefined ? { windowMinutes: step.windowMinutes } : {}),
     ...(step.autoOpen ? { auto_open: step.autoOpen } : {}),
     ...(step.credential ? { credential: step.credential } : {}),
-    // Upcoming until its ref lands (control-tower phase 121).
+    // Upcoming until its ref lands (control-tower phase 121), or until the
+    // phase it unblocks is next (steady-console phase 23, #486).
     ...(step.due ? { due_when: step.due } : {}),
+    ...(step.dueAfter?.length ? { due_after: [...step.dueAfter] } : {}),
     ...(step.why ? { why: step.why } : {}),
     ...(step.effortMin !== undefined ? { effort: step.effortMin } : {}),
     ...(step.unblocks?.length ? { unblocks: step.unblocks.map(String) } : {}),

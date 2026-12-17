@@ -60,14 +60,18 @@ import {
   pinHoldReason,
   priorityRank,
   reservationReason,
+  SESSION_CAP_HOLDER,
   type RunPriority,
 } from '../../shared/orchestration-model.js';
-import { scopesIntersect, intersectingTokens, formatScope, claimsDisjoint } from '../../shared/scope.js';
+import { scopesIntersect, intersectingTokens, formatScope, claimsDisjoint, uncoveredTokens } from '../../shared/scope.js';
 import { scheduleState, type SchedulePolicy } from '../../shared/schedule-policy.js';
+import { BRAKE_RELEASE_DROP_PCT, WARN_PCT } from '../../shared/ops-vocab.js';
 import { DEFAULT_MAX_SESSIONS } from '../config.ts';
 import { log } from '../log.ts';
-import { holdBinds } from '../fleet-hold.ts';
-import { heavyJobId, type HeavyJobToken, type SchedulerJobs } from '../load-reading.ts';
+import { holdBinds, holdLapsed } from '../fleet-hold.ts';
+import {
+  heavyJobId, heavyWhy, type HeavyBy, type HeavyJobAcquire, type HeavyJobMarker, type HeavyJobToken, type HeavyJobWaiter, type SchedulerJobs,
+} from '../load-reading.ts';
 import type { Presence } from '../../shared/run-lifecycle.js';
 import type { FenceLiftReason, HolderClass, HolderKind, QueueKind } from '../../shared/run-lifecycle.js';
 import { subKindOfNeed } from '../../shared/decisions-model.js';
@@ -107,7 +111,38 @@ export type ScopeGrant = {
   accountId?: string;
   /** The repository this grant is counted against — see `AdmitRequest.repo`. */
   repo?: string;
+  /**
+   * Is the lane SPENDING its account (steady-console phase 10, #499)? True
+   * from its admission until its session ends — a lane about to spawn is about
+   * to spend — false through the console's own §Verification and a closeout
+   * with no child (`markSpending`), and true again at the next spawn on it.
+   * The usage brake counts spending grants only (`liveOn`): a lane running the
+   * console's own commands spends nothing on any account, and counting it held
+   * a whole console to it for the ninety minutes a verification took.
+   */
+  spending?: boolean;
+  /**
+   * The lane holds its PLACE and not a SEAT (steady-console phase 47, #674,
+   * #677): its session ended and it only waits for, or runs, the console's own
+   * §Verification or baseline. Set by `holdPlace`, cleared by `seat` when a
+   * session spawns on the lane again. Such a lane keeps its scope and its
+   * order; it is not one of the `maxSessions` lanes (`seated`), and its machine
+   * token is given back, so a ready phase of any run boards into the seat.
+   */
+  place?: LanePlace;
   at: number;
+};
+
+/** See `ScopeGrant.place`: since when, and what the lane waits for or runs without a session. */
+export type LanePlace = { since: number; for: 'verification' | 'baseline' };
+
+/** Who keeps a lane for a phase whose held place went red (`Scheduler.keepPlace`). */
+export const PLACE_KEEPER = 'the console';
+
+/** One caller waiting for its held lane's seat (`Scheduler.seat`). */
+type SeatWaiter = {
+  grant: ScopeGrant; since: number;
+  resolve: (waitedMs: number) => void; reject: (error: Error) => void; detach: () => void;
 };
 
 /**
@@ -761,6 +796,19 @@ class MemoryWalls implements AccountWalls {
   }
 }
 
+/** The hold the scheduler reads: this console's marker, the machine's or a restart's, a release gate's with its fields. */
+export type FleetHoldReading = {
+  at: string;
+  by?: string;
+  plans?: readonly string[];
+  scope?: string;
+  kind?: 'gates';
+  owner?: { slug: string; phase: number };
+  until?: string;
+  repo?: string;
+  quiet?: boolean;
+};
+
 export type SchedulerDeps = {
   /**
    * Where the usage walls live. The account registry in the real console — see
@@ -819,6 +867,13 @@ export type SchedulerDeps = {
   heavyPollMs?: number;
   /** This console's id, stamped on its job tokens. */
   instanceId?: string;
+  /**
+   * This console's lanes KEPT `detached-verify` (steady-console phase 21, #477):
+   * a session's own long job runs on while the lane waits for it. Each counts
+   * as one running job — purpose `kept-job` — unless a `session-job` token
+   * names the same run and phase, which then counts it once.
+   */
+  keptJobs?: () => { slug: string; phase: number; runId: string; at: string; command: string }[];
   /** Called whenever the queue or the grant set changed. Drives `run:queue`. */
   onChange?: (snapshot: SchedulerSnapshot) => void;
   /**
@@ -865,7 +920,7 @@ export type SchedulerDeps = {
    * admission reads. Absent: presence alone blocks nothing, the behaviour
    * before this existed.
    */
-  peers?: (entry: { slug: string; phase: number; runId: string; scope: readonly string[] }) => readonly SessionPeerView[];
+  peers?: (entry: { slug: string; phase: number; runId: string; scope: readonly string[]; tree?: string }) => readonly SessionPeerView[];
   /**
    * Presence of the session a lock names (Phase 5). `ended` — the session
    * registry saw its SessionEnd (or its process is gone): the lock is debris
@@ -927,7 +982,14 @@ export type SchedulerDeps = {
    * Absent means nothing is ever frozen, which is the behaviour before this
    * existed and the right answer for a harness not exercising it.
    */
-  fleetHold?: () => { at: string; by?: string; plans?: readonly string[] } | null | undefined;
+  fleetHold?: () => FleetHoldReading | null | undefined;
+  /**
+   * The git common directories of `slug`'s plan's repositories (resolved once per plan revision by the
+   * console), or undefined when unknown. A release gate's hold that has lapsed binds only plans whose
+   * repositories include the gated one; undefined reads as "cannot say", which binds (steady-console
+   * phase 21, #434).
+   */
+  planRepos?: (slug: string) => readonly string[] | undefined;
   /**
    * The MACHINE lane ceiling (zero-touch phase 17, FLT-7): `fleet.json`
    * `maxSessions`, held across every console on this machine through one lane
@@ -980,10 +1042,63 @@ export type UsageBrake = {
   window?: string;
 };
 
+/** Why a brake came off (steady-console phase 10, #565) — `brakeReleaseOf`'s answer, and `reset` for a lapsed clock. */
+export type BrakeReleaseReason = 'below-warn' | 'reset' | 'dropped';
+
+/** Which reading released a brake: a session's `limits` event, the account poller's read, or a person's refresh. */
+export type BrakeReleaseSource = 'session' | 'poller' | 'refresh';
+
+/** One reading of one window of a braked account, in the brake's units. */
+export type BrakeReading = {
+  /** The window read (`five_hour`, `seven_day`, …); absent on a session event that named none. */
+  window?: string;
+  /** Utilization, in PERCENT. */
+  pct?: number | null;
+  /** When the window read resets, epoch ms. */
+  resetsAt?: number | null;
+  /** When it was read, epoch ms — a reading from before the brake engaged says nothing about it. */
+  at?: number;
+};
+
+/** The window an unnamed brake is taken to be — the one `limitBucket` files an unnamed limit under. */
+const UNNAMED_BRAKE_WINDOW = 'five_hour';
+
+/** How much earlier than the brake's own clock a reading's reset must be to read as a new window — clocks disagree. */
+export const BRAKE_RESET_SLACK_MS = 60_000;
+
+/**
+ * The ONE release rule for a usage brake, applied to every reading of its
+ * account — a session's, the poller's and a refresh's (steady-console phase
+ * 10, #565). A reading of another window releases nothing; one of the brake's
+ * own window releases it when it reads:
+ *  - `below-warn` — under `WARN_PCT`, for a brake engaged at or over it (a
+ *    session's `ALERT_PCT` decision). A brake engaged UNDER the line — the
+ *    opt-in forecast hold brakes on a burn rate, at whatever the window read —
+ *    is not released by the line it never crossed: the reading that engaged
+ *    it would release it;
+ *  - `reset` — a reset earlier than the brake's clock (by more than
+ *    `BRAKE_RESET_SLACK_MS`): the window it engaged on is gone;
+ *  - `dropped` — at least `BRAKE_RELEASE_DROP_PCT` points under the reading
+ *    that engaged it.
+ * Null otherwise — and for a reading older than the brake itself (a follower's
+ * adopted share can predate it).
+ */
+export function brakeReleaseOf(brake: UsageBrake, reading: BrakeReading): BrakeReleaseReason | null {
+  if (typeof reading.at === 'number' && Number.isFinite(reading.at) && reading.at < brake.since) return null;
+  const own = brake.window ?? UNNAMED_BRAKE_WINDOW;
+  if (reading.window && reading.window !== own) return null;
+  const pct = typeof reading.pct === 'number' && Number.isFinite(reading.pct) ? reading.pct : null;
+  if (pct !== null && pct < WARN_PCT && brake.pct >= WARN_PCT) return 'below-warn';
+  const resetsAt = typeof reading.resetsAt === 'number' && Number.isFinite(reading.resetsAt) ? reading.resetsAt : null;
+  if (resetsAt !== null && brake.untilMs !== null && resetsAt < brake.untilMs - BRAKE_RESET_SLACK_MS) return 'reset';
+  if (pct !== null && pct <= brake.pct - BRAKE_RELEASE_DROP_PCT) return 'dropped';
+  return null;
+}
+
 /**
  * One heavy verification job asking for a seat (one-pool phase 26, #327): a
- * §Verification or baseline line that runs a suite or a build
- * (`heavyCommand`). It waits for the machine's budget and then RUNS — a job is
+ * §Verification or baseline line that runs a suite or a build (`heavyOf`,
+ * #478). It waits for the machine's budget and then RUNS — a job is
  * scheduled, never skipped.
  */
 export type HeavyJobRequest = {
@@ -992,6 +1107,9 @@ export type HeavyJobRequest = {
   runId: string;
   purpose: string;
   command: string;
+  /** Why the line is heavy (`heavyOf`, #478), and the worst measured run that said so. */
+  heavyBy?: HeavyBy;
+  worstMs?: number;
   /**
    * A phase's verdict waits on it (its finishing §Verification, or a baseline
    * the verdict now awaits): it goes ahead of every job that is not, and the
@@ -1005,11 +1123,19 @@ export type HeavyJobRequest = {
 
 /** Why a heavy job is waiting. */
 export type HeavyJobWait = {
-  reason: 'budget' | 'load';
+  reason: 'budget' | 'load' | 'hold';
   running: number;
   budget: number;
   /** What holds the seats, oldest first — any console's. */
   holders: { instance: string; slug: string; phase: number | null; purpose: string; command: string; at: string }[];
+  /**
+   * Who the machine seats first (#672): the older waiters of any console, in
+   * the machine's line. Absent where no machine store is wired.
+   */
+  ahead?: { instance: string; slug: string; phase: number | null; purpose: string; command: string; since: number; urgent: boolean }[];
+  /** Why the line is heavy (#478) — the request's, carried to the queue's record. */
+  heavyBy?: HeavyBy;
+  worstMs?: number;
   sentence: string;
 };
 
@@ -1021,18 +1147,50 @@ export type HeavyJobGrant = {
   queued: boolean;
   /** It ran with the machine still loaded, its load wait spent (`HEAVY_LOAD_WAIT_MAX_MS`). */
   pastLoad: boolean;
+  /**
+   * How many of its looks found the store's lock held by another console, and
+   * how long those waits lasted together (#687) — each one bounded by
+   * `HEAVY_LOCK_RETRY_MS`, and journalled so a measurement can count them.
+   */
+  lockLooks?: number;
+  lockWaitMs?: number;
   release(): void;
 };
 
 /** The heavy-job queue as the queue page reads it. */
 export type HeavyJobsView = {
   budget: number;
-  running: { instance: string; slug: string; phase: number | null; purpose: string; command: string; at: string; own: boolean }[];
-  waiting: { slug: string; phase: number | null; purpose: string; command: string; since: number; urgent: boolean; reason: 'budget' | 'load' | null }[];
+  /** Why each line is heavy (`heavyBy`, `worstMs`, #478), where its console's build records it. */
+  running: {
+    instance: string; slug: string; phase: number | null; purpose: string; command: string; at: string; own: boolean;
+    /** `at` as epoch ms — both lists carry `since`. */
+    since: number;
+    heavyBy?: HeavyBy; worstMs?: number;
+  }[];
+  /** Every waiter on the machine, oldest first — this console's (`own`) and every other console's markers (#672). */
+  waiting: {
+    instance: string; slug: string; phase: number | null; purpose: string; command: string; since: number; urgent: boolean;
+    reason: 'budget' | 'load' | 'hold' | null; own: boolean; heavyBy?: HeavyBy; worstMs?: number;
+  }[];
 };
 
 /** How often a waiting heavy job looks again for budget — a sibling console's release is heard only this way. */
 export const HEAVY_JOB_POLL_MS = 5_000;
+
+/**
+ * How soon a job whose look found the store's lock busy looks again (#687):
+ * the lock is held for milliseconds, so a second is long enough — and never
+ * the next poll's five, which a busy lock would otherwise cost each time.
+ */
+export const HEAVY_LOCK_RETRY_MS = 1_000;
+
+/** A request's, token's or marker's `heavyBy` and `worstMs` (#478) — only those it carries. */
+function heavyFields(from: { heavyBy?: HeavyBy; worstMs?: number }): { heavyBy?: HeavyBy; worstMs?: number } {
+  return { ...(from.heavyBy ? { heavyBy: from.heavyBy } : {}), ...(from.worstMs ? { worstMs: from.worstMs } : {}) };
+}
+
+/** How often a waiting job's marker is rewritten while nothing about it changed (#672). */
+export const HEAVY_MARKER_REFRESH_MS = 30_000;
 
 /**
  * How long a heavy job waits on the machine's LOAD alone before it runs anyway.
@@ -1043,10 +1201,18 @@ export const HEAVY_JOB_POLL_MS = 5_000;
 export const HEAVY_LOAD_WAIT_MAX_MS = 30 * 60_000;
 
 type HeavyWaiter = HeavyJobRequest & {
+  /** The job's id: its marker in the machine's line and, once seated, its token (#672). */
+  id: string;
   since: number;
-  reason: 'budget' | 'load' | null;
+  reason: 'budget' | 'load' | 'hold' | null;
   told: boolean;
   resolve: (grant: HeavyJobGrant) => void;
+  /** Looks that found the store's lock busy, the busy stretch now open, and the time spent in closed ones (#687). */
+  lockLooks: number;
+  lockSince: number | null;
+  lockWaitMs: number;
+  /** What its marker last said, and when it was written (wall clock) — null before the first write. */
+  marked: { urgent: boolean; loadHeld: boolean; reason: 'budget' | 'load' | 'hold' | null; at: number } | null;
 };
 
 export type SchedulerSnapshot = {
@@ -1066,6 +1232,11 @@ export type SchedulerSnapshot = {
   guard: boolean;
   /** Live lanes on the whole machine and its ceiling, or null when no machine ledger is wired. */
   machine: { live: number; max: number | null } | null;
+  /**
+   * Lanes holding their place without a session (steady-console phase 47,
+   * #677): granted, scoped, not counted in `live` (`ScopeGrant.place`).
+   */
+  held?: number;
   /**
    * How full each repository is, worst-readable-first (by name, so a diff of
    * two scrapes does not churn). Only repositories with a live lane appear:
@@ -1722,6 +1893,12 @@ export function scanOrderOf<T extends ScanEntry>(entries: readonly T[], world: S
 export class Scheduler {
   private deps: SchedulerDeps;
   private grants = new Map<string, ScopeGrant>();
+  /**
+   * Lanes holding their place that asked for a seat again (`seat`), oldest
+   * first — served by `poll` ahead of every queued entry (#677): a phase that
+   * needs a session on work it already holds goes before a phase not started.
+   */
+  private seatWaiters: SeatWaiter[] = [];
   /** The tickets' claims (`AgentGrant`), by ticket — never counted as lanes. */
   private readonly agentGrants = new Map<string, AgentGrant>();
   private queue: Waiting[] = [];
@@ -1775,6 +1952,9 @@ export class Scheduler {
     // here — the idle poll stays the backstop for a deaf watcher.
     try { this.unwatchMachine = deps.machine?.watch?.(() => { if (!this.closed) this.poll(); }) ?? null; }
     catch { this.unwatchMachine = null; }
+    // The machine's line (#672): a marker an earlier process of this console
+    // left behind is no waiter of this one.
+    try { deps.jobs?.forget?.(deps.instanceId ?? 'console'); } catch { /* it lapses by its pid or its age */ }
   }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
@@ -1850,29 +2030,42 @@ export class Scheduler {
    * the console against work that could legitimately start the moment it thaws,
    * and the thaw would then have to unwind reservations nobody asked for.
    */
-  private fleetHolder(slug?: string): Holder | null {
-    return this.fleetHolderOf(this.readFleetHold(), slug);
+  private fleetHolder(slug?: string, phase?: number | null): Holder | null {
+    return this.fleetHolderOf(this.readFleetHold(), slug, phase);
   }
 
   /** The hold as the dep reports it — a throwing dep reads as none, like every other clock here. */
-  private readFleetHold(): { at: string; by?: string; plans?: readonly string[] } | null {
+  private readFleetHold(): FleetHoldReading | null {
     try { return this.deps.fleetHold?.() ?? null; } catch { return null; }
   }
 
   /**
    * The holder a hold puts in front of `slug`'s entry, or null when it does
-   * not bind that plan: a restart waiting for its lanes holds only the plans
-   * whose scope meets theirs (control-tower phase 48, #70), and every other
-   * plan's entries are scanned as if nothing were held.
+   * not bind that plan: a hold that names its plans binds only those, and
+   * every other plan's entries are scanned as if nothing were held. A
+   * restart's hold names none — it binds every plan (steady-console phase 11,
+   * N-8) — and its sentence is quoted as it stands (N-39).
    */
   private fleetHolderOf(
-    hold: { at: string; by?: string; plans?: readonly string[] } | null, slug?: string,
+    hold: FleetHoldReading | null, slug?: string, phase?: number | null,
   ): Holder | null {
-    if (!hold || !holdBinds(hold, slug)) return null;
+    if (!hold || !holdBinds(hold, slug, { phase, start: 'lane', repos: this.reposOf(slug, hold), now: this.now() })) return null;
     return {
       kind: 'reserved', slug: FLEET_HOLDER, phase: null, clock: true,
-      owner: fleetFreezeReason(hold.by), scope: ['all'], overlaps: ['all'],
+      owner: fleetFreezeReason(hold.by, hold.scope, this.gatesOf(hold)), scope: ['all'], overlaps: ['all'],
     };
+  }
+
+  /** The plan's repositories' common directories, asked only of a release gate's hold (the one that reads them). */
+  private reposOf(slug: string | undefined, hold: FleetHoldReading): readonly string[] | undefined {
+    if (hold.kind !== 'gates' || slug == null) return undefined;
+    try { return this.deps.planRepos?.(slug); } catch { return undefined; }
+  }
+
+  /** A release gate's hold in the words `gatesHoldReason` takes, or undefined for every other hold. */
+  private gatesOf(hold: FleetHoldReading): { owner?: { slug: string; phase: number }; until?: string; lapsed: boolean } | undefined {
+    if (hold.kind !== 'gates') return undefined;
+    return { ...(hold.owner ? { owner: hold.owner } : {}), ...(hold.until ? { until: hold.until } : {}), lapsed: holdLapsed(hold, this.now()) };
   }
 
   private scheduleHolder(entry: Pick<Waiting, 'kind'>): Holder | null {
@@ -1957,6 +2150,130 @@ export class Scheduler {
   private maxLive(): number {
     const max = typeof this.deps.max === 'function' ? this.deps.max() : this.deps.max;
     return Math.max(1, max ?? DEFAULT_MAX_SESSIONS);
+  }
+
+  /**
+   * The lanes that count against `maxSessions` (steady-console phase 47,
+   * #674): every grant but one holding its place (`ScopeGrant.place`). A lane
+   * is a session's — live, or boarding into one — and a phase whose session
+   * ended and that only waits for its verification holds no seat.
+   */
+  private seated(): number {
+    let seated = 0;
+    for (const grant of this.grants.values()) if (!grant.place) seated++;
+    return seated;
+  }
+
+  /**
+   * The session ended; keep the lane's PLACE and give back its SEAT
+   * (steady-console phase 47, #674, #677). The grant stays — its scope, its
+   * order, its repository — and stops counting against `maxSessions`; its
+   * machine token is released, so every console's next ready phase may board
+   * into the seat. Before the lane spawns a session again it takes a seat
+   * back (`seat`). True when the place is held now; false for a grant this
+   * scheduler no longer holds or one already holding its place.
+   */
+  holdPlace(grant: ScopeGrant | null | undefined, why: LanePlace['for']): boolean {
+    if (!grant || this.grants.get(grant.id) !== grant || grant.place) return false;
+    grant.place = { since: this.now(), for: why };
+    this.releaseMachine(grant);
+    log.info('scheduler.place-held', { slug: grant.slug, phase: grant.phase, runId: grant.runId, for: why, seated: this.seated(), max: this.maxLive() });
+    this.announce();
+    this.poll();
+    return true;
+  }
+
+  /**
+   * Take a SEAT back for a lane holding its place, before a session spawns on
+   * it (steady-console phase 47, #677). Resolves with the milliseconds it
+   * waited — at once (0) for a lane that holds no place. A waiting lane is
+   * served by `poll` FIRST, ahead of every queued entry: the phase holds work
+   * of its own, and a red verdict resumes its own session before a phase not
+   * yet started takes the seat. Rejects with `AdmissionAborted` when the lane
+   * is released, its run's grants are dropped, the scheduler closes or
+   * `signal` aborts.
+   */
+  seat(grant: ScopeGrant | null | undefined, opts: { signal?: AbortSignal } = {}): Promise<number> {
+    if (!grant?.place) return Promise.resolve(0);
+    if (this.closed || this.grants.get(grant.id) !== grant || opts.signal?.aborted) {
+      return Promise.reject(new AdmissionAborted(grant.slug, grant.phase));
+    }
+    return new Promise<number>((resolve, reject) => {
+      // A second caller for the same lane waits beside the first and is
+      // seated with it: one seat per grant (`serveSeats`).
+      const onAbort = (): void => this.dropSeatWaiter(grant.id, waiter);
+      const waiter = {
+        grant, since: this.now(), resolve, reject,
+        detach: () => opts.signal?.removeEventListener('abort', onAbort),
+      };
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      this.seatWaiters.push(waiter);
+      this.poll();
+    });
+  }
+
+  /**
+   * A lane holding its place went RED (steady-console phase 47, #677): the
+   * phase re-boards for a session of its own, and nothing takes its scope, or
+   * the seat that session needs, between this lane's end and that admission.
+   * Kept as a lane reservation (`reserveLane`, by `PLACE_KEEPER`): the phase's
+   * next entry sorts ahead of the queue (`scanOrderOf`'s `kept`), the scope and
+   * the last free seat are held for it, it is spent when the phase is granted
+   * again, and it is dropped with the run (`releaseRun`). An operator's
+   * reservation for the phase stands as it is. True when one was made.
+   */
+  keepPlace(grant: ScopeGrant | null | undefined): boolean {
+    if (!grant?.place || grant.phase == null || this.grants.get(grant.id) !== grant) return false;
+    if (this.laneReservations.has(`${grant.slug}:${grant.phase}`)) return false;
+    log.info('scheduler.place-kept', { slug: grant.slug, phase: grant.phase, runId: grant.runId, scope: formatScope(grant.scope) });
+    this.reserveLane({
+      slug: grant.slug, runId: grant.runId, phase: grant.phase, scope: grant.scope,
+      by: PLACE_KEEPER, reason: 'its verification went red: its own session goes first',
+    });
+    return true;
+  }
+
+  /** Reject one lane's wait for a seat (`seat`), if it has one. */
+  /** Cut the seat waits of a lane — every one, or only `only` (its caller's signal ended). */
+  private dropSeatWaiter(grantId: string, only?: SeatWaiter): void {
+    const dropped = this.seatWaiters.filter((waiter) => waiter.grant.id === grantId && (!only || waiter === only));
+    if (!dropped.length) return;
+    this.seatWaiters = this.seatWaiters.filter((waiter) => !dropped.includes(waiter));
+    for (const waiter of dropped) {
+      waiter.detach();
+      waiter.reject(new AdmissionAborted(waiter.grant.slug, waiter.grant.phase));
+    }
+  }
+
+  /**
+   * Seat the lanes holding their place that asked for one, oldest first, while
+   * a seat is free on this console and on the machine (`poll`'s first act).
+   * Returns whether any was seated.
+   */
+  private serveSeats(): boolean {
+    let moved = false;
+    while (this.seatWaiters.length && this.seated() < this.maxLive()) {
+      const waiter = this.seatWaiters[0];
+      // A lane released, or one no longer holding a place, is never seated
+      // here: no token is taken for a grant nobody will release.
+      if (this.grants.get(waiter.grant.id) !== waiter.grant || !waiter.grant.place) {
+        this.dropSeatWaiter(waiter.grant.id);
+        moved = true;
+        continue;
+      }
+      if (!this.acquireMachine(waiter.grant)) break;
+      delete waiter.grant.place;
+      const seated = this.seatWaiters.filter((each) => each.grant === waiter.grant);
+      this.seatWaiters = this.seatWaiters.filter((each) => each.grant !== waiter.grant);
+      const waitedMs = this.now() - waiter.since;
+      log.info('scheduler.place-seated', { slug: waiter.grant.slug, phase: waiter.grant.phase, runId: waiter.grant.runId, waitedMs });
+      for (const each of seated) {
+        each.detach();
+        each.resolve(this.now() - each.since);
+      }
+      moved = true;
+    }
+    return moved;
   }
 
   /**
@@ -2138,12 +2455,17 @@ export class Scheduler {
    * A seat for one heavy job: resolves when the machine's budget has room
    * (and, unless `urgent`, the machine is not loaded — or the job has waited
    * `HEAVY_LOAD_WAIT_MAX_MS` on the load alone). First come, first seated,
-   * urgent ahead. A stop resolves it seatless; the caller's own signal check
-   * then skips the command, as it always did.
+   * urgent ahead — and a job that has waited that same bound for a seat is
+   * seated as an urgent one is, so no waiter is passed over for ever (#680).
+   * A stop resolves it seatless; the caller's own signal check then skips the
+   * command, as it always did.
    */
   heavyJob(request: HeavyJobRequest): Promise<HeavyJobGrant> {
     return new Promise((resolve) => {
-      const waiter: HeavyWaiter = { ...request, since: this.now(), reason: null, told: false, resolve };
+      const waiter: HeavyWaiter = {
+        ...request, id: heavyJobId(), since: this.now(), reason: null, told: false, resolve,
+        lockLooks: 0, lockSince: null, lockWaitMs: 0, marked: null,
+      };
       this.heavyWaiting.push(waiter);
       request.signal?.addEventListener('abort', () => this.heavyScan(), { once: true });
       this.heavyScan();
@@ -2152,19 +2474,64 @@ export class Scheduler {
 
   /** Every heavy job running on the machine, this console's included. */
   private heavyRunning(): Omit<HeavyJobToken, 'file'>[] {
+    const tokens = this.heavyTokens();
+    return [...tokens, ...this.heavyKept(tokens)];
+  }
+
+  /** The tokens alone: the machine's, or — with no store — this console's own. */
+  private heavyTokens(): Omit<HeavyJobToken, 'file'>[] {
     if (!this.deps.jobs) return [...this.heavyOwn.values()];
     try { return this.deps.jobs.running(); } catch { return [...this.heavyOwn.values()]; }
   }
 
-  private heavyAcquire(token: Omit<HeavyJobToken, 'pid' | 'at' | 'file'>, budget: number): { ok: boolean; holders: Omit<HeavyJobToken, 'file'>[] } {
+  /**
+   * One `kept-job` row for each of this console's lanes kept `detached-verify`
+   * that no running `session-job` token names (its run and phase): the job a
+   * lane waits on holds a seat whether or not it took one (#477).
+   */
+  private heavyKept(tokens: readonly Omit<HeavyJobToken, 'file'>[]): Omit<HeavyJobToken, 'file'>[] {
+    let kept: ReturnType<NonNullable<SchedulerDeps['keptJobs']>> = [];
+    try { kept = this.deps.keptJobs?.() ?? []; } catch { kept = []; }
+    const instance = this.deps.instanceId ?? 'console';
+    return kept
+      .filter((lane) => !tokens.some((token) => token.purpose === 'session-job' && token.runId === lane.runId && token.phase === lane.phase))
+      .map((lane) => ({
+        id: `kept-${lane.runId}-${lane.phase}`, instance, slug: lane.slug, phase: lane.phase, runId: lane.runId,
+        purpose: 'kept-job', command: lane.command, pid: process.pid, at: lane.at,
+      }));
+  }
+
+  /**
+   * The pids of the heavy seats THIS console holds (steady-console phase 21,
+   * N-11): a seat's token names the process that holds it — the console's own,
+   * or a session job's detached wrapper — and the load guard counts that
+   * process's tree as this console's own load.
+   */
+  seatPids(runIds?: ReadonlySet<string>): number[] {
+    const instance = this.deps.instanceId ?? 'console';
+    const out = new Set<number>();
+    for (const held of this.heavyRunning()) {
+      // A session's own job (`phase-job.sh`, #477) is held as instance `session`: it is this
+      // console's load when the run it names is one of this console's (N-11).
+      const mine = held.instance === instance || (held.purpose === 'session-job' && Boolean(held.runId) && runIds?.has(held.runId!) === true);
+      if (mine && Number.isInteger(held.pid) && held.pid > 1) out.add(held.pid);
+    }
+    return [...out];
+  }
+
+  private heavyAcquire(
+    token: Omit<HeavyJobToken, 'pid' | 'at' | 'file'>, budget: number, waiter: HeavyJobWaiter, now: number,
+  ): Omit<HeavyJobAcquire, 'holders'> & { holders: Omit<HeavyJobToken, 'file'>[] } {
+    // The lanes kept for a job nobody took a seat for count beside the tokens (#477).
+    const also = this.heavyKept(this.heavyTokens());
     if (this.deps.jobs) {
       try {
-        const out = this.deps.jobs.acquire(token, budget);
+        const out = this.deps.jobs.acquire(token, budget, { waiter, now, boundMs: HEAVY_LOAD_WAIT_MAX_MS }, also);
         if (out.ok) this.heavyOwn.set(token.id, { ...token, pid: process.pid, at: new Date(this.now()).toISOString() });
         return out;
       } catch { /* a store that cannot be read admits: the console's own count still holds below */ }
     }
-    const holders = [...this.heavyOwn.values()];
+    const holders = [...this.heavyOwn.values(), ...also];
     if (holders.length >= budget) return { ok: false, holders };
     this.heavyOwn.set(token.id, { ...token, pid: process.pid, at: new Date(this.now()).toISOString() });
     return { ok: true, holders };
@@ -2180,10 +2547,32 @@ export class Scheduler {
   private heavyScan(): void {
     if (this.heavyTimer) { clearTimeout(this.heavyTimer); this.heavyTimer = null; }
     const urgent = (waiter: HeavyWaiter): boolean => (typeof waiter.urgent === 'function' ? waiter.urgent() : Boolean(waiter.urgent));
-    const order = [...this.heavyWaiting].sort((a, b) => Number(urgent(b)) - Number(urgent(a)) || a.since - b.since);
     const reading = this.loadNow();
     const budget = this.heavyBudget();
     const now = this.now();
+    // A job that has waited `HEAVY_LOAD_WAIT_MAX_MS` takes its turn among the
+    // urgent ones, in the order it arrived (#680). A waiter that is not
+    // urgent used never to gain on one that is, however long it waited: a
+    // phase's baseline before boarding queued at 05:39 and every verification
+    // that queued after it — each urgent the moment its session ended — was
+    // seated ahead of it, so the phase could not board and its plan stood
+    // still with no session running. The bound is the one the load guard
+    // already gives such a job.
+    const first = (waiter: HeavyWaiter): boolean => urgent(waiter) || now - waiter.since >= HEAVY_LOAD_WAIT_MAX_MS;
+    const order = [...this.heavyWaiting].sort((a, b) => Number(first(b)) - Number(first(a)) || a.since - b.since);
+    const loadHeldOf = (waiter: HeavyWaiter): boolean => !urgent(waiter) && reading?.holding === true;
+    // Every waiter's marker, current, before anyone is seated (#672): the
+    // machine's line — every console's `acquire` — is read from them. A
+    // waiter a release gate's hold keeps (#434) is marked held too, so the
+    // machine's line never counts it ahead of a waiter the hold spares.
+    const gateOf = new Map<HeavyWaiter, string | null>();
+    for (const waiter of order) {
+      if (this.closed || waiter.signal?.aborted) continue;
+      const gate = this.heavyHold(waiter, now);
+      gateOf.set(waiter, gate);
+      this.heavyMark(waiter, urgent(waiter), gate !== null || (loadHeldOf(waiter) && now - waiter.since < HEAVY_LOAD_WAIT_MAX_MS));
+    }
+    let lockBusy = false;
     for (const waiter of order) {
       const seatless = (): HeavyJobGrant => ({ id: '', waitedMs: now - waiter.since, queued: waiter.told, pastLoad: false, release: () => {} });
       if (this.closed || waiter.signal?.aborted) {
@@ -2191,70 +2580,165 @@ export class Scheduler {
         waiter.resolve(seatless());
         continue;
       }
-      const loadHeld = !urgent(waiter) && reading?.holding === true;
+      // A release gate's hold (#434) keeps every plan's heavy seats but its owner's and — once its quiet
+      // part lapsed — those of plans that do not reach the gated repository. `continue`: a plan the hold
+      // spares behind it may still be seated.
+      const gate = gateOf.has(waiter) ? gateOf.get(waiter)! : this.heavyHold(waiter, now);
+      if (gate) {
+        this.heavyTell(waiter, 'hold', budget, this.heavyRunning(), undefined, gate);
+        continue;
+      }
+      const loadHeld = loadHeldOf(waiter);
       if (loadHeld && now - waiter.since < HEAVY_LOAD_WAIT_MAX_MS) {
         this.heavyTell(waiter, 'load', budget, this.heavyRunning());
         break;
       }
-      const id = heavyJobId();
       const token = {
-        id, instance: this.deps.instanceId ?? 'console', slug: waiter.slug, phase: waiter.phase, runId: waiter.runId,
-        purpose: waiter.purpose, command: waiter.command.slice(0, 400),
+        id: waiter.id, instance: this.deps.instanceId ?? 'console', slug: waiter.slug, phase: waiter.phase, runId: waiter.runId,
+        purpose: waiter.purpose, command: waiter.command.slice(0, 400), ...heavyFields(waiter),
       };
-      const seat = this.heavyAcquire(token, budget);
+      const seat = this.heavyAcquire(token, budget, this.markerOf(waiter, urgent(waiter), false), now);
+      if (seat.locked) {
+        // Another console's `acquire` holds the store's lock (#687): nothing
+        // was read and nobody admitted. Look again within a second — every
+        // such look counted, and the wait journalled on the grant.
+        waiter.lockLooks += 1;
+        waiter.lockSince ??= now;
+        lockBusy = true;
+        break;
+      }
+      if (waiter.lockSince !== null) {
+        waiter.lockWaitMs += Math.max(0, now - waiter.lockSince);
+        waiter.lockSince = null;
+      }
       if (!seat.ok) {
-        this.heavyTell(waiter, 'budget', budget, seat.holders);
+        this.heavyTell(waiter, 'budget', budget, seat.holders, seat.ahead);
         break;
       }
       this.heavyDrop(waiter);
       let released = false;
+      const id = waiter.id;
       waiter.resolve({
         id, waitedMs: now - waiter.since, queued: waiter.told, pastLoad: loadHeld,
+        ...(waiter.lockLooks ? { lockLooks: waiter.lockLooks, lockWaitMs: waiter.lockWaitMs } : {}),
         release: () => { if (released) return; released = true; this.heavyRelease(id); },
       });
     }
     if (this.heavyWaiting.length && !this.closed) {
-      this.heavyTimer = setTimeout(() => this.heavyScan(), this.deps.heavyPollMs ?? HEAVY_JOB_POLL_MS);
+      const poll = this.deps.heavyPollMs ?? HEAVY_JOB_POLL_MS;
+      this.heavyTimer = setTimeout(() => this.heavyScan(), lockBusy ? Math.min(poll, HEAVY_LOCK_RETRY_MS) : poll);
       this.heavyTimer.unref?.();
     }
+  }
+
+  /**
+   * The sentence of the gates hold that binds this heavy waiter, or null: the hold read through
+   * `holdBinds` with the waiter's phase, its start (`heavy`) and its plan's repositories (#434).
+   */
+  private heavyHold(waiter: HeavyWaiter, now: number): string | null {
+    const hold = this.readFleetHold();
+    if (!hold || hold.kind !== 'gates') return null;
+    if (!holdBinds(hold, waiter.slug, { phase: waiter.phase, start: 'heavy', repos: this.reposOf(waiter.slug, hold), now })) return null;
+    return fleetFreezeReason(hold.by, hold.scope, this.gatesOf(hold)) ?? null;
+  }
+
+  /** A waiter as its marker records it (#672). */
+  private markerOf(waiter: HeavyWaiter, urgent: boolean, loadHeld: boolean): HeavyJobWaiter {
+    return {
+      id: waiter.id, instance: this.deps.instanceId ?? 'console', slug: waiter.slug, phase: waiter.phase, runId: waiter.runId,
+      purpose: waiter.purpose, command: waiter.command.slice(0, 400), since: waiter.since, urgent, loadHeld, reason: waiter.reason,
+      ...heavyFields(waiter),
+    };
+  }
+
+  /**
+   * Write a waiter's marker when it is new, when what it says changed, or
+   * when it is due a refresh — so every console's line sees it, urgent and
+   * held as it is now, and never as it was (#672).
+   */
+  private heavyMark(waiter: HeavyWaiter, urgent: boolean, loadHeld: boolean): void {
+    const jobs = this.deps.jobs;
+    if (!jobs?.enqueue) return;
+    const wall = Date.now();
+    const last = waiter.marked;
+    if (last && last.urgent === urgent && last.loadHeld === loadHeld && last.reason === waiter.reason
+      && wall - last.at < HEAVY_MARKER_REFRESH_MS) return;
+    try { jobs.enqueue(this.markerOf(waiter, urgent, loadHeld)); } catch { return; }
+    waiter.marked = { urgent, loadHeld, reason: waiter.reason, at: wall };
   }
 
   private heavyDrop(waiter: HeavyWaiter): void {
     const at = this.heavyWaiting.indexOf(waiter);
     if (at >= 0) this.heavyWaiting.splice(at, 1);
+    // Out of the machine's line: seated (the store already took it out under
+    // its lock — this is the fallback's half), stopped, or closed.
+    if (waiter.marked) {
+      try { this.deps.jobs?.dequeue?.(waiter.id); } catch { /* it lapses with this process */ }
+    }
   }
 
   /** Label a waiting job, and tell its owner once — the `verify.queued` line. */
-  private heavyTell(waiter: HeavyWaiter, reason: 'budget' | 'load', budget: number, holders: readonly Omit<HeavyJobToken, 'file'>[]): void {
+  private heavyTell(
+    waiter: HeavyWaiter, reason: 'budget' | 'load' | 'hold', budget: number, holders: readonly Omit<HeavyJobToken, 'file'>[],
+    ahead?: readonly HeavyJobMarker[], heldBy?: string,
+  ): void {
     waiter.reason = reason;
     if (waiter.told) return;
     waiter.told = true;
     const reading = this.loadNow();
-    const sentence = reason === 'load' && reading
+    const older = ahead?.length ? `${ahead.length} older ${ahead.length === 1 ? 'job waits' : 'jobs wait'} ahead of it on the machine` : '';
+    // Why it needs a seat at all (#478), when the caller said.
+    const why = waiter.heavyBy ? ` (heavy: ${heavyWhy({ by: waiter.heavyBy, ...(waiter.worstMs ? { worstMs: waiter.worstMs } : {}) })})` : '';
+    const said = reason === 'hold' && heldBy
+      ? `${heldBy} — the job runs when the hold lifts`
+      : reason === 'load' && reading
       ? `${loadReason(reading).replace(/; new work boards.*$/, '')} — the job runs when it drops`
-      : `${holders.length} of ${budget} heavy ${budget === 1 ? 'job' : 'jobs'} the machine runs at once ${holders.length === 1 ? 'is' : 'are'} running — it runs when one ends`;
+      : older && holders.length < budget
+        ? `${budget - holders.length} of ${budget} heavy-job ${budget === 1 ? 'seat' : 'seats'} ${budget - holders.length === 1 ? 'is' : 'are'} free, and ${older} — it runs in its turn`
+        : `${holders.length} of ${budget} heavy ${budget === 1 ? 'job' : 'jobs'} the machine runs at once ${holders.length === 1 ? 'is' : 'are'} running — it runs when one ends${older ? `, after the ${older.replace(/ ahead of it on the machine$/, '')} ahead of it` : ''}`;
+    const sentence = `${said}${why}`;
     try {
       waiter.onQueued?.({
-        reason, running: holders.length, budget, sentence,
+        reason, running: holders.length, budget, sentence, ...heavyFields(waiter),
         holders: holders.map((held) => ({
           instance: held.instance, slug: held.slug, phase: held.phase, purpose: held.purpose, command: held.command, at: held.at,
         })),
+        ...(ahead ? {
+          ahead: ahead.map((marker) => ({
+            instance: marker.instance, slug: marker.slug, phase: marker.phase, purpose: marker.purpose, command: marker.command,
+            since: marker.since, urgent: marker.urgent,
+          })),
+        } : {}),
       });
     } catch { /* a listener never stops the queue */ }
   }
 
   private heavyView(): HeavyJobsView {
     const own = new Set(this.heavyOwn.keys());
+    const instance = this.deps.instanceId ?? 'console';
+    const mine = new Set(this.heavyWaiting.map((waiter) => waiter.id));
+    let machine: HeavyJobMarker[] = [];
+    try { machine = this.deps.jobs?.waiting?.() ?? []; } catch { machine = []; }
     return {
       budget: this.heavyBudget(),
       running: this.heavyRunning().map((held) => ({
         instance: held.instance, slug: held.slug, phase: held.phase, purpose: held.purpose, command: held.command, at: held.at,
-        own: own.has(held.id),
+        since: Date.parse(held.at), own: own.has(held.id) || held.purpose === 'kept-job', ...heavyFields(held),
       })),
-      waiting: this.heavyWaiting.map((waiter) => ({
-        slug: waiter.slug, phase: waiter.phase, purpose: waiter.purpose, command: waiter.command, since: waiter.since,
-        urgent: typeof waiter.urgent === 'function' ? waiter.urgent() : Boolean(waiter.urgent), reason: waiter.reason,
-      })),
+      // The machine's whole line (#672): this console's waiters and every
+      // other console's markers, oldest first — the same list on every console.
+      waiting: [
+        ...this.heavyWaiting.map((waiter) => ({
+          instance, slug: waiter.slug, phase: waiter.phase, purpose: waiter.purpose, command: waiter.command, since: waiter.since,
+          urgent: typeof waiter.urgent === 'function' ? waiter.urgent() : Boolean(waiter.urgent), reason: waiter.reason, own: true,
+          ...heavyFields(waiter),
+        })),
+        ...machine.filter((marker) => !mine.has(marker.id)).map((marker) => ({
+          instance: marker.instance, slug: marker.slug, phase: marker.phase, purpose: marker.purpose, command: marker.command,
+          since: marker.since, urgent: marker.urgent, reason: marker.reason ?? (marker.loadHeld ? 'load' as const : null), own: false,
+          ...heavyFields(marker),
+        })),
+      ].sort((a, b) => a.since - b.since),
     };
   }
 
@@ -2281,7 +2765,7 @@ export class Scheduler {
     const others = [...this.laneReservations.values()].filter((kept) => kept !== own && this.armed(kept));
     if (!others.length) return null;
     const onScope = others.find((kept) => scopesIntersect(kept.scope, entry.scope));
-    const slot = onScope ? undefined : this.grants.size + others.length >= this.maxLive() ? others[0] : undefined;
+    const slot = onScope ? undefined : this.seated() + others.length >= this.maxLive() ? others[0] : undefined;
     const kept = onScope ?? slot;
     if (!kept) return null;
     return {
@@ -2470,12 +2954,12 @@ export class Scheduler {
   private skipChain(
     entry: Pick<Waiting, 'slug' | 'runId' | 'phase' | 'scope' | 'kind' | 'control' | 'accountId' | 'resumed'>
       & Partial<Pick<Waiting, 'branchHold' | 'awaiting' | 'repo' | 'repoCap' | 'id'>>,
-    ctx: { fleet: (slug: string) => Holder | null; load: () => Holder | null; lead: Holder | undefined; now: number; first: boolean; repo?: boolean },
+    ctx: { fleet: (slug: string, phase: number | null) => Holder | null; load: () => Holder | null; lead: Holder | undefined; now: number; first: boolean; repo?: boolean },
   ): AdmissionRow[] {
     const rows: AdmissionRow[] = [];
     const scope = entry.scope.length ? entry.scope : ['all'];
     const checks: { key: SkipKey; code: (h: Holder) => string; ask: () => Holder | null | undefined }[] = [
-      { key: 'fleet', code: () => 'hold', ask: () => ctx.fleet(entry.slug) },
+      { key: 'fleet', code: () => 'hold', ask: () => ctx.fleet(entry.slug, entry.phase ?? null) },
       { key: 'schedule', code: () => 'schedule', ask: () => this.scheduleHolder(entry) },
       { key: 'load', code: () => 'load-guard', ask: () => (entry.resumed ? null : ctx.load()) },
       { key: 'run-hold', code: () => 'hold', ask: () => this.holdHolder(entry) },
@@ -2511,7 +2995,7 @@ export class Scheduler {
       ? this.queue.find((entry) => !entry.settled && entry.runId === request.runId && entry.phase !== request.phase && entry.leadHold)?.leadHold
       : undefined;
     const rows = this.skipChain(this.probeOf(request), {
-      fleet: (slug) => this.fleetHolder(slug), load: () => this.loadHolder(), lead, now: this.now(), first: false,
+      fleet: (slug, phase) => this.fleetHolder(slug, phase), load: () => this.loadHolder(), lead, now: this.now(), first: false,
     });
     return [...rows, ...this.laneRows(request)];
   }
@@ -2519,10 +3003,10 @@ export class Scheduler {
   /** The lane cap, the machine's lanes and the scope holders an admission meets — `wouldBlock`'s tail, as rows. */
   private laneRows(request: AdmitRequest): AdmissionRow[] {
     const rows: AdmissionRow[] = [];
-    if (this.grants.size >= this.maxLive()) {
+    if (this.seated() >= this.maxLive()) {
       rows.push({
         key: 'cap', code: 'lane-cap', holder: {
-          kind: 'reserved', slug: 'session cap', phase: null,
+          kind: 'reserved', slug: SESSION_CAP_HOLDER, phase: null,
           owner: `${this.maxLive()} of ${this.maxLive()} lanes`, scope: ['all'], overlaps: ['all'],
         },
       });
@@ -2571,7 +3055,7 @@ export class Scheduler {
       : undefined;
     const [skip] = this.skipChain(
       { slug: request.slug, runId: request.runId, phase: request.phase, scope: request.scope, kind: request.kind, control: request.control, accountId: request.accountId, ...(request.resumed ? { resumed: true as const } : {}), branchHold: request.branchHold, awaiting: request.awaiting },
-      { fleet: (slug) => this.fleetHolder(slug), load: () => this.loadHolder(), lead, now: this.now(), first: true, repo: false },
+      { fleet: (slug, phase) => this.fleetHolder(slug, phase), load: () => this.loadHolder(), lead, now: this.now(), first: true, repo: false },
     );
     if (skip) return [skip.holder];
     // D28: the session cap is NOT a clock, and it no longer short-circuits.
@@ -2621,22 +3105,52 @@ export class Scheduler {
     return true;
   }
 
-  /** Release this account's brake; the released brake, or null when none was engaged. Wakes the queue. */
-  releaseBrake(accountId: string | undefined): UsageBrake | null {
+  /**
+   * Release this account's brake; the released brake, or null when none was
+   * engaged. Wakes the queue. `reason` and `source` say which reading ended it
+   * (`brakeReleaseOf`, steady-console phase 10, #565) — logged, so a release by
+   * the poller is told apart from a session's.
+   */
+  releaseBrake(
+    accountId: string | undefined, opts: { reason?: BrakeReleaseReason; source?: BrakeReleaseSource } = {},
+  ): UsageBrake | null {
     const key = accountId ?? 'default';
     const brake = this.brakes.get(key) ?? null;
     if (!brake) return null;
     this.brakes.delete(key);
-    log.info('scheduler.brake-released', { account: key });
+    log.info('scheduler.brake-released', {
+      account: key, ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.source ? { source: opts.source } : {}),
+    });
     this.announce();
     this.poll();
     return brake;
   }
 
-  /** How many granted lanes said they would spend this account (`ScopeGrant.accountId`). */
+  /**
+   * How many granted lanes are SPENDING this account (`ScopeGrant.accountId`,
+   * `ScopeGrant.spending`) — a lane in the console's own §Verification or a
+   * closeout with no child counts nothing (steady-console phase 10, #499).
+   */
   liveOn(accountId: string | undefined): number {
     const key = accountId ?? 'default';
-    return [...this.grants.values()].filter((grant) => (grant.accountId ?? 'default') === key).length;
+    return [...this.grants.values()]
+      .filter((grant) => (grant.accountId ?? 'default') === key && grant.spending !== false).length;
+  }
+
+  /**
+   * Mark a live grant spending or not (steady-console phase 10, #499): the
+   * runner says `false` as its lane goes into the console's own §Verification
+   * or a closeout with no child, and `true` at every spawn on it. A lane that
+   * stops spending may be what a braked entry waited behind, so the queue is
+   * woken. Nothing for a grant already released, or already so.
+   */
+  markSpending(grant: ScopeGrant | null | undefined, spending: boolean): void {
+    if (!grant) return;
+    const held = this.grants.get(grant.id);
+    if (!held || (held.spending !== false) === spending) return;
+    held.spending = spending;
+    this.announce();
+    if (!spending) this.poll();
   }
 
   /** This account's engaged brake, or null — a brake whose clock has passed is not engaged. */
@@ -2807,13 +3321,37 @@ export class Scheduler {
   release(grant: ScopeGrant | null | undefined): void {
     if (!grant) return;
     if (!this.grants.delete(grant.id)) return;
-    this.releaseMachine(grant);
+    this.dropSeatWaiter(grant.id);
+    // A lane holding its place gave its machine token back already (`holdPlace`).
+    if (!grant.place) this.releaseMachine(grant);
     this.poll();
+  }
+
+  /**
+   * Widen a live grant to cover `scope` (steady-console phase 8, #488). The
+   * lane's session claimed more than it was admitted on, and its runner pushes
+   * what the lane now HOLDS (`RunnerLoop.heldScopeOf`), so every other
+   * admission weighs the widened claim — without a scan reading the lock files
+   * of this console's own lanes, which it skips because their grants speak for
+   * them. Only ever widens: a token the grant already covers is not added and
+   * nothing is taken away, so a grant never narrows mid-lane. The object is the
+   * one the lane holds. Answers the grant, or null when no grant has that id
+   * (it was released).
+   */
+  widenGrant(id: string, scope: readonly string[]): ScopeGrant | null {
+    const grant = this.grants.get(id);
+    if (!grant) return null;
+    const added = uncoveredTokens(scope, grant.scope);
+    if (!added.length) return grant;
+    grant.scope = [...grant.scope, ...added];
+    // A queue entry's holders are named at a scan: re-name them now.
+    this.poll();
+    return grant;
   }
 
 
   /** Take this entry's lane on the machine; true when there is no machine ledger at all. */
-  private acquireMachine(entry: Waiting): boolean {
+  private acquireMachine(entry: Pick<Waiting, 'id' | 'slug' | 'phase' | 'runId'>): boolean {
     const machine = this.deps.machine;
     if (!machine) return true;
     try {
@@ -2847,11 +3385,16 @@ export class Scheduler {
     for (const [id, grant] of [...this.grants]) {
       if (grant.runId !== runId) continue;
       this.grants.delete(id);
-      this.releaseMachine(grant);
+      this.dropSeatWaiter(id);
+      if (!grant.place) this.releaseMachine(grant);
     }
     for (const entry of [...this.queue]) {
       if (entry.runId !== runId) continue;
       this.cancel(entry, false);
+    }
+    // …and the places its red verdicts kept (`keepPlace`): nobody re-boards them.
+    for (const [key, kept] of [...this.laneReservations]) {
+      if (kept.runId === runId && kept.by === PLACE_KEEPER) this.laneReservations.delete(key);
     }
     // Unconditional — this is also the SETTLE LISTENER `startAfter` needs.
     //
@@ -2952,7 +3495,8 @@ export class Scheduler {
       leads.set(entry.runId, holder);
     };
 
-    let changed = false;
+    // A lane holding its place that needs a session again goes first (#677).
+    let changed = this.serveSeats();
     /** Token sets held back by aged entries ahead in the queue. */
     const reserved: Waiting[] = [];
     /** Blocked entries already passed, so an admission can count its bypass. */
@@ -2962,7 +3506,9 @@ export class Scheduler {
       if (entry.settled) continue;
       // The cap is a hard stop, not a skip: nothing further down can start
       // either, and scanning on would only mislabel the rest as scope-blocked.
-      if (this.grants.size >= this.maxLive()) break;
+      // It counts SEATS (#674): a lane holding its place is not a session's,
+      // and one still waiting for its seat back is ahead of every entry.
+      if (this.seated() >= this.maxLive() || this.seatWaiters.length) break;
 
       // A throttled ACCOUNT is a skip, not a stop — the old scalar returned
       // here, which was right when there was one account and would now let a
@@ -2983,7 +3529,7 @@ export class Scheduler {
       // why and never lets it age into `reserving`: it waits on a clock or a
       // decision, and takes nothing from anybody.
       const [skip] = this.skipChain(entry, {
-        fleet: (slug) => this.fleetHolderOf(hold, slug), load: () => load, now, first: true,
+        fleet: (slug, phase) => this.fleetHolderOf(hold, slug, phase), load: () => load, now, first: true,
         lead: !entry.control?.pin ? leads.get(entry.runId) : undefined,
       });
       if (skip) {
@@ -3095,7 +3641,8 @@ export class Scheduler {
    */
   private scanOrder(): Waiting[] {
     const lanes = new Map<string, number>();
-    for (const grant of this.grants.values()) lanes.set(grant.slug, (lanes.get(grant.slug) ?? 0) + 1);
+    // Seats, not places (#674): a run whose lanes only verify holds no session.
+    for (const grant of this.grants.values()) if (!grant.place) lanes.set(grant.slug, (lanes.get(grant.slug) ?? 0) + 1);
     return scanOrderOf(this.queue, { lanes, kept: (entry) => Boolean(this.reservationOf(entry)) });
   }
 
@@ -3159,6 +3706,33 @@ export class Scheduler {
    */
   entryOf(runId: string, phase: number): QueueEntry | undefined {
     return this.queue.find((candidate) => candidate.runId === runId && candidate.phase === phase && !candidate.settled);
+  }
+
+  /**
+   * Label ONE run's waiting entries with what holds them now, and tell each
+   * entry's admission (steady-console phase 45, #670). A scan stops at a full
+   * session cap without labelling the entries below it — right for a scan,
+   * whose labels the next one rewrites — so a run's own word that changes what
+   * holds it would leave its records naming the holder of before until a lane
+   * frees: the hold itself, after the hold was released. The rows are
+   * `admissible()`'s, the queue check's own read. An entry nothing holds any
+   * more is left to the next scan, which grants it. Answers how many it
+   * labelled.
+   */
+  relabel(runId: string): number {
+    let labelled = 0;
+    for (const entry of [...this.queue]) {
+      if (entry.settled || entry.runId !== runId) continue;
+      // The entry as the request it was (its `promotion` is the policy's
+      // answer, which a request asks for instead of carrying).
+      const holders = this.admissible({ ...entry, promotion: undefined }).map((row) => row.holder);
+      if (!holders.length) continue;
+      entry.waitingOn = holders;
+      labelled++;
+      try { entry.onHolders?.(holders, { reserving: entry.reserving }); } catch { /* a listener never stops the relabel */ }
+    }
+    if (labelled) this.announce();
+    return labelled;
   }
 
   /**
@@ -3310,7 +3884,9 @@ export class Scheduler {
       schedule: this.scheduleNow(),
       machine: this.machineSnapshot(),
       capacity: this.capacitySnapshot(),
-      live: this.grants.size,
+      // Sessions, live or boarding (#674, #677) — a lane holding its place is `held`.
+      live: this.seated(),
+      held: this.grants.size - this.seated(),
       queued: this.queue.filter((entry) => !entry.settled).length,
       throttledUntil: throttledAccounts[0]?.until ?? null,
       throttledAccounts,
@@ -3424,7 +4000,8 @@ export class Scheduler {
     this.scheduleTimer = null;
     this.deferTimer = null;
     for (const entry of [...this.queue]) this.cancel(entry, false);
-    for (const grant of this.grants.values()) this.releaseMachine(grant);
+    for (const waiter of [...this.seatWaiters]) this.dropSeatWaiter(waiter.grant.id);
+    for (const grant of this.grants.values()) if (!grant.place) this.releaseMachine(grant);
     this.grants.clear();
     this.unwatchMachine?.();
     this.unwatchMachine = null;
@@ -3584,7 +4161,9 @@ export class Scheduler {
     if (entry.phase != null && this.deps.peers) {
       let peers: readonly SessionPeerView[] = [];
       try {
-        peers = this.deps.peers({ slug: entry.slug, phase: entry.phase, runId: entry.runId, scope: entry.scope });
+        peers = this.deps.peers({
+          slug: entry.slug, phase: entry.phase, runId: entry.runId, scope: entry.scope, ...(entry.tree ? { tree: entry.tree } : {}),
+        });
       } catch { peers = []; }
       for (const peer of peers) {
         if (!scopesIntersect([...peer.scope], entry.scope)) continue;
@@ -3723,6 +4302,8 @@ export class Scheduler {
       ...(entry.tree ? { tree: entry.tree } : {}),
       ...(entry.accountId ? { accountId: entry.accountId } : {}),
       ...(entry.repo ? { repo: entry.repo } : {}),
+      // Admitted is about to spend (#499): the session it boards for.
+      spending: true,
       at: this.now(),
     };
     this.grants.set(grant.id, grant);

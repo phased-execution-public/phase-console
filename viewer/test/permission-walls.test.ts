@@ -23,6 +23,10 @@
  *       own kind — each with the manual path and no grant.
  * PW-8  The classifier's denial is explained with the exact rule a person
  *       could add to their OWN settings — never applied, nothing written.
+ * PW-9  (steady-console phase 9, N-33, #611) A denial only the turn's ledger
+ *       knows is dated by the refused result the session read — on its
+ *       `phase.permission-denied` line (`at`) and on its wall — never by the
+ *       flush that wrote it; the line's own `time` stays the write.
  */
 
 import './state-sandbox.ts';
@@ -33,6 +37,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { SLUG, harness, type Harness } from './turn-harness.ts';
+import { frames, scriptedLane, until } from './scripted-lane.ts';
 
 const {
   WALLS_KEPT, appTurnInput, manualTurnInput, permissionTurnInput, wallOfCliDenial, wallOfHookDenial, withWall,
@@ -312,5 +317,41 @@ test('PW-4: answered on its card, the item is answered too — an Allow is the g
       assert.ok(again);
       assert.notEqual(again, id);
     } finally { h.svc.approvals.disarm(); h.cleanup(); }
+  }
+});
+
+test('PW-9 (N-33, #611): a denial only the result\'s ledger knows carries the time its refused result arrived — on its line and its wall — not the flush', async () => {
+  const lane = await scriptedLane();
+  const { child, sessionId, runner, request } = lane;
+  try {
+    const input = { url: 'https://example.com/spec' };
+    const before = Date.now();
+    child.say(frames.call(sessionId, 'toolu_n33', 'WebFetch', input));
+    // Words the reader does not know as a refusal: only the ledger will say so.
+    child.say(frames.result(sessionId, 'toolu_n33', 'Permission to use WebFetch has been denied.'));
+    await until('the runner never read the refused result', () => lane.read('tool-result').length === 1);
+    const after = Date.now();
+    // The turn goes on; its ledger is read at its end.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    writeFileSync(request.env!.PE_OUTCOME_FILE!, JSON.stringify({
+      version: 1, slug: 'demo', phase: 1, status: 'blocked', needs: 'external', reason: 'the test ends the lane here',
+      watch: [], written_at: new Date().toISOString(), session_id: sessionId,
+    }));
+    child.say(frames.turnEnd(sessionId, { permission_denials: [{ tool_name: 'WebFetch', tool_use_id: 'toolu_n33', tool_input: input }] }));
+    child.end(0);
+    await runner.wait();
+
+    const lines = lane.journal('phase.permission-denied');
+    assert.equal(lines.length, 1, 'one denial, one line');
+    const line = lines[0]!;
+    assert.equal(line.data.source, 'result');
+    const at = Date.parse(String(line.data.at));
+    assert.ok(at >= before && at <= after, `its own time is the refused result's arrival: ${String(line.data.at)}`);
+    assert.ok(Date.parse(line.time) - at >= 100, `earlier than the flush that wrote it (${line.time})`);
+    const wall = (runner.current()!.phases['1']!.walls ?? []).find((kept) => kept.tool === 'WebFetch');
+    assert.equal(wall?.wall, 'allow-list');
+    assert.equal(wall?.at, line.data.at, 'and its wall carries the same time');
+  } finally {
+    lane.close();
   }
 });

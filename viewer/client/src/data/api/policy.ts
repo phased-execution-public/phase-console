@@ -5,7 +5,13 @@
 
 import { request, post, q } from '../http';
 import type { PolicyAdvisoryKind } from '@shared/ops-vocab.js';
-import type { PolicyAdvisoryAck, PolicyEdit, PolicyEditBody, PolicyView } from '@shared/wire/policy.js';
+import type {
+  PolicyAdvisoryAck,
+  PolicyEdit,
+  PolicyEditBody,
+  PolicyEdited,
+  PolicyView,
+} from '@shared/wire/policy.js';
 
 export type {
   PolicyAdvisory,
@@ -26,7 +32,7 @@ export const policyApi = {
   acknowledgePolicyAdvisory: (kind: PolicyAdvisoryKind) =>
     post<PolicyAdvisoryAck>('/api/policy/advisory/acknowledge', { kind }),
   editPolicy: ({ autoApprove, ...edit }: PolicyEdit) =>
-    post<PolicyView>('/api/policy', {
+    post<PolicyEdited>('/api/policy', {
       ...edit,
       // The scalar rides `set` on the wire; a request without it sends no `set`
       // at all, so a rule edit can never accidentally clear the stored value.

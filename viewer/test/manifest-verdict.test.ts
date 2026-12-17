@@ -135,3 +135,17 @@ test('MV-7: the verdict table for this plan\'s own row, before and after (#276)'
     }
   }
 });
+
+/** fleet-zero-2026-12's row, verbatim (steady-console phase 9, N-2): one comma-joined clause under `deny, except …`. */
+const FLEET_ZERO_ROW = 'deny, except what `**May publish:**` names: the exact run-branch push, `gh pr create --draft` in Phase 23, `gh pr ready` and the bare `gh pr merge --squash` in Phases 24–28, the hub `main` push in Phases 24 and 28, `gh pr close` on folded PRs, the D-16 tag annotation in Phase 26, the pe-hub pushes in Phase 29, and `delete-proven.py`\'s deletions in Phase 30';
+
+test('MV-8 (steady-console phase 9, N-2): fleet-zero\'s row — its run branch in every phase, `main` in phases 24 and 28 alone, a force never', () => {
+  // Before: `null` for every command below in every phase — "the row names no branch this plan may push to".
+  const run = 'pe/fleet-zero-2026-12';
+  for (const phase of PHASES.slice(0, 30)) {
+    const at = { phase, runBranch: run };
+    assert.equal(manifestVerdict(`git -C /abs/repo push origin ${run}`, FLEET_ZERO_ROW, at).answer, 'allow', `phase ${phase}`);
+    assert.equal(manifestVerdict('git push origin main', FLEET_ZERO_ROW, at).answer, [24, 28].includes(phase) ? 'allow' : null, `main in phase ${phase}`);
+    assert.equal(manifestVerdict(`git push --force origin ${run}`, FLEET_ZERO_ROW, at).answer, null, `a force in phase ${phase}`);
+  }
+});

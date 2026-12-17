@@ -65,6 +65,7 @@ export type {
   QueueEntry,
   QueueHintedRow,
   QueueHolder,
+  QueueHeavyJobs,
   QueueLane,
   QueueLaneWait,
   QueueLoad,
@@ -221,6 +222,8 @@ export const LADDER_PREF_DEFAULTS = {
   delegateHumanGates: true,
   allowUnverifiedPhases: false,
   ladderExtendOnProgress: false,
+  ciVerdicts: false,
+  ciRouter: '',
   convergeEveryMs: 300_000,
   budgetAutoRaisePct: 25,
   mcpRequireTimeoutMs: 1_800_000,
@@ -249,6 +252,8 @@ export function ladderPrefs(state: ConsoleState | undefined): {
   delegateHumanGates: boolean;
   allowUnverifiedPhases: boolean;
   ladderExtendOnProgress: boolean;
+  ciVerdicts: boolean;
+  ciRouter: string;
   convergeEveryMs: number;
   budgetAutoRaisePct: number;
   mcpRequireTimeoutMs: number;
@@ -277,6 +282,8 @@ export function ladderPrefs(state: ConsoleState | undefined): {
     delegateHumanGates: bool(prefs.delegateHumanGates, d.delegateHumanGates),
     allowUnverifiedPhases: bool(prefs.allowUnverifiedPhases, d.allowUnverifiedPhases),
     ladderExtendOnProgress: bool(prefs.ladderExtendOnProgress, d.ladderExtendOnProgress),
+    ciVerdicts: bool(prefs.ciVerdicts, d.ciVerdicts),
+    ciRouter: typeof prefs.ciRouter === 'string' ? prefs.ciRouter : d.ciRouter,
     convergeEveryMs: num(prefs.convergeEveryMs, d.convergeEveryMs),
     budgetAutoRaisePct: num(prefs.budgetAutoRaisePct, d.budgetAutoRaisePct),
     mcpRequireTimeoutMs: num(prefs.mcpRequireTimeoutMs, d.mcpRequireTimeoutMs),
@@ -297,6 +304,7 @@ const LANE_PATHS: Readonly<Record<string, string>> = Object.freeze({
   reserve: '/api/lane/reserve',
   unreserve: '/api/lane/unreserve',
   yield: '/api/lane/yield',
+  unkeep: '/api/lane/unkeep',
   'isolate-phase': '/api/lane/isolate-phase',
   isolate: '/api/lane/isolate',
 });
@@ -332,14 +340,20 @@ export const stateApi = {
     ),
   /**
    * An operator's word on a LANE (control-tower phase 100, #135 B.8, D.15–16):
-   * `pin` / `unpin`, `reserve` / `unreserve`, `yield` (`to`), `isolate-phase`,
-   * `isolate` — naming `{slug, phase}`, with the `reason` it is written down with.
+   * `pin` / `unpin`, `reserve` / `unreserve`, `yield` (`to`), `unkeep` (a kept
+   * lane let go, steady-console phase 14), `isolate-phase`, `isolate` — naming
+   * `{slug, phase}`, with the `reason` it is written down with.
    */
   laneAct: (verb: string, body: Record<string, unknown>) =>
     post<QueueSnapshot>(LANE_PATHS[verb] ?? `/api/lane/${encodeURIComponent(verb)}`, body),
   /** The scheduling policy (the console's, or `slug`'s) and the load guard's factor (control-tower phase 100). */
-  queuePolicy: (body: { policy?: string | null; slug?: string; loadFactor?: number; reason?: string }) =>
-    post<{ policy: NonNullable<QueueView['policy']>; load: QueueLoad }>('/api/queue/policy', body),
+  queuePolicy: (body: {
+    policy?: string | null;
+    slug?: string;
+    loadFactor?: number;
+    capacityPause?: string;
+    reason?: string;
+  }) => post<{ policy: NonNullable<QueueView['policy']>; load: QueueLoad }>('/api/queue/policy', body),
   /**
    * Move one queued entry to the front of its class.
    *

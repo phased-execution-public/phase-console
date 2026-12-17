@@ -41,7 +41,7 @@ import type { PlanSummaryFull, RunState } from '@/data/api';
 import { useAccounts } from '@/data/accounts';
 import { useConsoleState } from '@/data/console';
 import { useAttentionInbox } from '@/data/inbox';
-import { usePlan, usePlans } from '@/data/plans';
+import { usePlan, usePlans, usePlanVisibility } from '@/data/plans';
 import { useQueue } from '@/data/queue';
 import { useRun, useRunList } from '@/data/runs';
 import { HaltCard } from '@/cards/halt-card';
@@ -49,7 +49,8 @@ import { TurnRowWords } from '@/cards/turn/row-words';
 import { closedTitle } from '@/lib/closure';
 import { useNow } from '@/ui/clock';
 import { etaLabel, money, plural } from '@/lib/format';
-import { KeyValue, Mono, RelativeTime, SectionHeading } from '@/ui';
+import { isLiveStatus } from '@/lib/status-vocab';
+import { Button, KeyValue, Mono, RelativeTime, SectionHeading } from '@/ui';
 import { PhaseStatus, PlanStatus, type WordOf } from '@/ui/status';
 import { ACCOUNT_RECOVERY_PARTS } from '@/screens/settings/account-row';
 import { concerns, kindWord, leftWords, pipelineOf, repoLabel, toRows, type PlanRow } from './model';
@@ -183,6 +184,41 @@ function PlanFacts({ row }: { row: PlanRow }) {
 }
 
 /**
+ * *Hide from this console* — a display choice, never a change to the plan's
+ * files (steady-console phase 7, N-33, #611). Offered on a plan with no live
+ * run; a plan a loop is driving says why it cannot be hidden instead, as the
+ * server (which refuses it 409) would.
+ */
+function HidePlan({ row }: { row: PlanRow }) {
+  const { mutate, isPending } = usePlanVisibility();
+  const live = isLiveStatus(row.run?.record.status);
+  return (
+    <div data-testid="plan-hide" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+      {live ? (
+        <p className="min-w-0 max-w-(--measure) text-meta text-ink-muted">
+          This plan has a run in progress, so it cannot be hidden from this console.
+        </p>
+      ) : (
+        <>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={isPending}
+            onClick={() => mutate({ slug: row.slug, hidden: true })}
+          >
+            Hide from this console
+          </Button>
+          <span className="min-w-0 max-w-(--measure) text-meta text-ink-muted">
+            Leaves it out of the lists and Your turn here; the plan itself is untouched. Plans ▸ N hidden
+            brings it back.
+          </span>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
  * The plan's row as it stands NOW — the summary, every run of it (the newest
  * one whole once read), the inbox and the accounts, folded by `toRows` — and
  * the detail and the queue the reasons read. The row the page handed over
@@ -192,7 +228,9 @@ function useLivePlan(slug: string, held: PlanRow) {
   const now = useNow(true, 30_000);
   const { data: state } = useConsoleState();
   const autopilot = state != null && state.autopilot !== false;
-  const plans = usePlans();
+  // The Plans page's own read (hidden plans included, steady-console phase 7, N-33): one cache
+  // with the page, and a plan inspected from the hidden list still has its summary.
+  const plans = usePlans(true, true);
   const runList = useRunList(autopilot);
   const { data: inbox } = useAttentionInbox();
   const { data: accounts } = useAccounts();
@@ -272,6 +310,8 @@ export function PlanOverview({ slug, held }: { slug: string; held: PlanRow }) {
         </SectionHeading>
         <PlanFacts row={row} />
       </section>
+
+      {row.isPlan && <HidePlan row={row} />}
     </div>
   );
 }

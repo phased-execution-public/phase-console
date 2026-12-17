@@ -97,6 +97,32 @@ describe('the switcher in both editions', () => {
     expect(server.calls).toContain('/api/instances');
   });
 
+  it('navigates to another console under the fleet mount as a path on this origin, never host:port (#712)', async () => {
+    // Tailscale Serve maps only 443 to the supervisor, so `host:port` never
+    // loads from another device — another console's page is `/c/<id>/` here.
+    const original = window.location;
+    const assign = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...original,
+        assign,
+        pathname: '/c/1a2b3c4d-hub/',
+        protocol: original.protocol,
+        hostname: original.hostname,
+      },
+    });
+    try {
+      mount(STATE);
+      const menu = await openMenu();
+      const scratch = await within(menu).findByText('scratch');
+      fireEvent.click(scratch);
+      expect(assign).toHaveBeenCalledWith('/c/5e6f7a8b-scratch/');
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: original });
+    }
+  });
+
   it('offers no Fleet when no supervisor answers', async () => {
     mount({ ...STATE, fleet: { frozen: false, at: null, by: null, reachable: false, hold: null } });
     const menu = await openMenu();

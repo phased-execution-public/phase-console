@@ -31,8 +31,16 @@
  * It cannot: the proxy sets the identity header on everything it forwards, and
  * a loopback Host carrying one is a combination no honest client produces.
  *
- * With `--remote` unset — the default — none of this runs and every request is
- * treated exactly as it was before this file existed.
+ * The Host is held to a list in EVERY mode, `--remote` or not (DX-001, #645 —
+ * the platform audit of 2026-12): the loopback names, plus the `--remote` hosts
+ * when there are any. A loopback bind keeps the network out, not a browser on
+ * this machine. A page whose DNS answer flips to 127.0.0.1 — DNS rebinding — is
+ * same-origin to itself, so it sends its own name as Host, its own origin as
+ * Origin and any custom header it likes; the console header and the
+ * same-origin rule were no wall against it, and the terminal ticket stood
+ * behind them. Its name is the one thing it cannot make loopback. With
+ * `--remote` unset an identity header still changes nothing: no proxy is
+ * trusted, so nobody's word about a login is taken.
  */
 
 import { createHash } from 'node:crypto';
@@ -43,7 +51,18 @@ import type { Flags } from '../config.ts';
 /** The header `tailscale serve` fills with the authenticated caller's login. */
 export const IDENTITY_HEADER = 'tailscale-user-login';
 
-const LOOPBACK = new Set(['', 'localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0']);
+/**
+ * The names a console answers to on this machine, in every mode (DX-001) —
+ * port-stripped, as `hostnameOf` leaves them.
+ */
+const LOCAL_NAMES: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * Those, and the two spellings that only ever meant "no Host" and "the
+ * wildcard": a reading for callers asking where an ADMITTED request came from
+ * (`actor.ts`, the owner door). `classify` admits neither on its own.
+ */
+const LOOPBACK = new Set([...LOCAL_NAMES, '', '0.0.0.0']);
 
 /** Is this (port-stripped) hostname one of the console's own? Shared with `actor.ts`, which derives `origin` from it. */
 export function isLoopbackHost(host: string): boolean {
@@ -76,17 +95,14 @@ export function hostnameOf(header: string | undefined): string {
 
 export function classify(req: IncomingMessage, flags: Flags): Verdict {
   const login = headerValue(req.headers[IDENTITY_HEADER]);
-
-  // Local-only console: unchanged behaviour, including for anyone who runs it
-  // behind their own proxy or on a wider `--host`.
-  if (!flags.remoteHosts.length) return { ok: true, scope: 'local', login: null };
-
+  const remoteHosts = asHostList(flags.remoteHosts);
   const host = hostnameOf(req.headers.host);
-  const loopback = LOOPBACK.has(host);
 
-  if (loopback && !login) return { ok: true, scope: 'local', login: null };
-
-  if (loopback) {
+  if (LOCAL_NAMES.has(host)) {
+    // Local-only, an identity header is nobody's word (no proxy is trusted) and
+    // changes nothing. Behind `--remote` it is the proxy's, and a proxied
+    // request asking for a loopback name is refused.
+    if (!remoteHosts.length || !login) return { ok: true, scope: 'local', login: null };
     return {
       ok: false,
       status: 421,
@@ -96,7 +112,10 @@ export function classify(req: IncomingMessage, flags: Flags): Verdict {
     };
   }
 
-  if (!flags.remoteHosts.includes(host)) {
+  // Every other name — a rebinding page's, a LAN address, the wildcard, none —
+  // unless `--remote` named it (DX-001: with `--remote` unset, the list is the
+  // loopback names alone).
+  if (!remoteHosts.includes(host)) {
     return {
       ok: false,
       status: 421,
@@ -125,6 +144,42 @@ export function classify(req: IncomingMessage, flags: Flags): Verdict {
   }
 
   return { ok: true, scope: 'remote', login };
+}
+
+/**
+ * A list of hostnames, whatever shape arrived: a caller that hands `classify`
+ * a reach of its own (the fleet supervisor's machine profile) must not turn a
+ * missing list into "answer to everything" — nor into a crash.
+ */
+function asHostList(hosts: unknown): readonly string[] {
+  return Array.isArray(hosts) ? hosts.filter((h): h is string => typeof h === 'string') : [];
+}
+
+/**
+ * The Origin rule of every write guard (DX-001): a browser request must come
+ * from a page this server answers for. The Origin's hostname is held to the
+ * same list as the Host — the loopback names and `answered`, the names beyond
+ * loopback the door it arrived through answers to (a console's `--remote`
+ * hosts) — and its host and port must still be the Host it was sent to.
+ *
+ * Never the request's own Host alone: a DNS-rebinding page writes that Host
+ * itself, and its Origin agrees with it. A request with no Origin is not a
+ * browser's cross-site request (every browser sends one on a POST), and passes
+ * to whatever else guards the route — the console header, a capability flag.
+ */
+export function originRefusal(req: IncomingMessage, answered: readonly string[]): string | null {
+  const origin = req.headers.origin;
+  if (!origin) return null;
+  let sent: URL;
+  try {
+    sent = new URL(origin);
+  } catch {
+    return 'Bad origin.';
+  }
+  const name = hostnameOf(sent.host);
+  if (!LOCAL_NAMES.has(name) && !asHostList(answered).includes(name)) return 'Cross-origin write refused.';
+  if (sent.host !== (req.headers.host ?? '')) return 'Cross-origin write refused.';
+  return null;
 }
 
 /**

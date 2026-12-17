@@ -37,7 +37,7 @@ import { RELAY_WINDOW_MS } from '../../shared/relay-model.js';
 import type { PollEpisode } from '../../shared/poll-loop.js';
 import { CONTEXT_CHECKPOINT_FRACTION, tokensLabel, type CostDrift, type ResumePolicy } from './usage.ts';
 import type { CapTable } from './session-record.ts';
-import { landingDirective } from '../watch-refs.ts';
+import { landingDirective, type CheckRunRead } from '../watch-refs.ts';
 import { log } from '../log.ts';
 import { onShutdown, offShutdown } from '../lifecycle.ts';
 import { run as engineRun, readMemoryBlock, readGateStatus, readLint, readText, type Board } from '../engine.ts';
@@ -72,7 +72,7 @@ import {
 import {
   accountRung, chargeRung, errandFor, nextRung, rungKey, rungsFor, DEFAULT_LADDER_CAPS, type LadderCaps, type Rung,
 } from './ladder.ts';
-import type { Actor, AccountChoice, AccountRequirement, ConsoleRef, ResolvedManifest, RungRecord, RunNote, RunVerifyApprovals } from './state.ts';
+import type { Actor, AccountChoice, AccountRequirement, AnsweredStep, ConsoleRef, ResolvedManifest, RungRecord, RunNote, RunVerifyApprovals } from './state.ts';
 import type { PhasePluginSet, SessionLoads } from './loads.ts';
 import type { GraphRefresh } from './graph-refresh.ts';
 import type { DecisionChange } from '../prelude.ts';
@@ -120,6 +120,7 @@ import type {
   GitMode, ModelPolicy, PhaseLifecycle, PhaseLifecycleState, ReviewerPolicy, UltraReviewMode,
 } from '../../shared/run-lifecycle.js';
 import { DEFAULT_MODEL_POLICY, phaseLifecycle } from '../../shared/run-lifecycle.js';
+import type { SessionReaper } from './reap.ts';
 
 
 export type RunnerEvent = (event: string, data: Record<string, unknown>) => void;
@@ -210,6 +211,24 @@ export type McpResolution = {
   strict: boolean;
 };
 
+/**
+ * What a session doing the phase's OWN work loads beyond its prompt
+ * (steady-console phase 10, #575) — `sessionLoads`'s answer, one for the four
+ * spawns that do that work: the attempt (`phase`), a `resume` (a watch landing,
+ * a recover rung, a cap raised), the `closeout` and the `repair`. Every other
+ * mode — `qa`, `landing`, `pr`, `review`, `evaluate` — keeps its own set.
+ * Not `deps.sessionLoads`, which is what EVERY session loads (plugin dirs,
+ * setting sources): this is the phase's own MCP servers and plugin set.
+ */
+export type WorkLoads = {
+  /** The resolution behind it: the boarding's for an attempt, resolved once for every other spawn. */
+  mcp: McpResolution;
+  /** The `require` park's sentence when a server it names is down: nothing is armed, and nothing may spawn. */
+  park: string | null;
+  /** What the spawn request carries: the MCP file (with `--strict-mcp-config`), `--strict-mcp-config` alone for an emptied set, the plugin set. */
+  request: { mcpConfig?: string; strictMcp?: true; pluginSet?: PhasePluginSet };
+};
+
 export type RunnerDeps = {
   scriptsDir: string;
   /**
@@ -237,6 +256,14 @@ export type RunnerDeps = {
   verify?: typeof verifyPhase;
   /** The plan's `**Verification:**` text for a phase, from the service's store. */
   verificationText: (slug: string, phase: number) => Promise<string | undefined> | string | undefined;
+  /**
+   * The phase's `Verify timeout:` as the console's own parser reads the store's
+   * plan (`verifyTimeoutFor`) — asked only when the engine could not answer for
+   * it (steady-console phase 2, #485). Absent: such a read falls back to the
+   * line's history and the default, as it did before.
+   */
+  verifyTimeout?: (slug: string, phase: number) =>
+    Promise<{ minutes: number; source: 'phase' | 'plan' } | undefined> | { minutes: number; source: 'phase' | 'plan' } | undefined;
   /**
    * Will the watch clock RUN a `cmd:` ref the console minted (`watchMintedCmdRefs`,
    * under `--allow-run`)? Absent or false: a watchdog park arms no minted `cmd:`
@@ -294,7 +321,17 @@ export type RunnerDeps = {
    * Absent means never frozen — the right answer for a harness that is not
    * exercising it, and the behaviour before this existed.
    */
-  fleetHold?: () => { at: string; by?: string; scope?: 'machine' | 'restart'; plans?: readonly string[] } | null | undefined;
+  fleetHold?: () => {
+    at: string; by?: string; scope?: 'machine' | 'restart'; plans?: readonly string[];
+    kind?: 'gates'; owner?: { slug: string; phase: number }; until?: string; repo?: string; quiet?: boolean;
+  } | null | undefined;
+  /**
+   * The git common directories of a plan's repositories (the service's
+   * `planRepoDirs`): a release gate's hold past its ceiling, or scope-only,
+   * binds only a plan reaching the gated repository (#434). Absent, a
+   * lapsed gates hold reads as binding — the conservative answer.
+   */
+  planRepos?: (slug: string) => readonly string[] | undefined;
   /**
    * The phase's scope tokens, from the plan's Repos column. What the scheduler
    * admits against, and what the child is told it holds (`PE_SCOPE`).
@@ -631,6 +668,8 @@ export type RunnerDeps = {
   wallReprobeBackoffMs?: readonly number[];
   /** Test seam: the engine-busy back-off, in ms (default `ENGINE_BUSY_BACKOFF_MS`). */
   engineBusyBackoffMs?: readonly number[];
+  /** Test seam: how long a held or unreadable gate waits before it is read again, in ms (default `GATE_REREAD_MS`). */
+  gateRereadMs?: number;
   /**
    * An account's room NOW (the service's `Accounts.roomOf`): the percent its
    * tightest live window has left — 0 under a learned wall or the breaker,
@@ -848,6 +887,24 @@ export type RunnerDeps = {
   /** How often a held baseline command asks the guard again — tests only; default 30 s. */
   baselineLoadPollMs?: number;
   /**
+   * May a §Verification line the plan marks `# ci: <check>` take CI's verdict
+   * at the phase's head (steady-console phase 47, #699)? — the `ciVerdicts`
+   * setting, and the operator's router (`ciRouter`: a read-only command run
+   * per marked line; exit 0 takes CI's verdict, anything else runs the line
+   * here). Absent, or `on: false` — every console's default — each line runs
+   * as before.
+   */
+  ciVerdicts?: () => { on: boolean; router?: string } | null;
+  /** How CI's run of a check is read — tests only; default `readCheckRun` (`gh api`, read-only). */
+  ciCheckRun?: (repo: string, sha: string, check: string) => Promise<CheckRunRead | null>;
+  /** How often a line waiting for its seat reads CI's verdict again — tests only; default 60 s. */
+  ciPollMs?: number;
+  /**
+   * How often a port-bound baseline line waiting behind a live lane of its run
+   * looks again (steady-console phase 20, #428) — tests only; default 5 s.
+   */
+  portWaitPollMs?: number;
+  /**
    * May a `human` gate be briefed to the phase's own session to verify and
    * clear, instead of stopping the run for a person? Absent = no, and that is
    * the right default: the plan author wrote `human`. See
@@ -958,6 +1015,22 @@ export type RunnerDeps = {
    * harnesses: nothing is bound and nothing compared.
    */
   identityOf?: (accountId: string | undefined) => { account: string; key: string; email?: string; org?: string } | undefined;
+  /**
+   * Has the expired or signed-out login a `credential-refused` run stopped on
+   * answered `claude auth status` and a usage read since, on the identity the
+   * run is bound to (#147)? The service's `loginRestoredFor`. `Runner.start`
+   * asks it before refusing an automatic start of a press-only halt
+   * (steady-console phase 5, N-1): the one such halt the clock may lift.
+   * Absent in harnesses: every press-only halt stays a person's.
+   */
+  loginRestored?: (state: RunState) => boolean;
+  /**
+   * The in-pool rule (steady-console phase 5): an account of the run's pool,
+   * OTHER than `now.account`, whose identity — read fresh — is the new one's
+   * person (`sameIdentityOf`). The service answers; null parks the run as
+   * before. Absent in harnesses: every change parks.
+   */
+  poolAnswering?: (state: RunState, now: { account: string; key: string; email?: string; org?: string }) => string | null;
   onAccountSwitchReverted?: (
     state: RunState, detail: { from: string; to: string; choice: AccountChoice; by: string; reason: string },
   ) => void;
@@ -1006,7 +1079,15 @@ export type RunnerDeps = {
    * the sessions in `excluding` (the phase's own). Boarding's peer belt-check
    * reads it in the grant→spawn window. Absent: no peer check.
    */
-  peers?: (slug: string, phase: number, excluding: readonly (string | undefined)[]) => readonly SessionPeerView[];
+  peers?: (slug: string, phase: number, excluding: readonly (string | undefined)[], tree?: string) => readonly SessionPeerView[];
+  /**
+   * This phase's lock file, read live off disk (`store.ts` `readLock`, the read
+   * the scheduler's own `liveLock` makes) — what `heldScopeOf` widens a lane's
+   * grant from when its session claimed more than it was admitted on
+   * (steady-console phase 8, #488 #489). `scope` is absent for a lock that
+   * names none. Absent: a lane holds its grant alone, as it always did.
+   */
+  liveLock?: (slug: string, phase: number) => { owner: string; scope?: readonly string[] } | null | undefined;
   /**
    * Report that a session this runner spawned is alive — and, on a `step`,
    * that it has just finished a turn.
@@ -1114,7 +1195,13 @@ export type RunnerDeps = {
      */
     on?: (slug: string) => boolean | undefined;
     token?: (runId: string) => string | null;
-    deliverBoot?: (slug: string, phase: number, opts: { sessionId?: string }) => string | null;
+    /**
+     * `carried` is the mail text the prompt already holds — the first claim's
+     * block, and what an earlier boarding held on the record — and `late` marks
+     * the boarding's second claim, immediately before its spawn (steady-console
+     * phase 16, #525): the block answers only notes that text does not carry.
+     */
+    deliverBoot?: (slug: string, phase: number, opts: { sessionId?: string; carried?: string; late?: boolean }) => string | null;
     /** The boarding's session started — its next-attempt notes are delivered (control-tower phase 98). */
     confirmBoot?: (slug: string, phase: number, sessionId: string) => void;
   };
@@ -1129,6 +1216,16 @@ export type RunnerDeps = {
   /** Minimum park window override — tests only; defaults to one minute. */
   waitFloorMs?: number;
   now?: () => Date;
+  /**
+   * What the runner asks about a phase's live jobs (steady-console phase 14,
+   * #451 #469 #475): the jobs a session left running (`liveJobsOf`) and which
+   * of a keep's recorded jobs still run (`stillRunning`). The process's one
+   * `sessionReaper` by default; a test hands its own. `endLingering` (phase 15,
+   * #503) ends the session a phase left lingering; absent, the process's own.
+   */
+  reaper?: Pick<SessionReaper, 'liveJobsOf' | 'stillRunning'> & Partial<Pick<SessionReaper, 'endLingering'>>;
+  /** How often a run held only by a keep's live jobs reads them again — tests only; defaults to `REAP_SAMPLE_MS`. */
+  jobCheckMs?: number;
   /**
    * What a lane waiting out an outage asks "is the API back?" (control-tower
    * phase 80, #108) — phase 76's `ConnectivityProbe`. The service passes one
@@ -1829,6 +1926,41 @@ export function messagesBlock(block: string | null | undefined): string {
 }
 
 /**
+ * The mail a boarding's SECOND claim found (steady-console phase 16, #525) —
+ * what arrived between the first claim and the spawn, a baseline's wait
+ * included — as the prompt's new tail. Under the first claim's block when there
+ * was one (the prompt ends with it), as a block of its own when there was not,
+ * and `''` when nothing arrived, so a prompt with no late mail is unchanged.
+ */
+export function lateMessagesBlock(claimed: string, late: string | null | undefined): string {
+  if (!late?.trim()) return '';
+  return claimed.trim() ? `\n---\n\n${late}\n` : messagesBlock(late);
+}
+
+/**
+ * The answers a person gave to this phase's own steps (steady-console phase 22,
+ * #578): on EVERY boarding of the phase — a fresh boot, a resume brief, a
+ * board-at-boundary — beside the pinned notes, so a session that never saw the
+ * answer (booted fresh after a restart, or resumed past the call that asked)
+ * does not ask again. Measured on the hub's `d11854dba028`: phase 3 asked at
+ * 13:35Z, was answered at 14:12Z and again at 15:42Z, and its third attempt
+ * booted fresh with neither answer, found only by reading the run's journal.
+ * `''` when the phase has none, so the prompt is byte-identical without them.
+ */
+export function answeredStepsBlock(answers: readonly AnsweredStep[] | null | undefined): string {
+  if (!answers?.length) return '';
+  const lines = answers.map((answer) => {
+    const chose = answer.label ?? answer.option;
+    const words = answer.note?.trim() ? ` — their words: “${answer.note.trim().slice(0, 1_000)}”` : '';
+    return `- “${answer.title}” (step ${answer.id}) — ${chose ? `they chose ${chose}` : 'answered'}`
+      + ` · ${answer.by}, ${answer.at.slice(0, 16).replace('T', ' ')}Z${words}`;
+  });
+  return '\n\n---\n\nANSWERS A PERSON GAVE THIS PHASE — each to a step one of its sessions raised. '
+    + 'They are the decision: act on them, and do not raise the same question again.\n'
+    + `${lines.join('\n')}\n`;
+}
+
+/**
  * The operator's PINNED notes, as a block of the boarding prompt (control-tower
  * phase 96, #142).
  *
@@ -1965,8 +2097,8 @@ export function unattendedDirective(
     // one for this session and releases it at its closeout, so a watch on it
     // fired on the phase's own teardown. The script now refuses it.
     "  naming the lock phase-lock.sh conflicts reported — never this phase's own, which this session",
-    '  holds and its closeout releases (the script refuses that watch). Then stop; the supervisor',
-    '  queues the retry for when that lock frees.',
+    '  holds and its closeout releases (the script refuses that watch). Then stop; the console parks',
+    '  the phase on that watch and resumes THIS session when that lock frees (--wait-minutes bounds it).',
     '- Need a person (an MCP sign-in, a manual gate, credentials)? Declare it and stop:',
     `      bash ${scriptsDir}/phase-outcome.sh ${slug} ${phase} needs-human --needs <key> --reason "<what and why>"`,
     // One line, not a restatement: the engine's boot prompt that leads this
@@ -2336,6 +2468,12 @@ export type Lane = {
   phase: number;
   pid: number | null;
   /**
+   * The word the phase read when this lane stamped it `running` — where a halt
+   * before any session puts it back (steady-console phase 45, #682). `queued`
+   * and `running` read as `pending`: neither stands once the lane is gone.
+   */
+  boardedFrom?: PhaseStatus;
+  /**
    * The account this lane's live session spends, stamped when it spawned
    * (control-tower phase 92): a switch taken at the lanes' boundary moves the
    * RUN's account while this session finishes on the old one, so a wall it
@@ -2407,6 +2545,12 @@ export type Lane = {
   resources?: { rssMb: number; cpuPct: number; at: number };
   grant: ScopeGrant | null;
   /**
+   * The tokens this lane's own lock added to what it was admitted on, as last
+   * journalled (`phase.lock-scope-widened`, #489) — so a widening is said once,
+   * however many fill passes and keepalives read it again.
+   */
+  heldAdded?: string[];
+  /**
    * When the operator stopped this session where it stood, and when that
    * expires — or, with `escalateAt` absent, that it never does: the STANDING
    * form a fleet freeze writes. Same shape as the persisted `FreezeRef`, on
@@ -2421,6 +2565,22 @@ export type Lane = {
    * carries on — a per-lane stop is aimed at one session, not at the run.
    */
   stopped: { at: string; by: string } | null;
+  /**
+   * This lane's own abort handle (steady-console phase 16, #528). A per-lane
+   * stop fires it, and the work the lane runs WITHOUT its session — the
+   * pre-boot baseline and its `Setup:`, a heavy-job seat a baseline line waits
+   * for, a baseline measuring beside the session — runs under it as well as
+   * under the run's own signal, so a stop ends that work where it stands
+   * rather than after its last line. Absent on a lane built without it.
+   */
+  abort?: AbortController;
+  /**
+   * A person cancelled this lane's verdict pass while it ran (steady-console
+   * phase 18, #476): `stopPhase` wrote what was running and fired `abort`,
+   * which the pass runs under, and the pass reads this when it returns — the
+   * phase parks `verify-cancelled`, nothing ledgered, nothing charged.
+   */
+  cancelVerify?: { at: string; by: string; command: string; pid: number | null; elapsedMs: number; limitMs: number | null };
   /** Set when this lane's freeze was escalated, so exit 143 is not read as a crash. */
   checkpointed: boolean;
   /**
@@ -2445,6 +2605,20 @@ export type Lane = {
    * the lane — the durable half is `record.liveness` / `record.stall`.
    */
   signals: LaneSignals;
+  /**
+   * The OpenTelemetry rejects no denial line has claimed yet, oldest first and
+   * capped (steady-console phase 7, N-39, #617): a reject is a REASON for the
+   * one `phase.permission-denied` line, not a line of its own. Dropped with the
+   * lane, after `settleOtelRejects` writes whatever nothing claimed.
+   */
+  /** …each with the moment it arrived: the line's `at` when nothing claims it (N-33). */
+  otelRejects?: { tool: string; source: string; at?: string }[];
+  /**
+   * Denial lines already written that no OpenTelemetry reject had claimed, per
+   * tool: the export is batched and usually lands AFTER the stream's denial, so
+   * a reject finding one here is that denial's witness and writes nothing.
+   */
+  deniedAhead?: Map<string, number>;
   /**
    * When the tree was last asked about (ms). `git status` and `git log` are
    * two subprocesses per scope directory, and the question they answer — has
@@ -2517,6 +2691,12 @@ export type Lane = {
   localNudgeRefused?: boolean;
   /** `stallAutomaticPark` is off and this episode's park was declined — logged once, not per tick. */
   automaticParkDeclined?: boolean;
+  /**
+   * The wait (its `since`) whose second rung kept the session because its own
+   * work was alive (steady-console phase 15, N-12) — `phase.own-work-kept` is
+   * journalled once per wait, not once per tick. In memory, as the two above.
+   */
+  ownWorkKeptFor?: string;
 };
 
 /** How often the liveness ticker evaluates every live lane. */
@@ -2829,7 +3009,7 @@ export function stopBlock(reason: string): Record<string, unknown> {
  * and the two ways out — fix and finish, or hand off saying what is red.
  */
 export function fastGateRefusal(
-  phase: number, slug: string, red: readonly { command: string; failures: readonly string[] }[],
+  phase: number, slug: string, red: readonly { command: string; failures: readonly string[]; unrecorded?: true }[],
 ): string {
   const lines = red.slice(0, 5).map((line) => {
     const ids = line.failures.slice(0, 8);
@@ -2839,10 +3019,58 @@ export function fastGateRefusal(
   return `Phase ${phase} of ${slug} is ending its work, and the console ran its fast §Verification lines on the `
     + `tree as you leave it: ${red.length} ${red.length === 1 ? 'is' : 'are'} red — ${lines.join('; ')}`
     + `${red.length > lines.length ? ` and ${red.length - lines.length} more` : ''}. `
-    + 'Fix them and finish the closeout, or — if the red is not yours to fix — rewrite the handoff '
-    + '`in-progress` naming what is red and declare it '
-    + `(\`bash ${SCRIPTS_REF}/phase-outcome.sh ${slug} ${phase} partial --reason other\`). `
-    + 'This hold comes once: the console re-runs every line itself at phase-finish.';
+    + 'Fix them and finish the closeout. '
+    // A red the recorded baseline already had never reaches here (#686): what
+    // does is a red of the session's own, or one the baseline has not recorded
+    // yet — and a red that was on the base tree is answered by a ruling, never
+    // by declaring the phase unfinished.
+    + (red.some((line) => line.unrecorded)
+      ? 'Your baseline has not recorded '
+        + `${red.filter((line) => line.unrecorded).length === red.length ? (red.length === 1 ? 'this line' : 'these lines') : 'every one of these lines'} yet: `
+        + 'if this red was already on the base tree, record a `ruling --kind deviation` naming it '
+        + `(\`bash ${SCRIPTS_REF}/phase-outcome.sh ${slug} ${phase} ruling --kind deviation --what "<line> was red on the base tree" --why "<what shows it>"\`) `
+        + 'and declare `complete` again. '
+      : '')
+    + 'This hold comes once: the console re-runs every line itself at phase-finish, against the baseline.';
+}
+
+/**
+ * The one edit that clears a handoff-lint line (steady-console phase 4, #496),
+ * or null for a line this table does not know. The lines are `validate.sh`'s
+ * F10 wording: an invalid status, a missing boot section, a `depends_on` that
+ * disagrees with the plan graph.
+ */
+export function handoffLintFix(line: string, phase: number, slug: string): string | null {
+  if (/invalid\/missing status/.test(line)) {
+    return 'set `status:` in its frontmatter to one of complete, in-progress, blocked or pending';
+  }
+  if (/missing the .*Start next phase.* boot section/.test(line)) {
+    return 'add the `## ▶ Start next phase(s)` section (what '
+      + `\`bash ${SCRIPTS_REF}/next-phase-prompt.sh ${slug} ${phase}\` prints, or the closeout when nothing comes next)`;
+  }
+  const deps = /disagrees with plan graph \[([^\]]*)\]/.exec(line);
+  if (deps) {
+    const want = deps[1]!.trim().split(/\s+/).filter(Boolean).join(', ');
+    return `set \`depends_on: [${want}]\` in its frontmatter`;
+  }
+  return null;
+}
+
+/**
+ * The handoff lint's refusal (steady-console phase 4, #496): a session leaving
+ * a handoff that fails `validate.sh <slug> --phase N` is held once, told each
+ * failing line and the one edit that clears it, and how to read it again.
+ */
+export function handoffLintRefusal(phase: number, slug: string, lines: readonly string[]): string {
+  const shown = lines.slice(0, 5).map((line) => {
+    const fix = handoffLintFix(line, phase, slug);
+    return `${line.replace(/^\s*✗\s*/, '')}${fix ? ` — ${fix}` : ''}`;
+  });
+  const more = lines.length > shown.length ? ` and ${lines.length - shown.length} more` : '';
+  return `Phase ${phase} of ${slug} is leaving a handoff that fails the handoff checks `
+    + `(\`bash ${SCRIPTS_REF}/validate.sh ${slug} --phase ${phase}\`): ${shown.join('; ')}${more}. `
+    + 'Fix the handoff, commit it, and stop again; the line above reads it again. '
+    + 'This hold comes once: the console lints the plan again when the phase finishes.';
 }
 
 /**
@@ -3885,6 +4113,34 @@ export function prBlockText(branch: string, title: string): string {
     + `Record each PR URL in the phase handoff. If pushing or \`gh\` is refused or\n`
     + `unavailable, do not look for another route: write the exact commands you would\n`
     + `have run into the handoff and your final message, and finish the phase normally.`;
+}
+
+/**
+ * The console's own files, and the one git rule every session is told
+ * (steady-console phase 22: N-52, #460). Appended to EVERY boot prompt,
+ * whatever the git mode, where the appended blocks join. Pure: the slug is its
+ * only input.
+ *
+ * The first paragraph is N-52: zarekar.com's sessions read a lock file the
+ * console refreshed, and a Gate press's `gate-status.md`, as "another
+ * session's" work in five handoffs. The console commits each of them itself
+ * now (`phase-lock.sh mirror` / `mirror-file`), so the paragraph names them by
+ * path. The second is #460: a session planted `core.sshCommand` in a run tree
+ * to keep one long push alive, and the console halted the phase for it.
+ */
+export function consoleFilesBlock(slug: string): string {
+  return `The console's own files. The console writes these in the docs root and commits\n`
+    + `each one itself, on the branch the docs root stands on:\n`
+    + `  - docs/handoffs/${slug}/.locks/ — every phase's lock; a modified lock file is\n`
+    + `    the console's lease refresh\n`
+    + `  - docs/handoffs/${slug}/gate-status.md — a Gate press\n`
+    + `  - docs/handoffs/${slug}/landing.md — a landing record\n`
+    + `None of them is another session's work, and none is yours: leave them, and never\n`
+    + `commit, revert, stash or delete them yourself.\n\n`
+    + `Never run a \`git config\` that writes, at any scope — the repository's, your\n`
+    + `user's, or a submodule's own: the console parks a phase whose session planted\n`
+    + `one. To keep one long push alive, prefix that one command instead:\n`
+    + `  GIT_SSH_COMMAND='ssh -o ServerAliveInterval=20 -o ServerAliveCountMax=60' git -C <repo> push origin <branch>`;
 }
 
 /**

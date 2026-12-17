@@ -213,6 +213,11 @@ host_="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf '')"
 # gone has ended even when no SessionEnd ever arrived (a crash, a kill -9).
 pid="${CLAUDE_PID:-${PPID:-0}}"
 case "$pid" in ''|*[!0-9]*) pid=0 ;; esac
+# Its controlling terminal, so a person can tell which of their terminals a
+# session is in (N-25). `??` — a session with none — is not a terminal.
+tty_=""
+[ "$pid" != 0 ] && tty_="$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ')"
+case "$tty_" in tty[A-Za-z0-9]*|pts/[0-9]*|console) ;; *) tty_="" ;; esac
 # Which Claude login the session spends, so a usage decision can count who else
 # is on an account's window (autopilot-token-drain H6): the config dir the CLI
 # reads its credentials from — unset is the CLI's own default, ~/.claude — and a
@@ -220,6 +225,13 @@ case "$pid" in ''|*[!0-9]*) pid=0 ;; esac
 config_dir="${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}"
 auth_env_=0
 [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}" ] && auth_env_=1
+# A session whose tools cannot write (steady-console phase 8, #459): the
+# console's spawn door sets PE_READ_ONLY=1 for one — its own chat, its
+# evaluator — and '' for every other, so the registry lists it and its scope
+# holds nothing. Exactly `1`, and nothing a person's terminal could inherit by
+# accident reads as true: its tools are unknown, so it is never judged read-only.
+read_only_=false
+[ "${PE_READ_ONLY:-}" = 1 ] && read_only_=true
 # How to reach this session's own CLI inbox, so the console can put a peer's
 # message into it (5.1.0). Both variables are already exported when this hook
 # runs — phase 1, arm S-B measured exactly that — and this is the ONLY way the
@@ -259,7 +271,7 @@ fi
 # Built apart: a brace inside `${x:+…}` would close the expansion early.
 resume_json=""
 [ -n "$resume_cost" ] && resume_json="\"resume_cost\":{$resume_cost},"
-body="{\"version\":1,\"session_id\":\"$session_id\",$resume_json\"event\":\"$(_js "$event")\",\"cwd\":\"$(_js "$cwd")\",\"transcript_path\":\"$(_js "$transcript")\",\"source\":\"$(_js "$source_")\",\"reason\":\"$(_js "$reason")\",\"owner\":\"$(_js "${PE_OWNER:-}")\",\"scope\":\"$(_js "${PE_SCOPE:-}")\",\"trace\":\"$(_js "${PE_TRACE_ID:-}")\",\"span\":\"$(_js "${PE_SPAN_ID:-}")\",\"user\":\"$(_js "$user_")\",\"host\":\"$(_js "$host_")\",\"pid\":$pid,\"root\":\"$(_js "$root")\",\"message\":\"$(_js "$message")\",\"notification_type\":\"$(_js "$notification_type")\",\"config_dir\":\"$(_js "$config_dir")\",\"auth_env\":$auth_env_,\"messaging_socket\":\"$(_js "$messaging_socket")\",\"messaging_token\":\"$(_js "$messaging_token")\",\"owner_kind\":\"$(_js "$owner_kind")\",\"owner_how\":\"$(_js "$owner_how")\",\"at\":\"$at\"}"
+body="{\"version\":1,\"session_id\":\"$session_id\",$resume_json\"event\":\"$(_js "$event")\",\"cwd\":\"$(_js "$cwd")\",\"transcript_path\":\"$(_js "$transcript")\",\"source\":\"$(_js "$source_")\",\"reason\":\"$(_js "$reason")\",\"owner\":\"$(_js "${PE_OWNER:-}")\",\"scope\":\"$(_js "${PE_SCOPE:-}")\",\"trace\":\"$(_js "${PE_TRACE_ID:-}")\",\"span\":\"$(_js "${PE_SPAN_ID:-}")\",\"user\":\"$(_js "$user_")\",\"host\":\"$(_js "$host_")\",\"pid\":$pid,\"tty\":\"$(_js "$tty_")\",\"root\":\"$(_js "$root")\",\"message\":\"$(_js "$message")\",\"notification_type\":\"$(_js "$notification_type")\",\"config_dir\":\"$(_js "$config_dir")\",\"auth_env\":$auth_env_,\"read_only\":$read_only_,\"messaging_socket\":\"$(_js "$messaging_socket")\",\"messaging_token\":\"$(_js "$messaging_token")\",\"owner_kind\":\"$(_js "$owner_kind")\",\"owner_how\":\"$(_js "$owner_how")\",\"at\":\"$at\"}"
 
 # ---- deliver: POST to the console, else the inbox ------------------------------
 delivered=0

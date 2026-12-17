@@ -256,8 +256,8 @@
  * @property {SelfUpdateResultView} [result]
  * @property {string} [expectedEnd] - A held restart's drain: when it expects the live lanes to end, and the cap it will not wait past.
  * @property {string} [capAt]
- * @property {number} [lanes] - How many live lanes the drain waits on, and whose plans they are.
- * @property {string[]} [plans]
+ * @property {number} [lanes] - How many live lanes the drain waits on.
+ * @property {string[]} [plans] - Deprecated: never sent since steady-console phase 11 (N-8) — a waiting restart holds every plan. Read by a client older than that server only.
  */
 /**
  * What pressing Restart did. `updating`: the copy updates first, and the

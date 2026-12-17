@@ -26,6 +26,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { vettedBash } from '../server/vetted-bash.ts';
 
 const { WATCH_SCHEMES, WATCH_POLL_MS, nextDueFor, parseWatchRef, probeWatchRef } = await import('../server/watch-refs.ts');
 const {
@@ -90,7 +91,7 @@ test('WU-1 — the bash door holds the same line: a good unit: ref is recorded, 
     const disagree: string[] = [];
     for (const ref of [...GOOD, ...BAD]) {
       rmSync(out, { force: true });
-      const r = spawnSync('bash', [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'demo', '3', 'waiting-external',
+      const r = spawnSync(vettedBash(), [join(SKILL_DIR, 'scripts', 'phase-outcome.sh'), 'demo', '3', 'waiting-external',
         '--reason', 'box job', '--watch', ref], { env, encoding: 'utf8' });
       const accepted = r.status === 0;
       if (accepted !== (parseWatchRef(ref) !== null)) disagree.push(`${ref}: bash ${accepted ? 'accepted' : 'refused'}`);

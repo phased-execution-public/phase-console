@@ -30,6 +30,11 @@
  *         that throws still re-arms the clock.
  *   WS-6  a person's Resume makes every row due now and the post-window
  *         back-off counts from the press (#245).
+ *   WS-7  (steady-console phase 14, #475) past its phase's wait budget, a
+ *         `cmd:` ref whose kept lane still names a live job of its own is not
+ *         refused: it is asked on the slowest step, once more within a minute
+ *         of the job's end, and only then refused; with no such keep it is
+ *         refused at the budget's end, as before.
  */
 
 import './state-sandbox.ts';
@@ -307,5 +312,71 @@ test('WS-6: a person\'s Resume makes every row due now and counts the back-off f
   state.phases['1'].watchState!.refs[0] = { ...row, state: 'refused', nextDueAt: undefined } as never;
   assert.equal(scheduler.reset(state, [1], NOW), 0);
   assert.ok(parseWatchRef(ref));
+  scheduler.close();
+});
+
+test('WS-7 (#475): past the wait budget a kept job\'s cmd: ref is asked on the slowest step, once more at the job\'s end, then refused', async () => {
+  const ref = 'cmd:"test -f /tmp/kept-job/build.rc"';
+  const budgetEnd = NOW + HOUR;
+  const keptRun = (kept: boolean): RunState => {
+    const state = waitingRun('run-k', 'kept', [ref], NOW, NOW + 30 * MIN);
+    const record = state.phases['1'] as unknown as { declared: { budget: { ms: number } }; keepsLane?: unknown };
+    record.declared.budget.ms = HOUR;
+    if (kept) {
+      record.keepsLane = {
+        at: new Date(NOW).toISOString(), reason: 'detached-verify', sessionId: 'sid-k', paths: 0, watch: ref,
+        jobs: [{ pid: 424_242, command: 'make build # the detached build', startedAt: new Date(NOW - MIN).toISOString() }],
+      };
+    }
+    return state;
+  };
+  const watch = (kept: boolean) => {
+    const clock = new FakeClock();
+    const store = disk([keptRun(kept)]);
+    const asked: number[] = [];
+    const scheduler = new WatchScheduler({
+      clock, runs: store.runs, save: store.save, cmdRefsEnabled: () => true,
+      probe: async (t: { ref: string }): Promise<WatchState> => { asked.push(clock.now()); return { ref: t.ref, state: 'pending', detail: 'exit 1' }; },
+      onLanded: () => 'done',
+    });
+    scheduler.open();
+    const row = () => store.read('kept').phases['1']!.watchState?.refs.find((r) => r.ref === ref);
+    return { clock, store, asked, scheduler, row };
+  };
+
+  // No keep: the budget's end refuses it, as before.
+  {
+    const { clock, asked, scheduler, row } = watch(false);
+    await clock.advance(8 * HOUR);
+    assert.equal(row()?.state, 'refused', `refused at the budget's end: ${JSON.stringify(row())}`);
+    assert.match(String(row()?.detail), /wait budget ended/);
+    assert.deepEqual(asked.filter((t) => t >= budgetEnd), [], 'never run past the budget');
+    scheduler.close();
+  }
+
+  // A keep on a live job: asked past the end, on the slowest step.
+  const { clock, store, asked, scheduler, row } = watch(true);
+  // Its first ask past the end comes on the step it was on (the back-off since the window passed).
+  for (let i = 0; i < 48 && !asked.some((t) => t >= budgetEnd); i += 1) await clock.advance(10 * MIN);
+  const past = asked.filter((t) => t >= budgetEnd);
+  assert.equal(past.length, 1, `asked once past the budget's end: ${past.map((t) => (t - NOW) / MIN)}`);
+  assert.equal(row()?.state, 'pending', `not refused while the job runs: ${JSON.stringify(row())}`);
+  const slowest = WATCH_CMD_BACKOFF_MS[WATCH_CMD_BACKOFF_MS.length - 1]!;
+  assert.equal(row()?.nextDueAt, past[0]! + slowest, 'its next ask is the slowest step away');
+  await clock.advance(2 * HOUR);
+  assert.equal(asked.filter((t) => t >= budgetEnd).length, 1, 'nothing more inside the slowest step');
+
+  // The job ends: the runner drops it from the keep, and the ref is asked once more, within a minute.
+  const ended = clock.now();
+  const state = store.read('kept');
+  delete (state.phases['1'] as unknown as { keepsLane?: { jobs?: unknown } }).keepsLane!.jobs;
+  store.save('kept', state);
+  await clock.advance(2 * MIN);
+  const last = asked.filter((t) => t >= ended);
+  assert.equal(last.length, 1, `asked once more at the job's end: ${last.map((t) => (t - ended) / 1000)}`);
+  assert.ok(last[0]! - ended <= WATCH_CEILING_MS, 'within the ceiling of its end');
+  await clock.advance(7 * HOUR);
+  assert.equal(row()?.state, 'refused', `then refused when next due, as any ref past its budget: ${JSON.stringify(row())}`);
+  assert.equal(asked.filter((t) => t >= ended).length, 1, 'and never run again');
   scheduler.close();
 });

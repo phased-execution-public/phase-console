@@ -30,7 +30,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import { usePrefsSchema, type PrefSchemaRow, type PrefsSchemaAnswer } from '@/data/console';
 import { cn } from '@/lib/cn';
 import { useInspected } from '@/shell/panel/inspector-host';
-import { repoHref, settingsHref } from '@/shell/routes';
+import { plansHref, repoHref, settingsHref } from '@/shell/routes';
 import { Banner, Button, Empty, Mono, Skeleton, useEverything } from '@/ui';
 import { Disclosure } from '@/ui/disclosure';
 import { NativeSelect } from '@/ui/native-select';
@@ -169,9 +169,11 @@ const EDITED_IN: Readonly<Record<string, { href: string; where: string }>> = {
   schedulingPolicy: { href: settingsHref('automation'), where: 'Automation' },
   schedulingPolicies: { href: settingsHref('automation'), where: 'Automation' },
   loadGuardFactor: { href: settingsHref('automation'), where: 'Automation' },
+  capacityPause: { href: settingsHref('automation'), where: 'Automation' },
   recentRoots: { href: settingsHref('essentials'), where: 'Essentials' },
   lastRoot: { href: settingsHref('essentials'), where: 'Essentials' },
   issueRepos: { href: repoHref('issues'), where: 'Repo, on the Issues desk' },
+  hiddenPlans: { href: plansHref(), where: 'Plans, under “N hidden”' },
 };
 
 /**

@@ -119,6 +119,14 @@ export async function ensurePluginTree(input: {
   keep?: number;
 }): Promise<PluginTreeResult | null> {
   const { root, stateDir } = input;
+  // A console under test builds no tree (steady-console phase 33, #550): the
+  // builder is the late writer that recreated a sandbox its test had already
+  // removed. `test/spawn-console.ts` sets the flag on every sandbox; a real
+  // console never reads it. `plugin-tree.test.ts` calls this function itself.
+  if (process.env.PHASE_CONSOLE_PLUGIN_TREE === '0') {
+    log.debug('plugin.tree-skipped', { root });
+    return null;
+  }
   try {
     const rev = input.rev !== undefined ? input.rev : await consoleRevision(root);
     const key = keyFor(rev, root);

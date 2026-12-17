@@ -88,6 +88,8 @@ let runs: unknown[] = [];
 let inbox: unknown[] = [];
 let state: Record<string, unknown> = {};
 let sent: string[] = [];
+/** Each POST the page made: its path and its body. */
+let posted: { path: string; body: unknown }[] = [];
 /** A plan's detail by slug — what the drawer reads once it opens. */
 let details: Record<string, unknown> = {};
 
@@ -104,6 +106,7 @@ const answerFor = (url: string): unknown => {
 
 beforeEach(() => {
   sent = [];
+  posted = [];
   localStorage.clear();
   // The shipped defaults, so every case opens on what an operator opens on.
   setPrefs({
@@ -129,9 +132,10 @@ beforeEach(() => {
   };
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: string) => {
+    vi.fn(async (input: string, init?: RequestInit) => {
       const path = String(input);
       sent.push(path);
+      if (init?.method === 'POST') posted.push({ path, body: JSON.parse(String(init.body ?? '{}')) });
       return new Response(JSON.stringify(answerFor(path)), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -874,5 +878,70 @@ describe('the table carries the plan’s live facts, and scrolls rather than fol
         /10 more columns/,
       );
     });
+  });
+});
+
+describe('a stale plan can be hidden from this console (steady-console phase 7, N-33)', () => {
+  beforeEach(() => {
+    plans = [
+      plan({ slug: 'kept', title: 'Kept plan' }),
+      plan({ slug: 'stale', title: 'Stale plan', hidden: true } as Partial<PlanSummaryFull>),
+    ];
+  });
+
+  it('asks for the hidden ones too, draws none of them as a row, and says how many are hidden', async () => {
+    mount();
+    await waitFor(() => expect(listedSlugs()).toEqual(['kept']));
+    expect(sent).toContain('/api/plans?hidden=1');
+    expect(screen.getByTestId('plans-hidden')).toHaveTextContent('1 hidden');
+    expect(screen.queryByTestId('plans-hidden-list')).toBeNull();
+  });
+
+  it('lists them with Unhide, and Unhide shows the plan again', async () => {
+    mount();
+    fireEvent.click(await screen.findByTestId('plans-hidden'));
+    const list = await screen.findByTestId('plans-hidden-list');
+    expect(within(list).getByText('Stale plan')).toBeInTheDocument();
+    fireEvent.click(within(list).getByRole('button', { name: 'Unhide Stale plan' }));
+    await waitFor(() =>
+      expect(posted).toContainEqual({ path: '/api/plans/stale/visibility', body: { hidden: false } }),
+    );
+  });
+
+  it('says nothing about hiding when no plan is hidden', async () => {
+    plans = [plan({ slug: 'kept', title: 'Kept plan' })];
+    mount();
+    await waitFor(() => expect(listedSlugs()).toEqual(['kept']));
+    expect(screen.queryByTestId('plans-hidden')).toBeNull();
+  });
+
+  it('offers Hide from this console in the plan’s panel, and says why it cannot on a plan with a live run', async () => {
+    plans = [
+      plan({ slug: 'idle', title: 'Idle plan' }),
+      plan({ slug: 'runs', title: 'Runs now', inProgress: [2], ready: [] }),
+    ];
+    runs = [
+      slimRun({
+        id: 'r-runs',
+        slug: 'runs',
+        activePhase: 2,
+        children: { '2': { pid: 1, phase: 2, startedAt: new Date(NOW - 1_200_000).toISOString() } },
+        phases: { '1': 'done', '2': 'running' },
+      }),
+    ];
+    mount('#/plans', { panel: true });
+    await waitFor(() => expect(listedSlugs()).toContain('idle'));
+    fireEvent.click(statusButton('idle'));
+    const hide = await within(panel()).findByRole('button', { name: 'Hide from this console' });
+    fireEvent.click(hide);
+    await waitFor(() =>
+      expect(posted).toContainEqual({ path: '/api/plans/idle/visibility', body: { hidden: true } }),
+    );
+
+    fireEvent.click(statusButton('runs'));
+    await waitFor(() =>
+      expect(within(panel()).getByTestId('plan-hide')).toHaveTextContent('cannot be hidden'),
+    );
+    expect(within(panel()).queryByRole('button', { name: 'Hide from this console' })).toBeNull();
   });
 });

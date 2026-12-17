@@ -468,6 +468,35 @@ export const HUMAN_STEP_SNOOZE_DEFAULT_MS = 60 * 60_000;
 export const HUMAN_STEP_SNOOZE_MAX_MS = 24 * 60 * 60_000;
 
 /**
+ * The schemes a HOLD may wait on (steady-console phase 25, N-27) — a clock, a
+ * phase, a lock, a verification, a pull request or a CI run. Never `cmd:` or
+ * `unit:`: a hold comes in a request's body, and the console never runs a
+ * command, or reaches a host, that a request named.
+ */
+export const HOLD_REF_SCHEMES = Object.freeze(
+  /** @type {const} */ (['date', 'until', 'phase', 'lock', 'verify', 'gh']),
+);
+
+/**
+ * A hold's ref (steady-console phase 25, N-27): a watch ref of a
+ * `HOLD_REF_SCHEMES` scheme that `dueRefOk` accepts, or a GitHub pull-request
+ * or Actions-run link, taken as its `gh:` ref — anything else is null.
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+export function holdRefOf(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || text.length > 512) return null;
+  const link =
+    /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*)\/(pull|actions\/runs)\/([0-9]+)(?:[/?#].*)?$/.exec(
+      text,
+    );
+  const ref = link ? `gh:${link[1]}/${link[2]}#${link[3] === 'pull' ? 'pr' : 'run'}/${link[4]}` : text;
+  const scheme = ref.slice(0, Math.max(0, ref.indexOf(':')));
+  return /** @type {readonly string[]} */ (HOLD_REF_SCHEMES).includes(scheme) && dueRefOk(ref) ? ref : null;
+}
+
+/**
  * What each kind is CALLED and how it is drawn — the ONE place a kind's icon
  * and label are read (phase 42 draws them; nobody re-spells one). `icon` is a
  * lucide name; `where` the default when the step does not say; `proof` the
@@ -1000,6 +1029,8 @@ export const HUMAN_STEP_FOLDS = Object.freeze({
   conflict: 'decision',
   supervisor: 'operator-act',
   stall: 'operator-act',
+  // A retired or quarantined account (steady-console phase 27, #546): a person's act on it.
+  account: 'operator-act',
 });
 
 /** @typedef {keyof typeof HUMAN_STEP_FOLDS} HumanStepFold */

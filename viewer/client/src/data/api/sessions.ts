@@ -7,8 +7,8 @@ import { request, post, q } from '../http';
 import type { RecoveryClass } from '@/lib/recovery';
 import type { QaProfile } from '@/lib/qa';
 import type { AgentIntent } from '@shared/run-settings.js';
+import type { LockRows } from '@shared/wire/runs.js';
 import type {
-  LockRow,
   SessionEventsAnswer,
   SessionRegistryView,
   HooksStatusView,
@@ -33,6 +33,8 @@ export type {
   SessionEventLine,
   SessionEventsAnswer,
   LockRow,
+  FleetClaimRow,
+  SessionHolds,
   SessionRegistryView,
   HooksStatusView,
   HookRowView,
@@ -127,7 +129,7 @@ export const sessionsApi = {
   sessionEvents: (id: string, limit = 50) =>
     request<SessionEventsAnswer>(`/api/sessions/${q(id)}/events?limit=${limit}`),
   /** Every phase claim this console can see, worst-first (#24) — narrowed by the server when asked. */
-  locks: (filter: LockFilter = {}) => request<{ rows: LockRow[] }>(`/api/locks${lockQuery(filter)}`),
+  locks: (filter: LockFilter = {}) => request<LockRows>(`/api/locks${lockQuery(filter)}`),
   hooksStatus: () => request<HooksStatusView>('/api/hooks-install'),
   /** Every hook the console knows, and each plan's hookify rules — read-only (measured-console phase 28). */
   hooks: () => request<HooksView>('/api/hooks'),

@@ -13,7 +13,10 @@ load ../helpers/test_helper
   setup_docs section section
   run pg section --section 2
   [ "$status" -eq 0 ]
-  expected="$(cat <<'EOF'
+  # Through a file, not `$(cat <<'EOF' … )`: /bin/bash 3.2 cannot parse a heredoc
+  # inside `$( )` whose body holds a quote, and bats on 3.2 then ran none of
+  # this file's tests and passed (`1..0`, #752).
+  cat > "$BATS_TEST_TMPDIR/expected" <<'EOF'
 ### Phase 2 — The one read whole
 - **Goal:** the section, verbatim — its bullets, its nested bullets, its fence.
 - **Size:** M
@@ -47,7 +50,7 @@ head; this line continues the branch directive.
 **Driver:** the console's autopilot; a label that opens a line after prose
 is a directive again.
 EOF
-)"
+  expected="$(cat "$BATS_TEST_TMPDIR/expected")"
   [ "$output" = "$expected" ] || { diff <(printf '%s\n' "$expected") <(printf '%s\n' "$output") >&2; false; }
 }
 

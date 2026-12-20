@@ -159,9 +159,10 @@ export type ResumeChoice = 'resume' | 'fresh';
 export type ResumePolicyReason =
   | 'context-checkpoint' | 'partial-budget' | 'partial-context' | 'context-wrapup' | 'account-changed' | 'cache-cold'
   | 'cache-warm' | 'small' | 'unmeasured'
-  // The supervisor chat's two (control-tower phase 27): past the context rule a
-  // chat starts a visible new thread, and an idle one is resumed however cold.
-  | 'context-rule' | 'cold-exempt';
+  // The supervisor chat's own (control-tower phase 27), which its gate lays
+  // over this policy's answer: warm too, past RESUME_FRESH_MIN_CONTEXT a chat
+  // starts a visible new thread rather than re-read it all on every message.
+  | 'context-rule';
 
 /** The policy's answer, in the shape `phase.resume-policy` journals it. */
 export type ResumePolicy = {
@@ -192,20 +193,15 @@ export type ResumeFacts = {
  * size). `paying` is the account that would pay for the resume, or null when the
  * caller cannot say — the account is then not judged. A session with no
  * counters is resumed as it always was.
- */
-/**
- * **The documented cold-rule exemption** (control-tower phase 27, §Architecture
- * 8): `exempt: 'cold'` is the supervisor chat's, and nothing else passes it. A
- * chat is the operator's own conversation, not a phase with a brief to board
- * fresh from — a fresh boot would lose the thread, not save a bootstrap — so
- * it is resumed however long it sat idle. The context rule still holds, and
- * holds harder: a chat that ended at ≥ RESUME_FRESH_MIN_CONTEXT, warm or cold,
- * starts a visible NEW THREAD (`context-rule`) rather than re-reading it all
- * on every message; one under another account starts one too, since its
- * transcript is not ported.
+ *
+ * No session is exempt (#750). The supervisor chat once was — `exempt: 'cold'`,
+ * resumed however long it sat idle, since a fresh boot "would lose the thread"
+ * — and its cold resumes were most of its spend (one chat resumed after 145 h
+ * re-wrote 255.1k tokens). A chat now meets this rule as a phase does, and a
+ * fresh one is briefed with its own last messages (`pro/supervisor/prompt.ts`).
  */
 export function resumePolicy(
-  record: ResumeFacts, sessionId: string, opts: { now: number; paying: string | null; exempt?: 'cold' },
+  record: ResumeFacts, sessionId: string, opts: { now: number; paying: string | null },
 ): ResumePolicy {
   const entry = [...(record.tokens ?? [])].reverse().find((row) => row.sessionId === sessionId);
   const ended = entry ? Date.parse(entry.endedAt) : NaN;
@@ -223,13 +219,6 @@ export function resumePolicy(
   if (!entry) return { choice: 'resume', reason: 'unmeasured', ...measured };
   const window = typeof entry.window === 'number' && entry.window > 0 ? entry.window : null;
   const pastWrapup = window !== null && entry.lastContext >= (CONTEXT_WRAPUP_FRACTION - RESUME_WRAPUP_MARGIN) * window;
-  if (opts.exempt === 'cold') {
-    if (entry.lastContext >= RESUME_FRESH_MIN_CONTEXT) return { choice: 'fresh', reason: 'context-rule', ...measured };
-    if (accountChanged) return { choice: 'fresh', reason: 'account-changed', ...measured };
-    if (pastWrapup) return { choice: 'fresh', reason: 'context-wrapup', ...measured };
-    const cold = idleMs !== null && idleMs >= RESUME_CACHE_COLD_MS;
-    return { choice: 'resume', reason: cold ? 'cold-exempt' : 'small', ...measured };
-  }
   if (entry.lastContext < RESUME_FRESH_MIN_CONTEXT) {
     return pastWrapup ? { choice: 'fresh', reason: 'context-wrapup', ...measured } : { choice: 'resume', reason: 'small', ...measured };
   }

@@ -95,9 +95,9 @@ load ../helpers/test_helper
   setup_docs permission-mode permission-mode
   run pg permission-mode --lint
   [ "$status" -eq 1 ]
-  [[ "$output" == *'phase 4: permission-mode-unknown — "- **Permission mode:** whenever"'*'(F31)'* ]]
+  [[ "$output" == *'phase 4: permission-mode-unknown — "- **Permission mode:** whenever"'*'(F31)'* ]] || false
   # The phases that DO name a mode — any case, backticked or not — are clean.
-  [[ "$output" != *"phase 5:"* ]]
+  [[ "$output" != *"phase 5:"* ]] || false
   [[ "$output" != *"phase 2:"* ]]
 }
 

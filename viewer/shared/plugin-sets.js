@@ -135,6 +135,25 @@ export const PLUGIN_SETS = Object.freeze({
   ]),
 });
 
+/**
+ * The seed entries every console-set session loads (#751, the token audit's
+ * follow-ups, measured 2026-12-20). An entry stays in the default only if its
+ * skills were invoked in at least 5 % of phase sessions — superpowers
+ * (test-driven-development in 7.9 % of 994, verification-before-completion in
+ * 6.2 %) — or it lists no skill at all, so it costs the listing nothing:
+ * block-no-verify (a guard hook) and typescript-lsp (a language server). The
+ * rest of the seed (frontend-design 4.9 %, code-review 0.9 %,
+ * mattpocock-skills and gh-cli under 1 %) is OFF in every session and loads
+ * only in a phase whose kinds or named skills bring it (`resolvePhasePlugins`);
+ * `phase.plugins` names what the default held back. Outside any Pro region on
+ * purpose: the free tree ships no seed (`.claude-plugin/seed.json` is a Pro
+ * path), so the names act on nothing there, and `composeLoads` — free code —
+ * answers the same in both trees.
+ *
+ * @type {readonly string[]}
+ */
+export const SEED_DEFAULT = Object.freeze(['superpowers', 'typescript-lsp', 'block-no-verify']);
+
 /** Whether `word` is a kind. */
 export function isPluginKind(word) {
   return typeof word === 'string' && /** @type {readonly string[]} */ (PLUGIN_KINDS).includes(word);

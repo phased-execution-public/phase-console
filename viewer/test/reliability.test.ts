@@ -27,7 +27,7 @@ process.env.XDG_CONFIG_HOME = join(process.env.XDG_STATE_HOME, 'config');
 
 const { DocsWatcher, isWatchNoise } = await import('../server/watch.ts');
 const { configureLog, log, recent, consoleDetached } = await import('../server/log.ts');
-const { degradedState, clearDegraded, markDegraded, onShutdown, runShutdownHandlers } = await import('../server/lifecycle.ts');
+const { degradedState, clearDegraded, markDegraded, hasShutdownWork, onShutdown, runShutdownHandlers } = await import('../server/lifecycle.ts');
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -315,6 +315,24 @@ test('shutdown handlers all run, and one that hangs cannot block the rest', asyn
   // The registry is drained, so a second shutdown is a no-op rather than a repeat.
   await runShutdownHandlers(50);
   assert.equal(order.filter((o) => o === 'fast').length, 1);
+});
+
+test('a flush-only shutdown handler still runs, but does not make the console busy (9.3.0)', async () => {
+  // The OpenTelemetry receiver is made at boot since 9.3.0 (#749) and flushes its held rows on the
+  // way out. Counted as busy work, it read as "a run is checkpointing" and refused every Restart.
+  const order: string[] = [];
+  onShutdown('flush-only', () => { order.push('flush-only'); }, { busy: false });
+  assert.equal(hasShutdownWork(), false, 'a flush-only handler is not work a restart must wait for');
+  onShutdown('busy', () => { order.push('busy'); });
+  assert.equal(hasShutdownWork(), true, 'a driving runner\'s checkpoint still is');
+  await runShutdownHandlers(200);
+  assert.deepEqual(order.sort(), ['busy', 'flush-only'], 'the drain runs both');
+  assert.equal(hasShutdownWork(), false);
+  // Re-registered as busy under the same name, it counts again: the flag is the latest call's.
+  onShutdown('flush-only', () => {}, { busy: false });
+  onShutdown('flush-only', () => {});
+  assert.equal(hasShutdownWork(), true);
+  await runShutdownHandlers(50);
 });
 
 /* ------------------------------------------------------------------ *

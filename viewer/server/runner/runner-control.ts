@@ -2435,6 +2435,10 @@ export abstract class RunnerControl extends RunnerBase {
    * round on its own model is capped by the builder's window here and by its
    * own in the CLI, which caps the variable at the model's window anyway.
    */
+  protected compactionArmOf(phase: number | null): CompactionArm {
+    return this.compactionOf(phase).arm;
+  }
+
   protected compactionOf(phase: number | null): {
     arm: CompactionArm; mode: CompactionMode; window: number | null; source: CompactionSource;
   } {

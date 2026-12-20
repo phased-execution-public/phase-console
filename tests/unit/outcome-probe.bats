@@ -147,11 +147,11 @@ LANDED='{"status":200,"verdict":"landed","ref":"gh:acme/app#run/1","detail":"com
 @test "outcome: a cmd: ref on gh api names an endpoint, not a path, and is accepted" {
   run pe_outcome demo 5 waiting-external --wait-minutes 5 --watch 'cmd:"gh api repos/o/r/releases/latest"'
   [ "$status" -eq 0 ]
-  [[ "$output" != *"relative path"* ]]
+  [[ "$output" != *"relative path"* ]] || false
   run pe_outcome demo 5 waiting-external --wait-minutes 5 \
     --watch "cmd:\"gh api -H 'Accept: application/vnd.github+json' marketplace_listing/plans/x --jq .name\""
   [ "$status" -eq 0 ]
-  [[ "$output" != *"relative path"* ]]
+  [[ "$output" != *"relative path"* ]] || false
   # A path elsewhere in the same command is still refused.
   run pe_outcome demo 5 waiting-external --wait-minutes 5 --watch 'cmd:"gh api meta/o/c --input out/body.json"'
   [ "$status" -eq 2 ]
@@ -204,7 +204,7 @@ LANDED='{"status":200,"verdict":"landed","ref":"gh:acme/app#run/1","detail":"com
   rm -f "$PE_OUTCOME_FILE"
   run pe_outcome demo 50 blocked --needs external --reason "waits on 43" --watch "phase:demo/43" --watch "verify:demo/50"
   [ "$status" -eq 0 ]
-  [[ "$output" != *warning* ]]
+  [[ "$output" != *warning* ]] || false
   assert_contains "$(cat "$PE_OUTCOME_FILE")" '"watch": ["phase:demo/43", "verify:demo/50"],'
   rm -f "$PE_OUTCOME_FILE"
   # A phase cannot wait for its own completion; verify: names the declaring phase.
@@ -221,7 +221,7 @@ LANDED='{"status":200,"verdict":"landed","ref":"gh:acme/app#run/1","detail":"com
   run pe_outcome demo 8 waiting-external --reason "the nightly build runs on the box" \
     --watch "unit:build-box/nightly-build.service" --wait-minutes 30
   [ "$status" -eq 0 ]
-  [[ "$output" != *'will never be checked'* ]]
+  [[ "$output" != *'will never be checked'* ]] || false
   grep -q '"watch": \["unit:build-box/nightly-build.service"\]' "$PE_OUTCOME_FILE"
 }
 
@@ -261,38 +261,38 @@ LANDED='{"status":200,"verdict":"landed","ref":"gh:acme/app#run/1","detail":"com
   run pe_outcome demo 3 handled --what "Ran the migration myself" --note "the policy allows it" \
     --link commit:abc1234 --link '#12' --link https://github.com/o/r/pull/5 --link journal:demo/r1#40
   [ "$status" -eq 0 ]
-  [[ "$output" == *"handled recorded: demo phase 3"* ]]
+  [[ "$output" == *"handled recorded: demo phase 3"* ]] || false
   [ ! -e "$PE_OUTCOME_FILE" ]
   [ "$(wc -l < "$PE_HANDLED_FILE" | tr -d ' ')" = 1 ]
   line="$(cat "$PE_HANDLED_FILE")"
-  [[ "$line" == *'"source":"session","slug":"demo","phase":3'* ]]
-  [[ "$line" == *'"what":"Ran the migration myself","note":"the policy allows it","count":1'* ]]
-  [[ "$line" == *'"links":["commit:abc1234","#12","https://github.com/o/r/pull/5","journal:demo/r1#40"]'* ]]
-  [[ "$line" == *'"at":"2026-08-10T21:10:03Z"'* ]]
+  [[ "$line" == *'"source":"session","slug":"demo","phase":3'* ]] || false
+  [[ "$line" == *'"what":"Ran the migration myself","note":"the policy allows it","count":1'* ]] || false
+  [[ "$line" == *'"links":["commit:abc1234","#12","https://github.com/o/r/pull/5","journal:demo/r1#40"]'* ]] || false
+  [[ "$line" == *'"at":"2026-08-10T21:10:03Z"'* ]] || false
   [ "$(stat -f '%Lp' "$PE_HANDLED_FILE" 2>/dev/null || stat -c '%a' "$PE_HANDLED_FILE")" = 600 ]
 }
 
 @test "outcome: handled refuses a link of another shape, a secret in any field, and another shape's flags — nothing written" {
   export PE_HANDLED_FILE="$BATS_TEST_TMPDIR/handled-sessions.ndjson"
   run pe_outcome demo 3 handled --what "x" --link https://evil.example/a
-  [ "$status" -eq 2 ]; [[ "$output" == *"not a commit, a pull request, an issue or a journal line"* ]]
+  [ "$status" -eq 2 ]; [[ "$output" == *"not a commit, a pull request, an issue or a journal line"* ]] || false
   run pe_outcome demo 3 handled --what "used ghp_abcdefghijklmnopqrstuvwxyz0123456789"
-  [ "$status" -eq 2 ]; [[ "$output" != *"ghp_"* ]]
+  [ "$status" -eq 2 ]; [[ "$output" != *"ghp_"* ]] || false
   run pe_outcome demo 3 handled --what "x" --note "password=hunter2hunter2"
   [ "$status" -eq 2 ]
   run pe_outcome demo 3 handled --what "x" --reason "y"
-  [ "$status" -eq 2 ]; [[ "$output" == *"handled takes --what, --note and --link only"* ]]
+  [ "$status" -eq 2 ]; [[ "$output" == *"handled takes --what, --note and --link only"* ]] || false
   run pe_outcome demo 3 handled --note "no what"
-  [ "$status" -eq 2 ]; [[ "$output" == *"--what is required for handled"* ]]
+  [ "$status" -eq 2 ]; [[ "$output" == *"--what is required for handled"* ]] || false
   run pe_outcome demo 3 ruling --what "x" --link '#3'
-  [ "$status" -eq 2 ]; [[ "$output" == *"only make sense with handled"* ]]
+  [ "$status" -eq 2 ]; [[ "$output" == *"only make sense with handled"* ]] || false
   [ ! -e "$PE_HANDLED_FILE" ]
 }
 
 @test "outcome: handled with no runner writes the sessions' handled file under the instance state — never the console's own log" {
   run pe_outcome demo 3 handled --what "Rebased the branch"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"PE_HANDLED_FILE is not set"* ]]
+  [[ "$output" == *"PE_HANDLED_FILE is not set"* ]] || false
   found="$(find "$XDG_STATE_HOME" -name handled-sessions.ndjson | head -1)"
   [ -n "$found" ]
   grep -q '"what":"Rebased the branch"' "$found"

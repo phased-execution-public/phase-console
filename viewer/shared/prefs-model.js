@@ -60,6 +60,7 @@ export const AUTOPILOT_LOADS = Object.freeze(/** @type {const} */ (['console-set
 /** What `autostart` holds for one console in the machine profile, as words: `once` starts the next boot and is spent. */
 export const AUTOSTART_WORDS = Object.freeze(/** @type {const} */ (['true', 'false', 'once']));
 
+
 /**
  * Where a key's value came from, worst-hidden first:
  *

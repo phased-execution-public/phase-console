@@ -179,7 +179,7 @@ EOF
   sed -i.bak '/ai verify staging deploy/d' "$DOCS_ROOT/docs/plans/fulltext.md"
   run pg fulltext --gate-status 10
   [ "$status" -ne 0 ]
-  [[ "$output" == ai:* ]]
+  [[ "$output" == ai:* ]] || false
   assert_contains "$output" "seventh condition"
 }
 

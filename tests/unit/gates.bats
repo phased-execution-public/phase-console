@@ -223,11 +223,11 @@ STUB
   [ "$status" -eq 1 ]
   # quarantine and typecheck-server green, typecheck-client red, then the run's one summary.
   [ "${#lines[@]}" -eq 6 ] || { echo "$output" >&2; return 1; }
-  [[ "${lines[0]}" =~ ^ok\ +quarantine\ +[0-9]+s$ ]]
-  [[ "${lines[1]}" =~ ^ok\ +typecheck-server\ +[0-9]+s$ ]]
-  [[ "${lines[2]}" =~ ^FAIL\ +typecheck-client\ +[0-9]+s\ +exit\ 1$ ]]
+  [[ "${lines[0]}" =~ ^ok\ +quarantine\ +[0-9]+s$ ]] || false
+  [[ "${lines[1]}" =~ ^ok\ +typecheck-server\ +[0-9]+s$ ]] || false
+  [[ "${lines[2]}" =~ ^FAIL\ +typecheck-client\ +[0-9]+s\ +exit\ 1$ ]] || false
   [ "${lines[3]}" = "      failing (1): the broken one" ]
-  [[ "${lines[4]}" =~ ^\ +log:\ (.+/typecheck-client\.log)$ ]]
+  [[ "${lines[4]}" =~ ^\ +log:\ (.+/typecheck-client\.log)$ ]] || false
   log="${BASH_REMATCH[1]}"
   [ -f "$log" ]
   assert_contains "$(cat "$log")" "noise line 119 of typecheck:client"
@@ -302,6 +302,38 @@ run_tests_tree() {
   [ "$status" -eq 0 ]
   [ "${lines[${#lines[@]}-1]}" = "ALL GREEN" ]
   [ -z "$(ls "$BATS_TEST_TMPDIR/rtmp")" ]
+}
+
+# The bare-[[ guard (#752), over the fixtures beside it: every assertion there
+# holds, so bats is green on any bash and the guard alone decides the exit.
+GUARD_FIXTURES="$PE_DIR/tests/fixtures/run-tests-guards"
+
+@test "run-tests: a bare [[ ]] or (( )) that does not end its test is refused, by file and line, selection or not (#752)" {
+  run_tests_tree
+  cp "$GUARD_FIXTURES/bare-brackets.bats" "$RT/tests/unit/bare-brackets.bats"
+  run env TMPDIR="$BATS_TEST_TMPDIR/rtmp" "$SYS_BASH" "$RT/tests/run-tests.sh"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "== unit: 5 ok, 0 not ok, 0 skipped =="
+  assert_contains "$output" "== bare [[ ]] assertions =="
+  assert_contains "$output" "is dead under bats on /bin/bash 3.2 (#752) — end it in \`|| false\`"
+  want="$(grep -n '# refused' "$GUARD_FIXTURES/bare-brackets.bats" | cut -d: -f1 | sed "s|^|$RT/tests/unit/bare-brackets.bats:|")"
+  got="$(printf '%s\n' "$output" | grep -o "^$RT/tests/unit/bare-brackets\.bats:[0-9]*")"
+  [ "$got" = "$want" ]
+  # A selection runs the guard too, as it runs the bare-! guard.
+  run env TMPDIR="$BATS_TEST_TMPDIR/rtmp" RUN_TESTS_ONLY=tests/integration/y.bats "$SYS_BASH" "$RT/tests/run-tests.sh"
+  [ "$status" -eq 1 ]
+  assert_contains "$output" "== selected: 1 ok, 0 not ok, 0 skipped =="
+  assert_contains "$output" "$RT/tests/unit/bare-brackets.bats:"
+}
+
+@test "run-tests: [[ ]] || false, a test's last [[ ]] and a [[ ]] that asserts nothing pass the bare-[[ guard (#752)" {
+  run_tests_tree
+  cp "$GUARD_FIXTURES/passing-brackets.bats" "$RT/tests/unit/passing-brackets.bats"
+  run env TMPDIR="$BATS_TEST_TMPDIR/rtmp" "$SYS_BASH" "$RT/tests/run-tests.sh"
+  [ "$status" -eq 0 ]
+  assert_contains "$output" "== unit: 4 ok, 0 not ok, 0 skipped =="
+  assert_contains "$output" "== bare [[ ]] assertions: clean =="
+  [ "${lines[${#lines[@]}-1]}" = "ALL GREEN" ]
 }
 
 

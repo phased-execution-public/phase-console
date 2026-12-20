@@ -157,6 +157,29 @@ that would actually be **served**. Re-measure with
 `bash .github/scripts/pack-and-assert.sh --keep` and read the file it names, rather than trusting
 this line — a bare `npm pack --dry-run` skips the emit and undercounts by the ~148 files it adds.
 
+## Upgrading to 9.3.0
+
+9.3.0 is a minor version (the token audit's follow-ups): `PE_API` stays 4, the skill's shape does not
+change, and nothing a 9.2 plan says changes meaning. What an operator, a script or a plan author
+notices first:
+
+- **`auto` compaction is the CLI's own window.** A session on the `auto` arm starts with
+  `--autocompact auto` (CLI 2.1.221 or later), so a window a person saved with `/autocompact` or
+  `/config` (`modelSettings.<model>.autoCompactWindow` in the config dir) no longer decides it. The
+  sized arms are unchanged: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` outranks the flag and every settings file.
+
+## Upgrading to 9.2.0
+
+9.2.0 is a minor version (the console token audit of 2026-12-20, #747 #748): `PE_API` stays 4.
+
+- **Compaction has four arms, and `native` at 350,000 is the default.** A session compacts at the
+  window the console names: `native [<size>]`, `auto` (the CLI's own), `console` (the model's whole
+  window, so the console's 0.6× notice and 0.8× checkpoint come first) or `alternate`. A run, a plan's
+  `**Compaction:**` line, a phase's `- **Compaction:**` bullet and the launch form's per-phase option
+  each say it, most specific first. Every phase spawn journals `phase.compaction-arm`.
+- **claude.ai connectors are out of phase sessions** unless the run's `claudeAiConnectors` or a
+  phase's own option lets them in (`ENABLE_CLAUDEAI_MCP_SERVERS=false` on every phase spawn).
+
 ## Upgrading to 9.1.0
 
 9.1.0 is a minor version (plan `steady-console`): `PE_API` stays 4, the skill's shape does not change,

@@ -713,6 +713,12 @@ export type SpawnRequest = {
   model?: string;
   /** Effort level for this session (`--effort`). */
   effort?: string;
+  /**
+   * `--autocompact auto` (console-token-followups item 6): the CLI's own
+   * compaction window over every settings scope — set for the `auto` arm only
+   * (`compactionFlag`); a size rides `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+   */
+  autocompact?: 'auto';
   /** Fixed id so a deferred approval or a cap raise can resume this exact session. */
   sessionId?: string;
   /** Continue an existing session instead of starting one. */
@@ -1251,6 +1257,7 @@ export function buildArgv(request: SpawnRequest): string[] {
     if (isEffort(request.effort)) argv.push('--effort', request.effort);
     else log.warn('spawn.bad-effort', { effort: request.effort, allowed: EFFORTS });
   }
+  if (request.autocompact === 'auto') argv.push('--autocompact', 'auto');
   const fallbacks = (request.fallbackModels ?? []).filter(Boolean);
   if (fallbacks.length) argv.push('--fallback-model', fallbacks.join(','));
   if (request.name) argv.push('--name', request.name.slice(0, 80));

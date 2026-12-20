@@ -2574,18 +2574,23 @@ test('what loads: console-set names the tree, the seed and the switched-on plugi
     assert.deepEqual(loads.enabledPlugins, {
       'phased-execution@phased-execution-public': false,
       'superpowers@phased-execution-seed': true,
-      'mattpocock-skills@phased-execution-seed': true,
+      // Off by name: not in SEED_DEFAULT (#751), a phase's kinds switch it on.
+      'mattpocock-skills@phased-execution-seed': false,
       'mine@my-market': true,
     });
     assert.deepEqual(loads.pluginDirs, [tree]);
     assert.equal(loads.settingSources, 'project,local');
     assert.deepEqual(loads.env, { PE_PLUGIN_HOOKS: '1', CLAUDE_CODE_PLUGIN_SEED_DIR: join(root, 'seed', 'plugins') });
     // The skill set PE_SKILLS tells the engine: the entry's `skills` array
-    // keeps brainstorming out, and a disable-model-invocation skill carries `!`.
+    // keeps brainstorming out, and a held-back entry's skills are not carried.
     assert.deepEqual(loads.skills.sort(), [
-      'mattpocock-skills:grilling!', 'mattpocock-skills:tdd', 'mine:shipit',
-      'phased-execution:phased-execution', 'superpowers:test-driven-development',
+      'mine:shipit', 'phased-execution:phased-execution', 'superpowers:test-driven-development',
     ]);
+    // A disable-model-invocation skill carries `!`; the held-back list drops it.
+    assert.deepEqual(loads.seedHeld, [{
+      id: 'mattpocock-skills@phased-execution-seed', plugin: 'mattpocock-skills',
+      skills: ['mattpocock-skills:grilling', 'mattpocock-skills:tdd'],
+    }]);
     assert.deepEqual(loads.missing, []);
     assert.deepEqual(loads.carriedDeny, [], 'no user settings given, nothing carried');
 

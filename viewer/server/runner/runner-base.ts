@@ -25,7 +25,7 @@ import { run as engineRun, readMemoryBlock, readGateStatus, readLint, readText, 
 import { mcpDirective, skillDirective } from '../skills.ts';
 import { detachedRef, worktreeRootOf, WORKTREE_ROOTS, type WorktreeRoot} from '../../shared/worktree-model.js';
 import {
-  childEnvDecisions, classify, fallbackChain, limitBucket, nextModel, resetWaitUntil, MODEL_FALLBACK, type Disposition,
+  childEnvDecisions, classify, compactionFlag, fallbackChain, limitBucket, nextModel, resetWaitUntil, MODEL_FALLBACK, type Disposition,
   type RetirementEvidence,
 } from './errors.ts';
 import { continueMcpParkedRecord, DEFAULT_MCP_REQUIRE_TIMEOUT_MS, type McpContinueResult } from './mcp-park.ts';
@@ -121,9 +121,12 @@ import type { ResumeVerdict, SessionRequest, VettedResume } from './runner-core.
 import type { ConsoleSkillFacts } from './runner-core.ts';
 import type { AttemptOptions } from './runner-attempt.ts';
 import { dateOfRef } from '../watch-refs.ts';
-import { loadsKey, matchSkills, noteObservedSkills, phasePluginsJournal, type PhasePluginSet, type SessionLoads } from './loads.ts';
+import {
+  loadsKey, matchSkills, noteObservedSkills, phasePluginsJournal, seedHeldBack, type PhasePluginSet, type SessionLoads,
+} from './loads.ts';
 import { DEFAULT_MODEL_POLICY, RUN_PROGRESS_FIELDS, runResumable, type ModelPolicy } from '../../shared/run-lifecycle.js';
 import { taskSummary } from '../../shared/task-model.js';
+import type { CompactionArm } from '../../shared/run-settings.js';
 import { isolateCompat, runActOf } from '../turn/run-requests.ts';
 import {
   PHASE_WORK_MODES, closeAttemptWindow, clocksDigest, openSessionWindow, phaseClocks, type PhaseClocks,
@@ -239,6 +242,8 @@ export abstract class RunnerBase {
   protected abstract noteUndriven(board: Board, boarding: ReadonlySet<number>): void;
   protected abstract armLeaseTimer(lane: Lane, owner: string): void;
   protected abstract armLivenessTicker(): void;
+  /** The compaction arm a session of this phase (null: the run's own) runs — `RunnerControl.compactionOf`. */
+  protected abstract compactionArmOf(phase: number | null): CompactionArm;
   protected abstract armParkPoke(phase: number, untilIso: string): void;
   /** Release a retry-storm park (steady-console phase 10, #530) — see `Runner.releaseRetryStorm`; answers whether it did. */
   protected abstract releaseRetryStorm(phase: number, by: 'probe' | 'clock'): boolean;
@@ -2327,9 +2332,17 @@ export abstract class RunnerBase {
     // whether this spawn already fell back: the loop below turns at most once.
     let sawEvent = false;
     let fellBack = false;
+    // `auto` by flag (console-token-followups item 6): the CLI's own window over
+    // every settings scope, judged on the phase the session's env was resolved
+    // for (`phaseSessionEnv` reads the same `PE_PHASE`).
+    const envPhase = rest.env?.PE_PHASE;
+    const autocompact = this.state
+      ? compactionFlag(this.compactionArmOf(envPhase && /^\d+$/.test(envPhase) ? Number(envPhase) : null), version)
+      : null;
     const sent: SpawnRequest = {
       ...rest,
       ...loadsArgv,
+      ...(autocompact ? { autocompact } : {}),
       ...(resumeFrom ? { resume: resumeFrom.sessionId } : {}),
       ...(prompts.flag ? { permissionPrompts: prompts.flag } : {}),
       ...(armedPath ? { permissionPromptTool: RELAY_HOST_TOOL, mcpConfig: armedPath } : {}),
@@ -3137,6 +3150,9 @@ export abstract class RunnerBase {
         // phase 27) or its Skills line named a plugin's skill (steady-console
         // phase 31, N-17).
         ...(pluginSet && (pluginSet.kinds.length || pluginSet.named.length) ? { set: phasePluginsJournal(pluginSet) } : {}),
+        // The seed entries the default held back and this phase did not switch
+        // on (#751): what its boot did not list, by name.
+        ...(seedHeldBack(loads, pluginSet).length ? { seedHeld: seedHeldBack(loads, pluginSet) } : {}),
       }, phase);
       return;
     }

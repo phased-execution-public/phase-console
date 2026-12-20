@@ -52,7 +52,7 @@ twin() {  # twin <slug> <rows…>  — write a decisions.md twin in the writer's
   run pg decisions --decisions 2
   [ "$status" -eq 0 ]
   assert_contains "$output" "$(printf 'waits\tanswered\tdev-lead\tyes\tplan\t`gh:acme/widgets#run/1` · 45m')"
-  [[ "$output" != *"$(printf 'waits\toutstanding')"* ]]
+  [[ "$output" != *"$(printf 'waits\toutstanding')"* ]] || false
   # another phase sees the plan-wide row, and so does the plan view
   run pg decisions --decisions 1
   assert_contains "$output" "$(printf 'waits\toutstanding\tdev-lead')"
@@ -93,7 +93,7 @@ twin() {  # twin <slug> <rows…>  — write a decisions.md twin in the writer's
   [ "$output" = "ai" ]
   run pg decisions --gate-status 3
   [ "$status" -eq 1 ]
-  [[ "$output" == "ai: "* ]]
+  [[ "$output" == "ai: "* ]] || false
   assert_contains "$output" "someone looks at it"
 }
 

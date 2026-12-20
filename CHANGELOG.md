@@ -20,6 +20,22 @@ into a web form at the moment of release.
 
 ## [Unreleased]
 
+## [9.3.0] - 2026-12-20
+
+**`auto` compaction is the CLI's own window, and the engine's tests can fail on bash 3.2.** Two
+follow-ups of the token audit of the console's own spend.
+
+- **`auto` is the CLI's own compaction window, whatever a settings file saved.** The `auto` arm
+  cleared `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which left the window to the config dir's settings, and
+  `/autocompact` or `/config` in any session saves one there. So one person's choice in one session
+  moved every `auto` session started after it. A session on `auto` now starts with
+  `--autocompact auto` (CLI 2.1.221 or later). A sized arm keeps the variable, which outranks the
+  flag and every settings scope.
+- **A mid-test `[[ … ]]` can fail under bash 3.2.** bats on `/bin/bash` 3.2 does not fail a test on a
+  `[[ … ]]` that is not its last command, so 123 assertions could never go red there. Each now ends
+  in `|| false`, and `tests/run-tests.sh` refuses a new bare one by file and line.
+  `tests/unit/section.bats`, which bash 3.2 could not parse, now runs on every bash.
+
 ## [9.2.0] - 2026-12-20
 
 **A session compacts where the console says, and an account's connectors stay out of phase

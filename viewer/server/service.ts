@@ -2662,12 +2662,14 @@ export class Service extends ServiceRecovery {
    * Tell whoever an item goes to (2026-10-20): a pinned note on its plan's run,
    * filed on its phase, which that phase's next session reads at boarding —
    * behind the run flag, as the notes route is, because a pinned note reaches
-   * every boot prompt — and in Pro the supervisor, a chat opened on the item in
-   * the person's words, where this console offers the chat.
+   * every boot prompt — and in Pro the supervisor, in the item's chat in the
+   * person's words, where this console offers the chat and `turnChats` is on
+   * (#750: off as shipped; `turnChat` keeps one chat per open item and a cap
+   * an hour).
    */
   private async tellItemOwner(
     item: TurnItem, actor: Actor, words: { note: string; chat: { title: string; message: string } },
-  ): Promise<{ note: string | null; chat: string | null }> {
+  ): Promise<{ note: string | null; chat: string | null; chatRefused?: string }> {
     let note: string | null = null;
     if (item.slug && this.flags.allowRun) {
       const noted = this.noteRun(item.slug, {
@@ -2682,7 +2684,7 @@ export class Service extends ServiceRecovery {
   /**
    * A plan decision's note (2026-10-20), told as `tellItemOwner` tells: pinned
    * on the phases it unblocks (`ServiceRecovery`), and in Pro the supervisor,
-   * a chat opened on the item in the person's words.
+   * in the item's chat in the person's words — under `turnChats`, as there.
    */
   protected override async tellPlanDecision(
     step: HumanStep, answer: StepAnswer, opts: { by: string; actor?: StartActor },
@@ -2860,7 +2862,9 @@ export class Service extends ServiceRecovery {
     if (!to.length) {
       return {
         ok: false, status: 409,
-        error: 'Nobody could be told, so it was not handed over — it has no run to pin a note on, and no supervisor took it. It stays on Your turn: answer it yourself.',
+        error: 'Nobody could be told, so it was not handed over — it has no run to pin a note on, and '
+          + `${told.chatRefused ? `no supervisor chat opened: ${told.chatRefused}` : 'no supervisor took it.'} `
+          + 'It stays on Your turn: answer it yourself.',
       };
     }
     const settled = this.settleProjected(item, 'closed', `Handed to the AI${note ? ` — ${note}` : ''}`, opts.by);

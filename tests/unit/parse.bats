@@ -249,7 +249,7 @@ load ../helpers/test_helper
   setup_docs subagent-model subagent-model
   run pg subagent-model --lint
   [ "$status" -eq 0 ]
-  [[ "$output" != *"F50"* ]]
+  [[ "$output" != *"F50"* ]] || false
   plan="$DOCS_ROOT/docs/plans/subagent-model.md"
   sed -e 's/^- \*\*Size:\*\* S$/- **Size:** S · **Fast gate:** off · **May delete tests:** yes · **Subagent model:** x/' \
     -e 's/^A sentence here that says the subagent model/A sentence, **Subagent model:** y, that says the subagent model/' \

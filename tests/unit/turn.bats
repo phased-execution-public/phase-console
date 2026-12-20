@@ -66,7 +66,7 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   outcome_env
   run signin --why money --proof 'cmd:"gh auth status"'
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--why money refused: a browser-login step is not asked for because of money — its reasons are: identity secret"* ]]
+  [[ "$output" == *"--why money refused: a browser-login step is not asked for because of money — its reasons are: identity secret"* ]] || false
   [ ! -e "$PE_OUTCOME_FILE" ]
   run signin --why vibes --proof 'cmd:"gh auth status"'
   [ "$status" -eq 2 ]
@@ -87,7 +87,7 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   outcome_env
   run signin
   [ "$status" -eq 2 ]
-  [[ "$output" == *"needs a proof"*"--proof-type attest"* ]]
+  [[ "$output" == *"needs a proof"*"--proof-type attest"* ]] || false
   [ ! -e "$PE_OUTCOME_FILE" ]
   run signin --proof-type attest
   [ "$status" -eq 0 ]
@@ -117,11 +117,11 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   rm -f "$PE_OUTCOME_FILE"
   run pe_outcome demo 8 needs-human --needs ambiguity --step decision --title "x" --option a=A --decision-key vibes
   [ "$status" -eq 2 ]
-  [[ "$output" == *"unknown --decision-key vibes"* ]]
+  [[ "$output" == *"unknown --decision-key vibes"* ]] || false
   [ ! -e "$PE_OUTCOME_FILE" ]
   run signin --proof 'cmd:"gh auth status"' --decision-key ambiguity
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--decision-key belongs to a decision"* ]]
+  [[ "$output" == *"--decision-key belongs to a decision"* ]] || false
   [ ! -e "$PE_OUTCOME_FILE" ]
 }
 
@@ -146,8 +146,8 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   printf 'Why.\n\n## Steps\n1. Paste ghp_abcdefghijklmnopqrstuvwxyz0123456789AB here\n' > "$BATS_TEST_TMPDIR/bad.md"
   run signin --proof-type attest --guide "$BATS_TEST_TMPDIR/bad.md"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"line 4 carries a secret-shaped value"* ]]
-  [[ "$output" != *"ghp_abcdefghij"* ]]
+  [[ "$output" == *"line 4 carries a secret-shaped value"* ]] || false
+  [[ "$output" != *"ghp_abcdefghij"* ]] || false
   [ ! -e "$PE_OUTCOME_FILE" ]
 }
 
@@ -156,15 +156,15 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   printf 'Why.\n\n## Steps\n1. Open it\n   Link: [x](file:///etc/hosts)\n' > "$BATS_TEST_TMPDIR/link.md"
   run signin --proof-type attest --guide "$BATS_TEST_TMPDIR/link.md"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"http and https only"* ]]
+  [[ "$output" == *"http and https only"* ]] || false
   { printf 'Why.\n\n## Steps\n'; for i in $(seq 1 21); do printf '%s. Step %s\n' "$i" "$i"; done; } > "$BATS_TEST_TMPDIR/many.md"
   run signin --proof-type attest --guide "$BATS_TEST_TMPDIR/many.md"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"20 steps at most"* ]]
+  [[ "$output" == *"20 steps at most"* ]] || false
   head -c 25000 /dev/zero | tr '\0' 'a' > "$BATS_TEST_TMPDIR/big.md"
   run signin --proof-type attest --guide "$BATS_TEST_TMPDIR/big.md"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"24576 bytes at most"* ]]
+  [[ "$output" == *"24576 bytes at most"* ]] || false
   run signin --proof-type attest --lang fa
   [ "$status" -eq 2 ]
   [[ "$output" == *"--lang is the language of --guide"* ]]
@@ -176,7 +176,7 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   outcome_env
   run pe_outcome demo 8 needs-human --needs external --act --title "Open the VPN" --why reach --proof-type attest
   [ "$status" -eq 4 ]
-  [[ "$output" == *"try it, then say what happened"* ]]
+  [[ "$output" == *"try it, then say what happened"* ]] || false
   [ ! -e "$PE_OUTCOME_FILE" ]
   run pe_outcome demo 8 needs-human --needs external --act --title "Open the VPN" --why reach --proof-type attest \
     --tried "curl https://intra.example timed out after 30 s"
@@ -206,7 +206,7 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   mkdir -p "$DOCS_ROOT/guides" && printf 'Why.\n\n## Steps\n1. Sign in.\n' > "$DOCS_ROOT/guides/gh-sign-in.md"
   run pg turn --lint
   [ "$status" -eq 0 ]
-  [[ "$output" == *"F40 phase 2: human-step-no-why — the operator-act step \"restart the box\" names no why:"*"(reserved)"* ]]
+  [[ "$output" == *"F40 phase 2: human-step-no-why — the operator-act step \"restart the box\" names no why:"*"(reserved)"* ]] || false
   run pg turn --human-steps 2
   [ "$output" = "operator-act$(tab)restart the box$(tab)sudo systemctl restart app$(tab)cmd:\"true\"$(tab)host$(tab)$(tab)$(tab)" ]
 }
@@ -217,6 +217,6 @@ signin() { pe_outcome demo 8 needs-human --needs credential --step browser-login
   printf -- '- **Human step:** operator-act · flip it · proof: `cmd:"true"` · why: reserved · guide: /etc/passwd\n' >> "$DOCS_ROOT/docs/plans/turn.md"
   run pg turn --lint
   [ "$status" -ne 0 ]
-  [[ "$output" == *"human-step-field-invalid — why: \"physical\" is not a reason a decision step is asked for"* ]]
+  [[ "$output" == *"human-step-field-invalid — why: \"physical\" is not a reason a decision step is asked for"* ]] || false
   [[ "$output" == *"human-step-field-invalid — guide: \"/etc/passwd\" is not a path under the docs root"* ]]
 }

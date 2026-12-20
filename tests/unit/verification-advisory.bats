@@ -19,7 +19,7 @@ load ../helpers/test_helper
 @test "F14: nested sub-bullet verification counts as runnable" {
   setup_docs nested-verification nestedv
   run pg nestedv --lint
-  [[ "$output" != *"phase 1: verification-empty-open"* ]]
+  [[ "$output" != *"phase 1: verification-empty-open"* ]] || false
   [[ "$output" != *"phase 2: verification-empty-open"* ]]
 }
 
@@ -61,7 +61,7 @@ load ../helpers/test_helper
   assert_contains "$output" "phase 1: verification-empty-open"
   assert_contains "$output" "phase 2: verification-empty-open"
   assert_contains "$output" "phase 3: verification-empty-open"
-  [[ "$output" != *"phase 4: verification-empty-open"* ]]
+  [[ "$output" != *"phase 4: verification-empty-open"* ]] || false
   assert_contains "$output" "LINT FAIL: bev (3 issue[s])"
 }
 
@@ -148,7 +148,7 @@ load ../helpers/test_helper
   setup_docs bounded-loops bl
   run pg bl --lint
   [ "$status" -eq 0 ]
-  [[ "$output" != *"F16 phase 1"* ]]
+  [[ "$output" != *"F16 phase 1"* ]] || false
   assert_contains "$output" "F16 phase 2"
 }
 

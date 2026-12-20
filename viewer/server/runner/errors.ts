@@ -22,7 +22,9 @@ import type { CredentialClass, CredentialEvidenceSource } from '../../shared/ops
 import { MODELS_ENV_FALLBACK, modelFamily } from './models.ts';
 import { envCarrier } from '../trace.ts';
 import { withVettedShell } from '../vetted-bash.ts';
-import { DEFAULT_BASH_MAX_OUTPUT, cacheTtlOfEnv, type CompactionArm } from '../../shared/run-settings.js';
+import {
+  AUTOCOMPACT_CLI_FLOOR, DEFAULT_BASH_MAX_OUTPUT, cacheTtlOfEnv, versionAtLeast, type CompactionArm,
+} from '../../shared/run-settings.js';
 import { redactSecrets } from '../../shared/human-step-model.js';
 
 export type Disposition =
@@ -1003,6 +1005,20 @@ export const BG_WAIT_CEILING_MS = 600_000;
  */
 export function compactionEnv(arm: CompactionArm, window: number | null): NodeJS.ProcessEnv {
   return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: arm === 'auto' || window === null ? undefined : String(window) };
+}
+
+/**
+ * The compaction arm's flag (console-token-followups item 6): `auto` is
+ * `--autocompact auto`, the CLI's own window over every settings scope — the
+ * variable `compactionEnv` clears cannot say it, and a cleared variable leaves
+ * a settings file's window (a person's `/autocompact`, saved to the config
+ * dir) to decide. A sized arm needs no flag: its variable outranks it. Null on
+ * a CLI known to predate the flag (`AUTOCOMPACT_CLI_FLOOR`); an unknown
+ * version gets it, as `--permission-prompts` does.
+ */
+export function compactionFlag(arm: CompactionArm, version: string | null | undefined): 'auto' | null {
+  if (arm !== 'auto') return null;
+  return versionAtLeast(version, AUTOCOMPACT_CLI_FLOOR) === false ? null : 'auto';
 }
 
 /**

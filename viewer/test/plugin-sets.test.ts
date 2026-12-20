@@ -15,15 +15,20 @@ import './state-sandbox.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { SKILL_DIR } from '../server/config.ts';
 import {
   PLUGIN_KINDS, PLUGIN_SETS, PLUGIN_EDITIONS, UNATTENDED_WORDS, PLUGIN_MISSING_REASONS, PLUGIN_LISTING,
-  SKILL_NAME_MAX, SKILL_NAME_RE, isSkillName,
+  SEED_DEFAULT, SKILL_NAME_MAX, SKILL_NAME_RE, isSkillName,
   entryIsSkill, entryPlugin, isPluginKind, pluginEntriesFor, pluginKindsOf, pluginListingBudget, pluginWordsOf,
 } from '../shared/plugin-sets.js';
-import { phasePluginsJournal, resolvePhasePlugins, type SessionLoads } from '../server/runner/loads.ts';
+import {
+  composeLoads, forgetObservedSkills, noteObservedSkills, phasePluginsJournal, resolvePhasePlugins, seedHeldBack, skillPluginsOf,
+  type SessionLoads,
+} from '../server/runner/loads.ts';
 import { vettedBash } from '../server/vetted-bash.ts';
 
 const ENV = join(SKILL_DIR, 'scripts', 'plugin-sets.env');

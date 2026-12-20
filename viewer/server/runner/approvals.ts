@@ -57,6 +57,7 @@ import {
 } from '../../shared/door-model.js';
 import { DEFAULT_PORT, PORT_RANGE_SIZE, PORT_RANGE_START, readRegistry } from '../../shared/instances.mjs';
 import { HOST_COMMANDS } from '../../shared/turn-model.js';
+import { CONSOLE_PLUGIN_ID } from './loads.ts';
 import { splitStatements, type Statement } from './liveness.ts';
 import { executedTexts, gitCanonical, readShell, type ShellReading } from './shell-reading.ts';
 
@@ -4716,16 +4717,17 @@ export function ownsSettingsFile(runId: string, name: string): boolean {
 
 /**
  * The run's `enabledPlugins` with one phase's set switched on (measured-console
- * phase 27): the ids `resolvePhasePlugins` enabled, added and never lowering
- * an entry the run's answer turned OFF on purpose (the installed copy of the
- * console's own skill). Absent when neither says anything.
+ * phase 27): the ids `resolvePhasePlugins` enabled, added — a seed entry the
+ * default held back OFF raised for this phase (#751) — and never raising the
+ * entry the run's answer turned OFF on purpose, the installed copy of the
+ * console's own skill. Absent when neither says anything.
  */
 export function withPhasePlugins(
   base: Readonly<Record<string, boolean>> | undefined, ids: readonly string[] | undefined,
 ): Record<string, boolean> | undefined {
   if (!ids?.length) return base ? { ...base } : undefined;
   const out: Record<string, boolean> = { ...(base ?? {}) };
-  for (const id of ids) if (!(id in out)) out[id] = true;
+  for (const id of ids) if (id !== CONSOLE_PLUGIN_ID) out[id] = true;
   return out;
 }
 

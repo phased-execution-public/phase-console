@@ -782,7 +782,7 @@ context_of() {
   rm -f "$f"
   CURL_STUB_EXIT=7 run bash -c "printf '%s' '$(payload SessionStart ',"source":"startup"')' | '$SYS_BASH' '$PE_SCRIPTS/session-hook.sh'"
   f="$(inbox_files "$BATS_TEST_TMPDIR/sd/sessions/inbox")"
-  [[ "$(cat "$f")" != *resume_cost* ]]
+  [[ "$(cat "$f")" != *resume_cost* ]] || false
   node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f"
 }
 

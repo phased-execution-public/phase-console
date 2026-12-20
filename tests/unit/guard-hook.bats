@@ -24,8 +24,8 @@ guard() { printf '%s' "$1" | "$SYS_BASH" "$PE_SCRIPTS/guard-hook.sh"; }
 @test "deleting a test file is denied, by rm and by git rm inside bash -c" {
   run guard '{"tool_name":"Bash","tool_input":{"command":"rm viewer/test/foo.test.ts"}}'
   [ "$status" -eq 0 ]
-  [[ "$output" == *'"permissionDecision":"deny"'* ]]
-  [[ "$output" == *'rule: protected-file'* ]]
+  [[ "$output" == *'"permissionDecision":"deny"'* ]] || false
+  [[ "$output" == *'rule: protected-file'* ]] || false
   run guard '{"tool_name":"Bash","tool_input":{"command":"bash -c '\''git rm -q src/foo.spec.js'\''"}}'
   [ "$status" -eq 0 ]
   [[ "$output" == *'"permissionDecision":"deny"'* ]]
@@ -77,11 +77,11 @@ guard() { printf '%s' "$1" | "$SYS_BASH" "$PE_SCRIPTS/guard-hook.sh"; }
   # …and the classifier lists what they reach.
   run guard "$input"
   [ "$status" -eq 0 ]
-  [[ "$output" == *'"permissionDecision":"deny"'* ]]
-  [[ "$output" == *'card.test.tsx'* ]]
+  [[ "$output" == *'"permissionDecision":"deny"'* ]] || false
+  [[ "$output" == *'card.test.tsx'* ]] || false
   run guard "{\"tool_name\":\"Bash\",\"cwd\":\"$repo\",\"tool_input\":{\"command\":\"git checkout HEAD~1 -- .\"}}"
   [ "$status" -eq 0 ]
-  [[ "$output" == *'whole tree'* ]]
+  [[ "$output" == *'whole tree'* ]] || false
   run guard "{\"tool_name\":\"Bash\",\"cwd\":\"$repo\",\"tool_input\":{\"command\":\"rm -rf node_modules\"}}"
   [ "$status" -eq 0 ]
   [ "$output" = "{}" ]

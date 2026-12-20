@@ -27,9 +27,9 @@ setup() {
 @test "start: a bare word that is no directory is refused, naming the verbs, and boots nothing" {
   run bash "$BOX/start" run clear-streak demo
   [ "$status" -eq 2 ]
-  [[ "$output" == *"'run' is not a directory"* ]]
-  [[ "$output" == *"doctor"* ]]
-  [[ "$output" == *"sessions"* ]]
+  [[ "$output" == *"'run' is not a directory"* ]] || false
+  [[ "$output" == *"doctor"* ]] || false
+  [[ "$output" == *"sessions"* ]] || false
   [[ "$output" != *"RUN "* ]]
 }
 

@@ -363,6 +363,17 @@ export const DEFAULT_COMPACTION = /** @type {const} */ ('native');
  * ≈ 367K; +3.4 % at a 450K point, +13 % at 600K, +28 % at 800K).
  */
 export const DEFAULT_COMPACTION_WINDOW = 350_000;
+/**
+ * The CLI version `--autocompact <auto|tokens>` arrived in (the CLI reference:
+ * "Requires Claude Code v2.1.221 or later"). The console passes it for the
+ * `auto` arm alone (console-token-followups item 6): a size rides
+ * `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which outranks the flag and every
+ * settings file; `auto` cannot ride the variable, and a variable merely
+ * cleared leaves whatever a settings file saved to decide — `/autocompact` and
+ * `/config` save to the config dir's `modelSettings`, so one person's choice in
+ * one session would move every console session started after it.
+ */
+export const AUTOCOMPACT_CLI_FLOOR = '2.1.221';
 /** The CLI's own floor for `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (this was 50,000, under what it honours). */
 export const COMPACTION_WINDOW_MIN = 100_000;
 export const COMPACTION_WINDOW_MAX = 1_000_000;

@@ -160,7 +160,7 @@ EOF
   vin_docs
   # Phase 3 sits between two phases that declare one.
   run pg vin --verify-in 3
-  [[ "$output" != *"services"* ]]
+  [[ "$output" != *"services"* ]] || false
   [[ "$output" != *"phased-execution"* ]]
 }
 

@@ -585,13 +585,20 @@ export function needsConfirm(confirm, tool) {
  * same when both halves are — the question the console asks before it hands a
  * message to a live process (a different answer ends that process at the
  * message boundary), and the one the dock asks before it says a switch waits
- * for the next message.
- * @param {{ model?: string | null, effort?: string | null } | null | undefined} a
- * @param {{ model?: string | null, effort?: string | null } | null | undefined} b
+ * for the next message. Since console-token-followups item 6 a process keeps
+ * its compaction — the arm and the window — with them, so a new window lands
+ * at the next message too; a side that names none (the dock's) is not judged
+ * on it.
+ * @param {{ model?: string | null, effort?: string | null, compaction?: string, compactionWindow?: number | null } | null | undefined} a
+ * @param {{ model?: string | null, effort?: string | null, compaction?: string, compactionWindow?: number | null } | null | undefined} b
  * @returns {boolean}
  */
 export function sameChatPair(a, b) {
-  return (a?.model || null) === (b?.model || null) && (a?.effort || null) === (b?.effort || null);
+  const compacts =
+    !a?.compaction ||
+    !b?.compaction ||
+    (a.compaction === b.compaction && (a.compactionWindow ?? null) === (b.compactionWindow ?? null));
+  return (a?.model || null) === (b?.model || null) && (a?.effort || null) === (b?.effort || null) && compacts;
 }
 
 /**

@@ -536,6 +536,18 @@ test('effort, model, fallback chain and name all reach the child', async () => {
   b.cleanup();
 });
 
+test('an autocompact word reaches the child as --autocompact (console-token-followups item 6)', async () => {
+  const b = bench();
+  await spawnClaude({ prompt: 'BOOT phase 1', cwd: b.dir, env: b.env, autocompact: 'auto' });
+  const argv = b.argv();
+  assert.equal(argv[argv.indexOf('--autocompact') + 1], 'auto');
+  b.cleanup();
+  const quiet = bench();
+  await spawnClaude({ prompt: 'BOOT phase 1', cwd: quiet.dir, env: quiet.env });
+  assert.ok(!quiet.argv().includes('--autocompact'), 'absent when nobody said auto');
+  quiet.cleanup();
+});
+
 test('an effort the CLI would only warn about never leaves this process', async () => {
   const b = bench();
   await spawnClaude({ prompt: 'BOOT phase 1', cwd: b.dir, env: b.env, effort: 'ludicrous' });

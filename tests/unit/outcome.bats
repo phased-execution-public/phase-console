@@ -54,7 +54,7 @@ load ../helpers/outcome_helper
   [ "$status" -eq 0 ]
   assert_contains "$output" 'warning: --watch "config/fleet-pin.yaml:app-prod" will never be checked: no watch scheme'
   assert_contains "$output" 'warning: --watch "date:soon" will never be checked: not an ISO8601 instant'
-  [[ "$output" != *'warning: --watch "gh:acme/app#run/42"'* ]]
+  [[ "$output" != *'warning: --watch "gh:acme/app#run/42"'* ]] || false
   grep -q '"watch": \["gh:acme/app#run/42", "config/fleet-pin.yaml:app-prod", "date:soon"\]' "$PE_OUTCOME_FILE"
 }
 
@@ -257,7 +257,7 @@ load ../helpers/outcome_helper
   assert_contains "$output" "WARNING: unpushed — . is 2 commit(s) ahead of origin/pe/demo."
   grep -q '"status": "partial"' "$PE_OUTCOME_FILE"
   PHASE_OUTCOME_UNPUSHED=0 run pe_outcome demo 4 partial --reason context
-  [[ "$output" != *unpushed* ]]
+  [[ "$output" != *unpushed* ]] || false
   run pe_outcome demo 4 complete
   [[ "$output" != *unpushed* ]]
 }

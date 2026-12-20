@@ -46,7 +46,7 @@ load ../helpers/test_helper
   PE_LINT_FAULT=F17 run pg ml --lint
   [ "$status" -eq 0 ]
   assert_contains "$output" "F17 could not run (exit 133)"
-  [[ "$output" != *"F17 phase 2"* ]]
+  [[ "$output" != *"F17 phase 2"* ]] || false
   # F18 rides the same arm, reads the same span pass, and is not the one that died.
   assert_contains "$output" "F18 phase 4"
 }

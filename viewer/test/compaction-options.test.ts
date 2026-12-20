@@ -22,7 +22,12 @@
  *   CO-7 every phase spawn carries the resolved window and journals
  *        `phase.compaction-arm {arm, mode, window, source}`;
  *   CO-8 the lane's context stages judge the phase's own arm, at the window it compacts at;
- *   CO-9 the compaction hooks ride every run's settings: any phase may compact.
+ *   CO-9 the compaction hooks ride every run's settings: any phase may compact;
+ *   CO-10 `auto` is the CLI's OWN window, by flag (console-token-followups
+ *        item 6): a cleared variable alone left whatever a settings file
+ *        saved to decide, and `/autocompact` or `/config` in any session on
+ *        the same config dir saves one there — `--autocompact auto` beats
+ *        every settings scope; a CLI known to be older than the flag gets none.
  */
 
 // Redirects XDG_STATE_HOME/XDG_CONFIG_HOME before anything resolves them.
@@ -35,10 +40,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  COMPACTION_MODES, COMPACTION_WINDOW_MAX, COMPACTION_WINDOW_MIN, DEFAULT_COMPACTION, DEFAULT_COMPACTION_WINDOW,
+  AUTOCOMPACT_CLI_FLOOR, COMPACTION_MODES, COMPACTION_WINDOW_MAX, COMPACTION_WINDOW_MIN, DEFAULT_COMPACTION, DEFAULT_COMPACTION_WINDOW,
   compactionSizeOf, compactionSpecOf, resolveCompaction,
 } from '../shared/run-settings.js';
-import { compactionEnv } from '../server/runner/errors.ts';
+import { compactionEnv, compactionFlag } from '../server/runner/errors.ts';
 import { parsePlan } from '../server/parse/plan.ts';
 import { driveOnce } from './phase-spawn-env.ts';
 
@@ -390,4 +395,28 @@ test('CO-9: the compaction hooks ride every run’s settings — the default’s
     assert.ok('PreCompact' in hooks && 'PostCompact' in hooks,
       `compaction ${compaction ?? '(the default)'}: any phase may compact, so both hooks are registered`);
   }
+});
+
+/* ------------------------------------------------------------------ *
+ * CO-10 — `auto` by flag
+ * ------------------------------------------------------------------ */
+
+test('CO-10: compactionFlag — `auto` only, and never on a CLI known to be older than the flag', () => {
+  assert.equal(AUTOCOMPACT_CLI_FLOOR, '2.1.221', 'the CLI reference: --autocompact requires v2.1.221 or later');
+  assert.equal(compactionFlag('auto', '2.1.353'), 'auto');
+  assert.equal(compactionFlag('auto', undefined), 'auto', 'an unknown version gets the flag, as --permission-prompts does');
+  assert.equal(compactionFlag('auto', '2.1.220'), null);
+  assert.equal(compactionFlag('native', '2.1.353'), null, 'a size rides the variable, which outranks every flag and file');
+  assert.equal(compactionFlag('console', '2.1.353'), null);
+});
+
+test('CO-10: a phase on `auto` is spawned with --autocompact auto and the variable cleared; a sized arm never with the flag', async () => {
+  const auto = await driveOnce({ compaction: 'auto' }, { cliVersion: async () => '2.1.353' });
+  assert.equal(auto.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined);
+  assert.equal(auto.request.autocompact, 'auto');
+  const native = await driveOnce({}, { cliVersion: async () => '2.1.353' });
+  assert.equal(native.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, '350000');
+  assert.equal(native.request.autocompact, undefined);
+  const old = await driveOnce({ compaction: 'auto' }, { cliVersion: async () => '2.1.200' });
+  assert.equal(old.request.autocompact, undefined, 'the flag would be an unknown option there');
 });

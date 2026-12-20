@@ -82,7 +82,7 @@ load ../helpers/test_helper
 @test "F23: a phase whose verification simply passes says nothing" {
   setup_docs setup-bullet setupb
   run pg setupb --lint
-  [[ "$output" != *"F23 phase 1"* ]]
+  [[ "$output" != *"F23 phase 1"* ]] || false
   [[ "$output" != *"F23 phase 2"* ]]
 }
 
@@ -130,7 +130,7 @@ load ../helpers/test_helper
 @test "--setup: a fenced block's comments and blanks are not commands" {
   setup_docs setup-bullet setupb
   run pg setupb --setup 5
-  [[ "$output" != *"# the stack"* ]]
+  [[ "$output" != *"# the stack"* ]] || false
   [[ "$output" != *"npm test"* ]]
 }
 
@@ -139,7 +139,7 @@ load ../helpers/test_helper
   run pg setupb --lint
   # It ended "…never marks the phase red for" — mid-sentence, in the one line
   # an author reads to decide whether to act on it.
-  [[ "$output" != *"red for"* ]]
+  [[ "$output" != *"red for"* ]] || false
   assert_contains "$output" "can never mark the phase red"
 }
 
@@ -149,7 +149,7 @@ load ../helpers/test_helper
   # Unanchored, `sleep [0-9]` matched the `sleep 5` INSIDE phase 4's
   # `until …; do sleep 5; done` — telling an author to move a fragment of a
   # command into a Setup bullet. F22 now matches at a command HEAD only.
-  [[ "$output" != *"F22 phase 4"* ]]
+  [[ "$output" != *"F22 phase 4"* ]] || false
   # …while the real bring-up, at a head, still fires.
   assert_contains "$output" "F22 phase 2"
 }
@@ -314,8 +314,8 @@ EOF
   run pg deps --lint
   [ "$status" -eq 0 ]
   # (d) control-tower's own shape; (e) the venv made in Setup; (f) the same cd.
-  [[ "$output" != *"F39 phase 4"* ]]
-  [[ "$output" != *"F39 phase 5"* ]]
+  [[ "$output" != *"F39 phase 4"* ]] || false
+  [[ "$output" != *"F39 phase 5"* ]] || false
   [[ "$output" != *"F39 phase 6"* ]]
 }
 
@@ -413,8 +413,8 @@ EOF
   grep -q 'Setup (every phase)' "$f"
   run pg deps --lint
   [ "$status" -eq 0 ]
-  [[ "$output" != *"F39 phase 1:"* ]]
-  [[ "$output" != *"F39 phase 10:"* ]]
+  [[ "$output" != *"F39 phase 1:"* ]] || false
+  [[ "$output" != *"F39 phase 10:"* ]] || false
   # …and a line in another repository still fires.
   assert_contains "$output" "F39 phase 3:"
 }

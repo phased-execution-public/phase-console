@@ -48,8 +48,8 @@ test('third, never reported', () => {});
 TS
   server_suite
   [ "$status" -ne 0 ]
-  [[ "$output" == *"suite gap: test/stops.test.ts stopped part way — 1 of 3 tests reported"* ]]
-  [[ "$output" == *"NOT green"* ]]
+  [[ "$output" == *"suite gap: test/stops.test.ts stopped part way — 1 of 3 tests reported"* ]] || false
+  [[ "$output" == *"NOT green"* ]] || false
   [[ "$output" != *"whole.test.ts"*"gap"* ]]
 }
 

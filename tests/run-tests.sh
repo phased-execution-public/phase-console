@@ -174,6 +174,164 @@ $(awk -v file="$f" '
 }
 guard_bare_bangs
 
+# The bare-[[ guard (#752): bash before 4.1 never lets a failed `[[ … ]]` or
+# `(( … ))` trip errexit, so under bats on macOS /bin/bash 3.2 one can fail its
+# test only as the test's LAST command (its status IS the test's), and `bats`
+# runs on whichever bash is first on PATH. Anywhere else it ends in `|| false`.
+# The awk reads each file as bash does: quotes, comments, heredocs, `$( )`, the
+# conditions of if/while/until (not assertions), `;` and `&&`/`||` lists, so it
+# names the `[[` of `x; [[ … ]]` and of `x || [[ … ]]` too, and a `[[` in a
+# loop, a group or an if body. Pure awk, run always, like the bare-! guard.
+guard_bare_brackets() {
+  local bad=0 findings=""
+  local f
+  for f in "$HERE"/unit/*.bats "$HERE"/integration/*.bats "$HERE"/helpers/*.bash; do
+    [ -f "$f" ] || continue
+    findings="$findings
+$(awk -v file="$f" '
+      function flag(ln) {
+        print file ":" ln ": a bare `[[ … ]]` or `(( … ))` that does not end its test is dead under bats on /bin/bash 3.2 (#752) — end it in `|| false`"
+        bad = 1
+      }
+      # A command starts: a [[ ]] waiting on it ended its test only if this
+      # command is the } that closes a function body.
+      function resolve(w) {
+        if (pend && !(w == "}" && bs[bsp] == "fn")) flag(pend)
+        pend = 0
+      }
+      # An and-or list ends: a [[ ]] that was its last command waits.
+      function endlist() { if (lastb) pend = lastb; lastb = 0; cs = 1; needcmd = 0; neg = 0 }
+      function wordstart(w) {
+        if (redir) { redir = 0; return }
+        if (!cs) { if (fnhdr && w == "{") { bs[++bsp] = "fn"; fnhdr = 0; cs = 1 }; return }
+        resolve(w); needcmd = 0
+        if (w == "!") { neg = 1; return }
+        if (w == "if" || w == "elif" || w == "while" || w == "until") { cond = 1; return }
+        if (w == "then" || w == "do") { cond = 0; return }
+        if (w == "else") return
+        if (w == "{") { bs[++bsp] = fnhdr ? "fn" : "grp"; fnhdr = 0; return }
+        cs = 0; fnname = 0
+        if (w == "}") { if (bsp) bsp--; return }
+        if (w == "[[") { lastb = (cond || neg) ? 0 : NR; neg = 0; inb = 1; return }
+        neg = 0; lastb = 0
+        if (w == "@test" || w == "function") fnhdr = 1
+        else if (w != "" && w !~ /=/) fnname = 1
+      }
+      # A heredoc operator at line[i]: queue its delimiter, return the index past it.
+      function heredoc(i,   j, dash, rest, d) {
+        j = i + 2; dash = 0
+        if (substr(line, j, 1) == "-") { dash = 1; j++ }
+        while (substr(line, j, 1) ~ /[ \t]/) j++
+        rest = substr(line, j)
+        if (match(rest, "^" sq "[^" sq "]*" sq) || match(rest, /^"[^"]*"/)) d = substr(rest, 2, RLENGTH - 2)
+        else if (match(rest, /^\\?[A-Za-z_][A-Za-z0-9_]*/)) { d = substr(rest, 1, RLENGTH); sub(/^\\/, "", d) }
+        else return i + 2
+        hdd[++nhd] = d; hds[nhd] = dash
+        return j + RLENGTH
+      }
+      # A quote, a backtick, $( or an ANSI-C quote opens a context: S single, A ANSI-C, D double,
+      # B backtick, P ( ) or $( ). Inside one nothing is a command of the test.
+      function opens(i,   c, c2) {
+        c = substr(line, i, 1); c2 = substr(line, i + 1, 1)
+        if (c == sq) { ctx[++sp] = "S"; return 1 }
+        if (c == "\"") { ctx[++sp] = "D"; return 1 }
+        if (c == "`") { ctx[++sp] = "B"; return 1 }
+        if (c == "$" && c2 == "(") { ctx[++sp] = "P"; return 2 }
+        if (c == "$" && c2 == sq) { ctx[++sp] = "A"; return 2 }
+        return 0
+      }
+      BEGIN { sq = sprintf("%c", 39); plain = "^[^ \t;&|()<>" sq "\"`\\\\$]+"; cs = 1 }
+      {
+        if (hd) {
+          l = $0
+          if (hds[hd]) sub(/^\t+/, "", l)
+          if (l == hdd[hd]) { if (hd < nhd) hd++; else { hd = 0; nhd = 0 } }
+          next
+        }
+        line = $0; n = length(line); i = 1; cont = 0
+        while (i <= n) {
+          c = substr(line, i, 1); t = ctx[sp]
+          if (t == "S") { k = index(substr(line, i), sq); if (k) { sp--; i += k } else i = n + 1; continue }
+          if (t == "A" || t == "B") {
+            if (c == "\\") i += 2
+            else { if ((t == "A" && c == sq) || (t == "B" && c == "`")) sp--; i++ }
+            continue
+          }
+          if (t == "D") {
+            if (match(substr(line, i), /^[^\\"$`]+/)) { i += RLENGTH; continue }
+            if (c == "\\") { i += 2; continue }
+            if (c == "\"") { sp--; i++; continue }
+            if (c == "`") ctx[++sp] = "B"
+            else if (c == "$" && substr(line, i + 1, 1) == "(") { ctx[++sp] = "P"; i++ }
+            i++; continue
+          }
+          if (t == "P") {
+            if (c == "\\") { i += 2; continue }
+            if (k = opens(i)) { i += k; continue }
+            if (c == "(") { ctx[++sp] = "P"; i++; continue }
+            if (c == ")") { sp--; i++; continue }
+            if (c == "#" && (i == 1 || substr(line, i - 1, 1) ~ /[ \t;&|()<>]/)) break
+            if (substr(line, i, 3) == "<<<") { i += 3; continue }
+            if (substr(line, i, 2) == "<<") { i = heredoc(i); continue }
+            i++; continue
+          }
+          if (c == " " || c == "\t") { inword = 0; i++; continue }
+          if (inb) {   # inside [[ … ]]: only its quotes and its closing ]] count
+            if (!inword && substr(line, i, 2) == "]]" && (i + 2 > n || substr(line, i + 2, 1) ~ /[ \t;&|)<>]/)) { inb = 0; inword = 1; i += 2; continue }
+            inword = 1
+            if (c == "\\") { i += 2; continue }
+            k = opens(i); i += k ? k : 1; continue
+          }
+          if (c == "#" && !inword) break
+          two = substr(line, i, 2)
+          if (two == "&&" || two == "||" || c == "|") { lastb = 0; needcmd = 1; cs = 1; inword = 0; i += (two == "&&" || two == "||" || two == "|&") ? 2 : 1; continue }
+          if (two == ";;") { endlist(); resolve(";;"); inword = 0; i += 2; continue }
+          if (c == ";" || (c == "&" && two != "&>")) { endlist(); inword = 0; i++; continue }
+          if (c == "(") {
+            inword = 0
+            if (cs) {
+              resolve("("); needcmd = 0; cs = 0
+              if (two == "((") { lastb = (cond || neg) ? 0 : NR; ctx[++sp] = "P"; ctx[++sp] = "P"; i += 2 }
+              else { lastb = 0; ctx[++sp] = "P"; i++ }
+              neg = 0; continue
+            }
+            if (fnname && match(substr(line, i), /^\([ \t]*\)/)) { fnhdr = 1; fnname = 0; cs = 1; i += RLENGTH; continue }
+            ctx[++sp] = "P"; i++; continue
+          }
+          if (c == ")") { cs = 1; inword = 0; i++; continue }
+          if (c == "<" || c == ">" || two == "&>") {
+            inword = 0
+            if (substr(line, i, 3) == "<<<") { i += 3; redir = 1; continue }
+            if (two == "<<") { i = heredoc(i); continue }
+            i++; while (substr(line, i, 1) ~ /[<>&|]/) i++
+            redir = 1; continue
+          }
+          if (c == "\\" && i == n) { cont = 1; break }
+          if (!inword) {
+            w = ""
+            if (match(substr(line, i), plain) && (i + RLENGTH > n || substr(line, i + RLENGTH, 1) ~ /[ \t;&|()<>]/)) w = substr(line, i, RLENGTH)
+            wordstart(w); inword = 1
+          }
+          if (c == "\\") { i += 2; continue }
+          if (k = opens(i)) { i += k; continue }
+          if (match(substr(line, i), plain)) i += RLENGTH; else i++
+        }
+        if (sp == 0 && !inb && !cont) { inword = 0; if (!needcmd) endlist() }
+        if (nhd && !hd) hd = 1
+      }
+      END { exit bad }
+    ' "$f")" || bad=1
+  done
+  if [ "$bad" -ne 0 ]; then
+    fail=1
+    echo "== bare [[ ]] assertions =="
+    printf '%s\n' "$findings" | sed '/^$/d'
+  else
+    echo "== bare [[ ]] assertions: clean =="
+  fi
+}
+guard_bare_brackets
+
 if [ -n "$ONLY" ]; then
   only=()
   for f in $ONLY; do

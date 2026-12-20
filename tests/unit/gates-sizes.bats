@@ -31,7 +31,7 @@ load ../helpers/test_helper
   [ "$output" = "ai" ]
   run pg gated --gate-status 2
   [ "$status" -eq 1 ]
-  [[ "$output" == ai:* ]]
+  [[ "$output" == ai:* ]] || false
   run pg gated --lint
   [ "$status" -ne 0 ]
   assert_contains "$output" "phase 2: gate-directive-missing"

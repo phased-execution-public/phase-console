@@ -85,8 +85,8 @@ load ../helpers/test_helper
   setup_docs mcp mcp
   PE_MCP_SERVERS="context7" run pg mcp --lint
   [ "$status" -eq 0 ]
-  [[ "$output" == *"run without them and report it"* ]]
-  [[ "$output" != *"will park at boarding"* ]]
+  [[ "$output" == *"run without them and report it"* ]] || false
+  [[ "$output" != *"will park at boarding"* ]] || false
 
   setup_docs mcp-policy mcp-policy
   PE_MCP_SERVERS="" run pg mcp-policy --lint

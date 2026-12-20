@@ -66,13 +66,15 @@ const finished = (): SpawnOutcome => ({
  */
 export async function driveOnce(
   start: Record<string, unknown> = {}, deps: Record<string, unknown> = {},
-): Promise<{ env: NodeJS.ProcessEnv; journal: (kind: string) => Record<string, unknown>[] }> {
+): Promise<{ env: NodeJS.ProcessEnv; request: SpawnRequest; journal: (kind: string) => Record<string, unknown>[] }> {
   const s = stubPlan();
   try {
     const envs: NodeJS.ProcessEnv[] = [];
+    const requests: SpawnRequest[] = [];
     const events: { event: string; data: Record<string, unknown> }[] = [];
     const spawn: SpawnFn = async (request: SpawnRequest) => {
       envs.push(request.env ?? {});
+      requests.push(request);
       writeFileSync(join(s.state, 'done'), '1\n', { flag: 'a' });
       return finished();
     };
@@ -88,6 +90,7 @@ export async function driveOnce(
     assert.equal(envs.length, 1, 'the phase session, and nothing else');
     return {
       env: envs[0]!,
+      request: requests[0]!,
       journal: (kind) => events
         .filter((e) => e.event === 'run:journal' && e.data.event === kind)
         .map((e) => (e.data.data ?? {}) as Record<string, unknown>),

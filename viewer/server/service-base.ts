@@ -462,7 +462,7 @@ import { IssuesStore, type IssueProvenance } from './issues/index.ts';
 import { planFixesLookup } from './issues/fixes.ts';
 import { pruneMcpConfigs } from './mcp/config.ts';
 import { pruneSettingsFiles, tokenFromSettingsFile, type Approval, type ApprovalEvent, type ManifestCheck } from './runner/approvals.ts';
-import { assertTranscriptLayout, cliVersion, portTranscript } from './accounts/transcripts.ts';
+import { assertTranscriptLayout, cliVersion, findTranscript, portTranscript } from './accounts/transcripts.ts';
 import type { HeadroomVerdict } from './accounts/index.ts';
 import { FULL_FLAGS, installDesktopLauncher, launcherPlan } from './launcher.ts';
 import { Webhooks } from './webhooks.ts';

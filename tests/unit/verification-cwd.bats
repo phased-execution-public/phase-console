@@ -18,7 +18,7 @@ load ../helpers/test_helper
 @test "F18: a declared Verify in silences the phase (nested counts)" {
   setup_docs missing-lead ml
   run pg ml --lint
-  [[ "$output" != *"F18 phase 1"* ]]
+  [[ "$output" != *"F18 phase 1"* ]] || false
   [[ "$output" != *"F18 phase 5"* ]]
 }
 

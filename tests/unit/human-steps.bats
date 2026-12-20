@@ -456,10 +456,10 @@ guided_docs() {
   run pg commented-human-step --lint
   [ "$status" -eq 0 ]
   assert_contains "$output" "LINT OK: commented-human-step"
-  [[ "$output" != *"(F37)"* ]]
-  [[ "$output" != *"F38 "* ]]
-  [[ "$output" != *"F40 "* ]]
-  [[ "$output" != *"F41 "* ]]
+  [[ "$output" != *"(F37)"* ]] || false
+  [[ "$output" != *"F38 "* ]] || false
+  [[ "$output" != *"F40 "* ]] || false
+  [[ "$output" != *"F41 "* ]] || false
   assert_contains "$output" "F43 errand-row-unbound — the ## Operator errands row E-2 has no Human step bullet"
   # E-1 is bound — F43 does not name it (F54 may: its row says a phase and its bullet no start).
   [[ "$output" != *"F43 errand-row-unbound — the ## Operator errands row E-1 "* ]]
@@ -475,8 +475,8 @@ guided_docs() {
   assert_contains "$output" 'F54 errand-due-missing — the ## Operator errands row E-4 says "after 3 · permission", and its Human step bullet names neither due: nor unblocks:, so it is asked at launch, before it can be done; add due: phase:errand-due/3'
   assert_contains "$output" 'row E-1 says "before 2 · permission"'
   assert_contains "$output" 'add unblocks: 2'
-  [[ "$output" != *"row E-2 "* ]]
-  [[ "$output" != *"row E-3 "* ]]
+  [[ "$output" != *"row E-2 "* ]] || false
+  [[ "$output" != *"row E-3 "* ]] || false
   [[ "$output" != *"row E-5 "* ]]
 }
 

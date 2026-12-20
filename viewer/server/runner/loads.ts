@@ -12,7 +12,9 @@
  * answer although the user's settings still carry a spliced entry). The run's
  * `--settings` file names `enabledPlugins`: the installed
  * `phased-execution@phased-execution-public` OFF, so two copies of the skill
- * never load, each seed entry ON, each switched-on personal plugin ON.
+ * never load, each `SEED_DEFAULT` seed entry ON and every other one OFF (#751:
+ * a phase whose kinds bring it switches it on for itself), each switched-on
+ * personal plugin ON.
  * `operator-config` is 8.0's behaviour — none of the three, the config dir
  * decides — kept for a person who wants their own set unattended.
  *
@@ -35,7 +37,9 @@ import { basename, dirname, join } from 'node:path';
 
 import { newestPerPlugin, parseInstalledPlugins } from '../../shared/installed-plugins.js';
 import { AUTOPILOT_LOADS } from '../../shared/prefs-model.js';
-import { entryIsSkill, entryPlugin, pluginEntriesFor, type PLUGIN_MISSING_REASONS, type PluginEntry } from '../../shared/plugin-sets.js';
+import {
+  SEED_DEFAULT, entryIsSkill, entryPlugin, pluginEntriesFor, type PLUGIN_MISSING_REASONS, type PluginEntry,
+} from '../../shared/plugin-sets.js';
 import { parseFrontMatter, scalar } from '../parse/frontmatter.ts';
 import { currentPluginDir } from '../plugin-tree.ts';
 import { SEED_ENV, readSeed, type SeedFacts } from '../seed.ts';
@@ -86,7 +90,17 @@ export type SessionLoads = {
   carriedDeny: string[];
   /** The hook events the user's settings register that a console-set session leaves out, by name — said in `phase.plugins`. */
   userHooksLeftOut: string[];
+  /**
+   * The seed entries `SEED_DEFAULT` held back (#751): OFF in `enabledPlugins`,
+   * their skills not in `skills`, each switched on by a phase whose kinds or
+   * named skills bring it (`resolvePhasePlugins`). `skills` are the entry's
+   * `plugin:name` words, a `!` dropped.
+   */
+  seedHeld?: SeedHeld[];
 };
+
+/** One seed entry the default held back: its `enabledPlugins` id, its plugin and the skills it would carry. */
+export type SeedHeld = { id: string; plugin: string; skills: string[] };
 
 /** A personal plugin switched on for autopilot, with where its config dir installed it (when known). */
 export type PersonalPlugin = { id: string; installPath?: string };
@@ -201,11 +215,17 @@ export function composeLoads(input: {
     missing.push('the console\'s plugin tree for this revision is not built — the installed phased-execution plugin loads instead');
   }
   const env: Record<string, string> = { [PLUGIN_HOOKS_ENV]: '1' };
+  const seedHeld: SeedHeld[] = [];
   if (input.seed) {
     env[SEED_ENV] = input.seed.pluginsDir;
     for (const entry of input.seed.entries) {
-      enabledPlugins[`${entry.name}@${input.seed.marketplace}`] = true;
-      skills.push(...pluginSkills(join(input.seed.dir, entry.installPath), entry.name, entry.skills));
+      const id = `${entry.name}@${input.seed.marketplace}`;
+      const words = pluginSkills(join(input.seed.dir, entry.installPath), entry.name, entry.skills);
+      // OFF by name, not left out: a seed entry the settings do not mention is
+      // the CLI's to decide, and the default is the console's (#751).
+      enabledPlugins[id] = SEED_DEFAULT.includes(entry.name);
+      if (enabledPlugins[id]) skills.push(...words);
+      else seedHeld.push({ id, plugin: entry.name, skills: words.map((word) => word.replace(/!$/, '')) });
     }
   } else {
     missing.push('no plugin seed is built on this machine — phase-console seed build makes one');
@@ -216,7 +236,9 @@ export function composeLoads(input: {
     if (plugin.installPath && existsSync(plugin.installPath)) skills.push(...pluginSkills(plugin.installPath, name));
     else missing.push(`the personal plugin ${plugin.id} is not installed in this console's config dir`);
   }
-  for (const word of observed) skills.push(word);
+  // A skill another session reported from a held-back entry it had switched
+  // on is that session's, never every session's.
+  for (const word of observed) if (!seedHeld.some((one) => word.startsWith(`${one.plugin}:`))) skills.push(word);
   // One word per skill: a `!` from any source wins, since the CLI refuses it.
   const byName = new Map<string, string>();
   for (const word of skills) {
@@ -233,6 +255,7 @@ export function composeLoads(input: {
     missing,
     carriedDeny: [...(input.user?.deny ?? [])],
     userHooksLeftOut: [...(input.user?.hookEvents ?? [])],
+    ...(seedHeld.length ? { seedHeld } : {}),
   };
 }
 
@@ -394,6 +417,15 @@ export function resolvePhasePlugins(input: {
       if (skill) { out.missing.push({ name: entry.name, reason: 'skill-not-carried' }); return; }
       out.already.push(entry.name); loads(entry); return;
     }
+    // A seed entry the default held back (#751): its seed copy, switched on
+    // for this phase — never an installed copy beside it, as above.
+    const held = plugin ? input.loads?.seedHeld?.find((one) => one.plugin === plugin) : undefined;
+    if (held) {
+      if (skill && !held.skills.includes(entry.name)) { out.missing.push({ name: entry.name, reason: 'skill-not-carried' }); return; }
+      if (!out.enabled.includes(held.id)) out.enabled.push(held.id);
+      loads(entry);
+      return;
+    }
     const install = plugin ? input.installed.find((id) => id.split('@')[0] === plugin) : undefined;
     if (install) {
       if (!out.enabled.includes(install)) out.enabled.push(install);
@@ -413,6 +445,29 @@ export function resolvePhasePlugins(input: {
     resolveEntry({ name, edition: 'pro', unattended: 'ready' });
   }
   return out;
+}
+
+/**
+ * The plugins of the seed entries the default held back that a phase's set did
+ * not switch on (#751) — `phase.plugins`' `seedHeld`, so a session's journal
+ * says what its boot did not list. Names only.
+ */
+export function seedHeldBack(loads: SessionLoads | null, set: PhasePluginSet | null | undefined): string[] {
+  return (loads?.seedHeld ?? []).filter((one) => !set?.enabled.includes(one.id)).map((one) => one.plugin);
+}
+
+/**
+ * The plugins F47 reads a qualified `plugin:skill` as loadable by
+ * (`PE_SKILL_PLUGINS`, steady-console phase 31, N-17): the config dir's
+ * installs by name, and the seed entries the default held back (#751) — a
+ * phase that names one of their skills switches the seed copy on for itself.
+ * Undefined unless the console owns the set (`console-set`).
+ */
+export function skillPluginsOf(loads: SessionLoads, installed: readonly string[]): string[] | undefined {
+  if (loads.mode !== 'console-set') return undefined;
+  const names = installed.map((id) => id.split('@')[0]!);
+  for (const one of loads.seedHeld ?? []) if (!names.includes(one.plugin)) names.push(one.plugin);
+  return names;
 }
 
 /** The ids `installed_plugins.json` in `configDir` names, newest install per plugin; none when unreadable. */

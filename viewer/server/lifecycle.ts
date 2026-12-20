@@ -99,18 +99,34 @@ export type ShutdownContext = {
 export type ShutdownHandler = (context: ShutdownContext) => Promise<void> | void;
 
 const handlers = new Map<string, ShutdownHandler>();
+/**
+ * The handlers that only flush on the way out (9.3.0): the drain runs them like any other, but they
+ * are not work a restart must wait for. The OpenTelemetry receiver is made at boot since #749 and
+ * writes its held rows when the console stops; counted by `hasShutdownWork()`, it read as "a run
+ * is checkpointing" and refused every Restart press.
+ */
+const flushOnly = new Set<string>();
 
-/** Register cleanup that must finish before the process exits. Idempotent by name. */
-export function onShutdown(name: string, handler: ShutdownHandler): void {
+/**
+ * Register cleanup that must finish before the process exits. Idempotent by name; the latest call
+ * says whether it is busy work. `busy: false` marks a flush that runs in the drain but never
+ * holds a restart back.
+ */
+export function onShutdown(name: string, handler: ShutdownHandler, options: { busy?: boolean } = {}): void {
   handlers.set(name, handler);
+  if (options.busy === false) flushOnly.add(name);
+  else flushOnly.delete(name);
 }
 
 export function offShutdown(name: string): void {
   handlers.delete(name);
+  flushOnly.delete(name);
 }
 
+/** Whether something is mid-work that a restart would cut: every handler but the flush-only ones. */
 export function hasShutdownWork(): boolean {
-  return handlers.size > 0;
+  for (const name of handlers.keys()) if (!flushOnly.has(name)) return true;
+  return false;
 }
 
 /**
@@ -629,6 +645,7 @@ export async function runShutdownHandlers(
 ): Promise<void> {
   const pending = [...handlers.entries()];
   handlers.clear();
+  flushOnly.clear();
 
   await Promise.all(pending.map(async ([name, handler]) => {
     const started = Date.now();

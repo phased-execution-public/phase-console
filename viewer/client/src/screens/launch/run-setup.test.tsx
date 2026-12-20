@@ -377,6 +377,34 @@ describe('the payloads', () => {
     expect(set.ladderPerPhaseRungs).toBe(0);
   });
 
+  it('compaction is said when it is not native, the default; a run that exists hears it either way', () => {
+    // console-token-usage C1: the console names the window now, at 350,000.
+    expect(EMPTY.compaction).toBe('native');
+    expect('compaction' in buildRunPayload('start', values(), { slug: 'alpha' })).toBe(false);
+    expect(buildRunPayload('start', values({ compaction: 'auto' }), { slug: 'alpha' }).compaction).toBe(
+      'auto',
+    );
+    expect(buildRunPayload('start', values({ compaction: 'console' }), { slug: 'alpha' }).compaction).toBe(
+      'console',
+    );
+    expect(buildRunPayload('live', values(), { slug: 'alpha', run: RUN }).compaction).toBe('native');
+  });
+
+  it('claude.ai connectors ride a launch only when on, and a run that exists hears off too', () => {
+    // console-token-usage C2: absent is off — the run's sessions keep them out.
+    expect(EMPTY.claudeAiConnectors).toBe(false);
+    expect('claudeAiConnectors' in buildRunPayload('start', values(), { slug: 'alpha' })).toBe(false);
+    expect(
+      buildRunPayload('start', values({ claudeAiConnectors: true }), { slug: 'alpha' }).claudeAiConnectors,
+    ).toBe(true);
+    // Off is how a live sheet takes them back out; omitted, it never could.
+    expect(buildRunPayload('live', values(), { slug: 'alpha', run: RUN }).claudeAiConnectors).toBe(false);
+    expect(
+      buildRunPayload('live', values({ claudeAiConnectors: true }), { slug: 'alpha', run: RUN })
+        .claudeAiConnectors,
+    ).toBe(true);
+  });
+
   it('a recovery ticket merges the attached defaults into the skills it sends', () => {
     const body = buildTicket(
       'recovery',

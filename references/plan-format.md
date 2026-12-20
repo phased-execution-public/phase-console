@@ -194,6 +194,17 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
    stronger model on a retry) or `pinned` (every attempt keeps the phase's model); a phase's
    `- **Model policy:**` bullet overrides the line, and `--model-policy [N]` reads the answer back as
    `ladder|pinned<TAB>phase|plan` (silence: the run's `modelPolicy`, then `ladder`).
+   **`Compaction:`** — who compacts every phase's sessions, and at what window (console-token-usage C1):
+   `native [<size>]` (the CLI compacts at the size, capped at the model's window — with none named, the
+   run's `compactionWindow`, else `350k`), `auto` (the CLI's own tuned window: since CLI 2.1.334, 400K on a 1M model), `console` (the CLI
+   is told the model's whole window, so the console's 0.6× notice and 0.8× checkpoint come first),
+   `alternate` (odd phases `native`), or a bare `<size>` — `native` at it. A size is a token count or
+   `<n>k` / `<n>m` (`350000`, `350k`, `1m`) from 100,000, the CLI's floor, to 1,000,000; a spec that is
+   none (`native 50k`, `auto 300k`, a word off the list) is silence. A phase's `- **Compaction:**` bullet
+   overrides the line, and a bullet that names no size takes the line's. Only the console reads it —
+   there is no `phase-graph.sh` flag. Resolution, strongest first: the operator's per-phase choice, the
+   bullet, the line, the run's `compaction` / `compactionWindow`, then `native` at 350,000; each phase
+   spawn journals the answer (`phase.compaction-arm`).
    **`Subagent model:`** — the model a session's subagents run (its first word, as `- **Model:**` is
    read); a phase's `- **Subagent model:**` bullet overrides the line, and `--subagent-model [N]` reads
    it back as `model<TAB>phase|plan` (silence: nothing — the session's own default). Two per-phase
@@ -603,6 +614,9 @@ scripts/close-plan.sh <slug> --reopen                           # → active, fi
      the run, then these bullets, then the run's defaults — **per field**. The model may sit anywhere in
      the line (`**Model:** Opus — the hard reasoning`, `**Model:** claude-opus-5[1m]`); anything
      unrecognised is ignored. A `[1m]` phase is budgeted by its window, so it batches differently.
+     `- **Compaction:** native 300k` (or `auto`, `console`, `alternate`, a bare size) — who compacts
+     THIS phase's sessions, over the plan's `**Compaction:**` line (§Session budget has the grammar);
+     only the operator's per-phase choice outranks it.
      `- **MCP:** \`server\`, \`server\`` — servers THIS phase needs beyond the plan's (`playwright` for a
      browser phase, `sentry` for triage): backticked registry ids, **unioned** with the plan-wide line.
      An operator may add more for one run, never untick what the plan named.

@@ -316,15 +316,18 @@ const HUMAN_STEP_WORDS: Readonly<Record<(typeof HUMAN_STEP_MODES)[number], strin
   defer: 'Keep the session waiting on the step',
 };
 const COMPACTION_WORDS: Readonly<Record<RunSetupValues['compaction'], string>> = {
+  native: 'The CLI, at the window below (the default)',
+  auto: 'The CLI, at its own window',
   console: 'The console (its checkpoints)',
-  native: 'The CLI',
   alternate: 'Alternate phases (odd phases the CLI)',
 };
 
 /**
  * The platform's pieces (measured-console phase 12): how a session meets a
- * person's step, and who compacts a long one — the console's checkpoints or
- * the CLI's own compaction at a window. Each lands on the next phase to board.
+ * person's step, and who compacts a long one — the CLI at the window the
+ * console names (the default since console-token-usage C1), the CLI at its own,
+ * or the console's checkpoints. Each lands on the next phase to board, and a
+ * plan's `**Compaction:**` line or bullet, or a phase's own choice, outranks it.
  */
 export function PlatformSection() {
   const f = useSetupForm();
@@ -354,7 +357,7 @@ export function PlatformSection() {
       {f.on('compaction') && (
         <SelectField
           label="Who compacts a long session"
-          hint="The console checkpoints a session as its context fills. The CLI compacts it in place at the window below. Alternate phases runs odd phases on the CLI's, so the run can compare the two."
+          hint="The CLI compacts a session in place at the window below, capped at the model's own — the default. At its own window, the CLI picks (400,000 tokens on a 1M model since CLI 2.1.334). The console checkpoints a session as its context fills, and the CLI is told the model's whole window so it cannot compact first. Alternate phases runs odd phases on the CLI's, so the run can compare the two. A plan's Compaction line or a phase's own choice outranks this."
           source={f.src('compaction')}
           effect={f.fx('compaction')}
           value={values.compaction}
@@ -365,7 +368,7 @@ export function PlatformSection() {
       {f.on('compactionWindow') && (
         <NumberField
           label="The CLI compacts at (tokens)"
-          hint={`Used only when the CLI compacts. Empty keeps the console's ${DEFAULT_COMPACTION_WINDOW.toLocaleString('en-US')}.`}
+          hint={`Used when the CLI compacts at the console's window, from ${COMPACTION_WINDOW_MIN.toLocaleString('en-US')} (the CLI's floor) up. Empty keeps the console's ${DEFAULT_COMPACTION_WINDOW.toLocaleString('en-US')}, the measured optimum.`}
           source={f.src('compactionWindow')}
           effect={f.fx('compactionWindow')}
           error={f.errors.compactionWindow}
@@ -1123,7 +1126,8 @@ export function SkillsSection() {
 export function McpSection() {
   const f = useSetupForm();
   const { values, planMcp } = f;
-  if (!f.on('mcpServers') && !f.on('mcpPolicy')) return null;
+  const Bool = f.Bool;
+  if (!f.on('mcpServers') && !f.on('mcpPolicy') && !f.on('claudeAiConnectors')) return null;
   return (
     <div className="flex flex-col gap-3">
       {f.on('mcpServers') && (
@@ -1164,6 +1168,20 @@ export function McpSection() {
             ['require', 'Park the phase'],
           ]}
           onChange={(next) => f.set('mcpPolicy', next as RunSetupValues['mcpPolicy'])}
+        />
+      )}
+      {/* The account's own connectors, beside the servers a run names
+          (console-token-usage C2): off, every session is started with
+          ENABLE_CLAUDEAI_MCP_SERVERS=false, because an empty server list does
+          not keep them out and their instructions ride every call. */}
+      {f.on('claudeAiConnectors') && (
+        <Bool
+          label="claude.ai connectors"
+          hint="Lets this run's sessions load the claude.ai connectors of the account they run as. Off, each session is started without them: their instructions are read on every call, and one connector's measured 32 KB. A phase can say otherwise for itself, under Per phase."
+          source={f.src('claudeAiConnectors')}
+          effect={f.fx('claudeAiConnectors')}
+          value={values.claudeAiConnectors}
+          onChange={(next) => f.set('claudeAiConnectors', next)}
         />
       )}
     </div>

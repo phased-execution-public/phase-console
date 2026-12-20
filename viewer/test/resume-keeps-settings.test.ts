@@ -280,6 +280,15 @@ test('RS-1: a resume that NAMES a setting passes it; a fresh start keeps the doo
     const fresh = starts[2];
     assert.equal(fresh.resumeRunId, undefined);
     assert.equal(fresh.permissionProfile, 'guarded', 'a fresh start that names no profile is guarded');
+
+    // claude.ai connectors (console-token-usage C2): a boolean travels, both
+    // ways; anything else is silence, never a guess that lets them in.
+    await call(svc, '/api/run/alpha/start', { resumeRunId: run.id, claudeAiConnectors: true });
+    assert.equal(starts[3].claudeAiConnectors, true);
+    await call(svc, '/api/run/alpha/start', { resumeRunId: run.id, claudeAiConnectors: false });
+    assert.equal(starts[4].claudeAiConnectors, false);
+    await call(svc, '/api/run/alpha/start', { resumeRunId: run.id, claudeAiConnectors: 'yes' });
+    assert.equal(starts[5].claudeAiConnectors, undefined);
   } finally {
     svc.close();
   }

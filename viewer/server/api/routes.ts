@@ -833,10 +833,17 @@ function phaseOptionsProblem(value: unknown): string | null {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Record<string, unknown>;
     const problem = modelProblem(item.model, `phase ${key} model`)
-      ?? effortProblem(item.effort, `phase ${key} effort`);
+      ?? effortProblem(item.effort, `phase ${key} effort`)
+      // console-token-usage C1: the run door's own words and bounds, per phase.
+      ?? wordProblem(item.compaction, `phase ${key} compaction`, COMPACTION_MODES)
+      ?? intProblem(item.compactionWindow, `phase ${key} compactionWindow`, COMPACTION_WINDOW_MIN, COMPACTION_WINDOW_MAX);
     if (problem) return problem;
     if (item.autoApprove !== undefined && typeof item.autoApprove !== 'boolean') {
       return `phase ${key} autoApprove must be true or false.`;
+    }
+    // …and C2: a phase's claude.ai connectors are a choice either way, never a guess.
+    if (item.claudeAiConnectors !== undefined && typeof item.claudeAiConnectors !== 'boolean') {
+      return `phase ${key} claudeAiConnectors must be true or false.`;
     }
   }
   return null;
@@ -914,6 +921,19 @@ function onePhaseOptions(raw: unknown, service: Service): PhaseOptions {
   // and "not in this phase" are each a choice about one phase's work, and
   // silence is what inherits the run's answer.
   if (typeof item.ultracode === 'boolean') option.ultracode = item.ultracode;
+  // Who compacts this phase and at what window (console-token-usage C1): each
+  // kept only when it is a word of the vocabulary or a whole number inside the
+  // CLI's bounds — the most specific of `resolveCompaction`'s five levels.
+  if ((COMPACTION_MODES as readonly unknown[]).includes(item.compaction)) {
+    option.compaction = item.compaction as CompactionMode;
+  }
+  const window = item.compactionWindow === '' || item.compactionWindow === null ? Number.NaN : Number(item.compactionWindow);
+  if (Number.isInteger(window) && window >= COMPACTION_WINDOW_MIN && window <= COMPACTION_WINDOW_MAX) {
+    option.compactionWindow = window;
+  }
+  // claude.ai connectors (C2): both values, `ultracode`'s reason — "not in
+  // this phase" under a run that loads them is a choice.
+  if (typeof item.claudeAiConnectors === 'boolean') option.claudeAiConnectors = item.claudeAiConnectors;
   return option;
 }
 
@@ -4928,6 +4948,10 @@ async function routeApi(
               ...('humanStepMode' in body ? { humanStepMode: body.humanStepMode ? body.humanStepMode as HumanStepMode : null } : {}),
               ...('compaction' in body ? { compaction: body.compaction ? body.compaction as CompactionMode : null } : {}),
               ...('compactionWindow' in body ? { compactionWindow: numberOrNull(body.compactionWindow) } : {}),
+              // claude.ai connectors (console-token-usage C2): a boolean or
+              // nothing, `ultracode`'s posture — a typo must never be the reason
+              // a run's sessions carry an account's connectors.
+              claudeAiConnectors: typeof body.claudeAiConnectors === 'boolean' ? body.claudeAiConnectors : undefined,
               qaMaxRounds: body.qaMaxRounds === undefined || body.qaMaxRounds === null || body.qaMaxRounds === ''
                 ? undefined
                 : Number(body.qaMaxRounds),
@@ -5768,6 +5792,9 @@ async function routeApi(
               ...('humanStepMode' in body ? { humanStepMode: body.humanStepMode ? body.humanStepMode as HumanStepMode : null } : {}),
               ...('compaction' in body ? { compaction: body.compaction ? body.compaction as CompactionMode : null } : {}),
               ...('compactionWindow' in body ? { compactionWindow: numberOrNull(body.compactionWindow) } : {}),
+              // claude.ai connectors (console-token-usage C2), both directions
+              // mid-run: `false` keeps them out from the next spawn.
+              ...(typeof body.claudeAiConnectors === 'boolean' ? { claudeAiConnectors: body.claudeAiConnectors } : {}),
               // Both directions mid-run, like `qaModel`/`qaEffort` above: a
               // value off the vocabulary clears the override rather than
               // setting one, and `null` on the round budget is a real value

@@ -639,7 +639,9 @@ test('#79: an undelivered wrap-up journals WHY, and is retried on each usage eve
       return ok();
     };
     const { instance, events } = runner(r, spawn, { phaseDefaults: () => ({ model: 'opus' }) });
-    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] });
+    // The wrap-up and the checkpoint are the `console` arm's lines since
+    // console-token-usage C1, when `native` became the default.
+    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1], compaction: 'console' });
     await instance.wait();
 
     assert.equal(calls, 1);
@@ -680,7 +682,8 @@ test('#79: the retries stop where the checkpoint fires — the backstop, not a s
       return ok({ sessionId: 'sess-fresh' });
     };
     const { instance, events } = runner(r, spawn, { phaseDefaults: () => ({ model: 'opus' }) });
-    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] });
+    // The `console` arm's checkpoint (console-token-usage C1): see the test above.
+    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1], compaction: 'console' });
     await instance.wait();
 
     const mark = instance.current()!.phases['1'].contextWrapup;

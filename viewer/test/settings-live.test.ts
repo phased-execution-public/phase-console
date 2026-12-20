@@ -378,12 +378,19 @@ test('SL-10: humanStepMode, compaction and compactionWindow — words and bounds
   const state = {} as RunState;
   applySessionEnvSettings(state, { humanStepMode: 'park', compaction: 'alternate', compactionWindow: 400_000 });
   assert.deepEqual([state.humanStepMode, state.compaction, state.compactionWindow], ['park', 'alternate', 400_000]);
+  // console-token-usage C1: `native` is the default now, and `console` a choice.
   applySessionEnvSettings(state, { compaction: 'console', compactionWindow: 350_000 });
-  assert.equal(state.compaction, undefined, '`console` is the default — stored as no key');
-  assert.equal(state.compactionWindow, undefined, 'so is the shipped window');
-  applySessionEnvSettings(state, { humanStepMode: 'sometimes' as never, compactionWindow: 10 });
+  assert.equal(state.compaction, 'console', '`console` is a run’s own word now');
+  assert.equal(state.compactionWindow, undefined, 'the shipped window is stored as no key');
+  applySessionEnvSettings(state, { compaction: 'auto' });
+  assert.equal(state.compaction, 'auto');
+  applySessionEnvSettings(state, { compaction: 'native' });
+  assert.equal(state.compaction, undefined, '`native` is the default — stored as no key');
+  applySessionEnvSettings(state, { compactionWindow: 100_000 });
+  assert.equal(state.compactionWindow, 100_000, 'the CLI’s floor is a window');
+  applySessionEnvSettings(state, { humanStepMode: 'sometimes' as never, compactionWindow: 99_999 });
   assert.equal(state.humanStepMode, undefined, 'a word off the list clears');
-  assert.equal(state.compactionWindow, undefined, 'a window out of bounds clears');
+  assert.equal(state.compactionWindow, undefined, 'a window under the CLI’s floor clears');
   // Absent, the CLI decides: defer at the floor, park below it or unknown.
   assert.equal(humanStepModeFor(undefined, `${DEFER_CLI_FLOOR} (Claude Code)`), 'defer');
   assert.equal(humanStepModeFor(undefined, '2.1.305'), 'park');
@@ -398,10 +405,14 @@ test('SL-11: the compaction arms — native carries the window, alternate gives 
   const { contextStageFor } = await import('../server/runner/usage.ts');
   assert.deepEqual([1, 2, 3, 4].map((phase) => compactionArm({ mode: 'alternate', phase })), ['native', 'console', 'native', 'console']);
   assert.equal(compactionArm({ mode: 'native', phase: 2 }), 'native');
-  assert.equal(compactionArm({ mode: undefined, phase: 3 }), 'console');
+  assert.equal(compactionArm({ mode: 'auto', phase: 2 }), 'auto');
+  assert.equal(compactionArm({ mode: 'console', phase: 3 }), 'console');
+  assert.equal(compactionArm({ mode: undefined, phase: 3 }), 'native', 'silence is the default arm, native (console-token-usage C1)');
   assert.deepEqual(compactionEnv('native', 350_000), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '350000' });
-  assert.ok('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in compactionEnv('console', 350_000) && compactionEnv('console', 350_000).CLAUDE_CODE_AUTO_COMPACT_WINDOW === undefined,
-    'console clears an inherited window');
+  assert.deepEqual(compactionEnv('console', 1_000_000), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000' },
+    'console names the model’s own window, so the CLI cannot compact before the console’s lines');
+  assert.ok('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in compactionEnv('auto', null) && compactionEnv('auto', null).CLAUDE_CODE_AUTO_COMPACT_WINDOW === undefined,
+    'auto clears an inherited window');
   assert.equal(contextStageFor(850_000, 1_000_000, 'console'), 'checkpoint');
   assert.equal(contextStageFor(850_000, 1_000_000, 'native'), 'wrap-up', 'native: no checkpoint, the notice instead');
   assert.equal(contextStageFor(100_000, 1_000_000, 'native'), 'ok');
@@ -440,6 +451,71 @@ test('SL-12: the compaction hooks ride a native-capable run’s settings, and jo
     { ...compaction?.data, at: undefined },
     { trigger: 'auto', before: 340_000, after: 41_000, recacheTokens: 39_500, at: undefined, sessionId: 's3', arm: 'native' },
   );
+});
+
+/* ------------------------------------------------------------------ *
+ * console-token-usage C1, C2 — what a run and a phase may say
+ * ------------------------------------------------------------------ */
+
+test('SL-14: claudeAiConnectors — on both lists, live from the next phase; on stored as true, off as no key, both ways through the door', async () => {
+  const { RUN_START_FIELDS } = await import('../shared/run-settings.js');
+  assert.ok(RUN_SETTINGS_FIELDS.includes('claudeAiConnectors' as never) && RUN_START_FIELDS.includes('claudeAiConnectors' as never));
+  assert.equal((SETTING_EFFECTS as Record<string, string>).claudeAiConnectors, 'next-phase');
+  const state = {} as RunState;
+  applySettings(state, { claudeAiConnectors: true });
+  assert.equal(state.claudeAiConnectors, true);
+  applySettings(state, { claudeAiConnectors: false });
+  assert.equal(state.claudeAiConnectors, undefined, 'off is the default — stored as no key');
+  assert.equal(newRun({ slug: 'alpha', root: '/x', claudeAiConnectors: true }).claudeAiConnectors, true, 'a launch that turned them on');
+  assert.equal('claudeAiConnectors' in newRun({ slug: 'alpha', root: '/x', claudeAiConnectors: false }), false);
+
+  const { root, cleanup } = scratch();
+  try {
+    const svc = service(root);
+    const run = storedRun(root);
+    const on = await post(svc, '/api/run/alpha/settings', { claudeAiConnectors: true });
+    assert.equal(on.status, 200, JSON.stringify(on.body));
+    assert.equal(readRun(root, run.id).claudeAiConnectors, true);
+    const off = await post(svc, '/api/run/alpha/settings', { claudeAiConnectors: false });
+    assert.equal(off.status, 200, JSON.stringify(off.body));
+    assert.equal(readRun(root, run.id).claudeAiConnectors, undefined);
+  } finally { cleanup(); }
+});
+
+test('SL-15: a phase’s compaction, window and connectors — kept when valid, both booleans stored, a bad one refused by name', async () => {
+  const { PHASE_OPTION_FIELDS } = await import('../shared/run-settings.js');
+  for (const field of ['compaction', 'compactionWindow', 'claudeAiConnectors']) {
+    assert.ok(PHASE_OPTION_FIELDS.includes(field as never), field);
+  }
+  const { root, cleanup } = scratch();
+  try {
+    const svc = service(root);
+    const run = storedRun(root);
+    const options = {
+      1: { compaction: 'console', claudeAiConnectors: false },
+      2: { compaction: 'native', compactionWindow: 300_000, claudeAiConnectors: true },
+      3: { compactionWindow: '450000' },
+    };
+    const good = await post(svc, '/api/run/alpha/settings', { phaseOptions: options });
+    assert.equal(good.status, 200, JSON.stringify(good.body));
+    assert.deepEqual(readRun(root, run.id).phaseOptions, {
+      1: { compaction: 'console', claudeAiConnectors: false },
+      2: { compaction: 'native', compactionWindow: 300_000, claudeAiConnectors: true },
+      3: { compactionWindow: 450_000 },
+    }, '"not in this phase" is kept: false is a choice');
+    for (const [option, says] of [
+      [{ compaction: 'pigeon' }, /phase 2 compaction must be one of: native, auto, console, alternate/],
+      [{ compactionWindow: 50_000 }, /phase 2 compactionWindow must be a whole number between 100000 and 1000000/],
+      [{ compactionWindow: '300k' }, /phase 2 compactionWindow must be a whole number/],
+      [{ claudeAiConnectors: 'yes' }, /phase 2 claudeAiConnectors must be true or false/],
+    ] as const) {
+      const bad = await post(svc, '/api/run/alpha/settings', { phaseOptions: { 2: option } });
+      assert.equal(bad.status, 400, JSON.stringify(bad.body));
+      assert.match(String(bad.body.error), says);
+    }
+    assert.deepEqual(readRun(root, run.id).phaseOptions?.['2'], { compaction: 'native', compactionWindow: 300_000, claudeAiConnectors: true },
+      'a refused patch changes nothing');
+  } finally { cleanup(); }
 });
 
 test('SL-13: a resumed session’s own resume cost reaches its phase — record.resumeCost, phase.resume-cost, and the next brief’s words', async () => {

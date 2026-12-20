@@ -644,9 +644,13 @@ which.
 Four settings, new in 9.0, decide how a run's sessions live; each is on the launch form and under
 Settings ▸ Automation's defaults, and `docs/controls.md` says the whole of each.
 
-- **`compaction`** — `console` (the default) wraps a session up at 0.6× of its window and checkpoints
-  it at 0.8×; `native` lets Claude Code compact at `compactionWindow` (350,000), journalled
-  `phase.compaction`; `alternate` gives odd phases `native`.
+- **`compaction`** — `native` (the default since 9.2) lets Claude Code compact at `compactionWindow`
+  (350,000, capped at the model's window), journalled `phase.compaction`; `auto` leaves Claude Code its
+  own window; `console` gives Claude Code the model's whole window, so the console wraps a session up at
+  0.6× and checkpoints it at 0.8× first; `alternate` gives odd phases `native`. A plan's
+  `**Compaction:**` line or bullet, or a per-phase choice, outranks the run's word. Beside it,
+  **`claudeAiConnectors`** — off unless turned on: sessions are spawned with
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so an account's claude.ai connectors stay out.
 - **`humanStepMode`** — `defer` (the default on a CLI at 2.1.306 or later) pauses the session at its
   `needs-human` call and carries the SAME session on from that call once the person's check passes;
   `park` ends the turn and resumes the phase, as 8.0 did.

@@ -5444,9 +5444,17 @@ export abstract class ServiceBase {
         const mode = permissionModeFor(plan, phase)?.value;
         // …and the model policy the same way (#91): the bullet, else the line.
         const modelPolicy = modelPolicyFor(plan, phase)?.value;
+        // …and the compaction (console-token-usage C1): both levels as read,
+        // because `resolveCompaction` ranks the bullet over the line and lets a
+        // bullet that names no size take the line's.
+        const compaction = {
+          ...(detail.compaction ? { phase: detail.compaction } : {}),
+          ...(plan.sessionBudget.compaction ? { plan: plan.sessionBudget.compaction } : {}),
+        };
         return {
           model: modelAlias(detail.model), effort: effortOf(detail.effort),
           ...(mode ? { permissionMode: mode } : {}), ...(modelPolicy ? { modelPolicy } : {}),
+          ...(compaction.phase || compaction.plan ? { compaction } : {}),
         };
       },
       // What the PLAN says this phase needs — its §Session budget line unioned

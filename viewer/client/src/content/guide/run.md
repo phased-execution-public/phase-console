@@ -64,7 +64,8 @@ flat.
 | **Max parallel**, **Stop after N failures**, **Queue priority**, **Start after (optional)**, **Only these phases**, **Per-phase overrides** | How much runs at once, what stops it, when it begins, and what it is allowed to touch. |
 | **Auto-recover halts** | Whether the ladder climbs by itself when a phase stops. |
 | **When a phase needs a person** | *Defer* keeps the session waiting at its call and carries it on with your answer, the same session; *Park* ends it and resumes the phase once the step is done. Left empty, it defers on a CLI that can (2.1.306 or later), else parks. |
-| **Who compacts a long session** and **The CLI compacts at (tokens)** | The console checkpoints a session as its context fills (the default); or the CLI compacts it in place at the window (350,000 unless you say); or odd phases take the CLI's way, so one run compares the two. |
+| **Who compacts a long session** and **The CLI compacts at (tokens)** | The CLI compacts a session in place at the window (350,000 unless you say, from 100,000, never past the model's own) — the default; or at its own window, which it tunes itself; or the console checkpoints the session as its context fills, the CLI told the model's whole window so it cannot compact first; or odd phases take the CLI's way, so one run compares the two. A plan's `**Compaction:**` line, a phase's bullet, or a choice under *Per phase* outranks this for the phases it names. |
+| **claude.ai connectors** | Whether the sessions load the claude.ai connectors of the account they run as. Off unless you turn it on: their instructions are read on every call. *Per phase* can let them in, or keep them out, for one phase. |
 
 Settings ▸ Automation holds the defaults these forms open with; each launch can override them for
 itself.

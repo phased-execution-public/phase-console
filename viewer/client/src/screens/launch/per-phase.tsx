@@ -30,6 +30,7 @@ import { TBody, TD, TH, THead, TR, Table, TableWrap, stickyHeadCell } from '@/ui
 import { useTableFit } from '@/ui/grid/layout';
 import { cn } from '@/lib/cn';
 import { usePhone } from '@/lib/media';
+import { COMPACTION_MODES, COMPACTION_WINDOW_MAX, COMPACTION_WINDOW_MIN } from '@shared/run-settings.js';
 import { EFFORTS } from './model/defaults';
 import { SkillPicker } from './skill-picker';
 import { McpPicker } from './mcp-picker';
@@ -43,6 +44,14 @@ import {
   type PhaseChoice,
 } from './model/phase-choices';
 import type { AccountView, McpServerView, PhaseOptions, PhaseView, SkillInfo } from '@/data/api';
+
+/** How each compaction arm reads in a phase's own select (console-token-usage C1). */
+const PHASE_COMPACTION_WORDS: Readonly<Record<(typeof COMPACTION_MODES)[number], string>> = {
+  native: 'the CLI, at the window here (or the run’s)',
+  auto: 'the CLI, at its own window',
+  console: 'the console’s checkpoints',
+  alternate: 'alternate — the CLI on odd phases',
+};
 
 /** One phase's model control — a select in the free edition, the catalog picker in Pro (one-pool phase 11). */
 type PhaseModelProps = {
@@ -142,9 +151,11 @@ export function PerPhase({
    * `set` for a TRI-STATE boolean. Its sibling deletes on `false` — correct for
    * every field where false means "no choice" — but `autoApprove: false` IS a
    * choice ("ask me in this phase") that must beat a plan or global true, so
-   * both booleans are stored and only `undefined` clears back to inherit.
+   * both booleans are stored and only `undefined` clears back to inherit. A
+   * phase's compaction window rides it too (console-token-usage C1): a number
+   * is a choice and only an emptied box clears.
    */
-  const setTri = (phase: number, key: keyof PhaseOptions, value: boolean | undefined) => {
+  const setTri = (phase: number, key: keyof PhaseOptions, value: boolean | number | undefined) => {
     const key2 = String(phase);
     const next: Record<string, PhaseOptions> = { ...overrides, [key2]: { ...(overrides[key2] ?? {}) } };
     if (value === undefined) delete (next[key2] as Record<string, unknown>)[key];
@@ -306,12 +317,15 @@ export function PerPhase({
       aria-expanded={moreFor === p.phase}
       aria-label={`More for phase ${p.phase}`}
       onClick={() => setMoreFor(moreFor === p.phase ? null : p.phase)}
-      title="Plugin kinds, permission mode, tool list, accounts and pool policy for this phase alone."
+      title="Plugin kinds, permission mode, tool list, compaction, claude.ai connectors, accounts and pool policy for this phase alone."
     >
       {own.plugins?.length ||
       own.permissionMode ||
       own.tools?.length ||
       own.autoApprove != null ||
+      own.compaction ||
+      own.compactionWindow != null ||
+      own.claudeAiConnectors != null ||
       ownPool(own)
         ? 'set'
         : 'add'}
@@ -395,6 +409,71 @@ export function PerPhase({
           <option value="">inherit (the plan&rsquo;s policy, then the console&rsquo;s)</option>
           <option value="on">auto-grant — ask-list cards answer themselves</option>
           <option value="off">ask me — every card waits for a person</option>
+        </NativeSelect>
+      </label>
+      {/* Who compacts this phase's sessions, and at what window — the most
+          specific of the runner's five levels (`resolveCompaction`,
+          console-token-usage C1): over the phase's plan bullet, the plan's
+          line and the run's word. A window alone is the CLI at that window. */}
+      <label className="flex min-w-0 flex-wrap items-center gap-2 text-meta">
+        <span className="text-ink-muted">Compaction in phase {p.phase} only</span>
+        <NativeSelect
+          aria-label={`Compaction for phase ${p.phase}`}
+          value={own.compaction ?? ''}
+          disabled={disabled}
+          onChange={(e) => set(p.phase, 'compaction', e.target.value)}
+          className="max-w-full text-meta"
+        >
+          <option value="">
+            inherit (the phase&rsquo;s bullet, the plan&rsquo;s line, the run&rsquo;s word)
+          </option>
+          {COMPACTION_MODES.map((mode) => (
+            <option key={mode} value={mode}>
+              {PHASE_COMPACTION_WORDS[mode]}
+            </option>
+          ))}
+        </NativeSelect>
+      </label>
+      <label className="flex min-w-0 flex-wrap items-center gap-2 text-meta">
+        <span className="text-ink-muted">The CLI compacts phase {p.phase} at (tokens)</span>
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={COMPACTION_WINDOW_MIN}
+          max={COMPACTION_WINDOW_MAX}
+          step={10000}
+          aria-label={`Compact at (tokens) for phase ${p.phase}`}
+          value={own.compactionWindow ?? ''}
+          disabled={disabled}
+          placeholder="inherit"
+          onChange={(e) => {
+            const tokens = Number(e.target.value);
+            setTri(
+              p.phase,
+              'compactionWindow',
+              e.target.value.trim() === '' || !Number.isFinite(tokens) ? undefined : tokens,
+            );
+          }}
+          className="max-w-40 text-meta"
+        />
+      </label>
+      {/* The account's claude.ai connectors in this phase alone (console-token-usage
+          C2): a tri-state like the auto-grant above — "keep them out here" must
+          beat a run that lets them in. */}
+      <label className="flex min-w-0 flex-wrap items-center gap-2 text-meta">
+        <span className="text-ink-muted">claude.ai connectors in phase {p.phase} only</span>
+        <NativeSelect
+          aria-label={`claude.ai connectors for phase ${p.phase}`}
+          value={own.claudeAiConnectors == null ? '' : own.claudeAiConnectors ? 'on' : 'off'}
+          disabled={disabled}
+          onChange={(e) =>
+            setTri(p.phase, 'claudeAiConnectors', e.target.value === '' ? undefined : e.target.value === 'on')
+          }
+          className="max-w-full text-meta"
+        >
+          <option value="">inherit (the run&rsquo;s switch)</option>
+          <option value="on">load them — the account&rsquo;s connectors ride this phase</option>
+          <option value="off">keep them out of this phase</option>
         </NativeSelect>
       </label>
       <label className="flex min-w-0 flex-col gap-1 text-meta">

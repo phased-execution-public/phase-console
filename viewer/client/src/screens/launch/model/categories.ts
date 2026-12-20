@@ -163,6 +163,8 @@ export const CATEGORY_OF: Readonly<Record<RunSetupField, CategoryId>> = Object.f
   skills: 'tools',
   mcpServers: 'tools',
   mcpPolicy: 'tools',
+  // The account's claude.ai connectors are MCP servers too (console-token-usage C2).
+  claudeAiConnectors: 'tools',
   messaging: 'tools',
   issuesMode: 'tools',
 
@@ -243,7 +245,9 @@ export function tileBadges(id: CategoryId, input: TileInput): string[] {
       say(on('keepWarmSec') && Boolean(v.keepWarmSec.trim()) && Number(v.keepWarmSec) > 0, 'Cache kept warm');
       say(on('humanStepMode') && v.humanStepMode === 'park', 'Parks for a person');
       say(on('humanStepMode') && v.humanStepMode === 'defer', 'Waits for a person');
-      say(on('compaction') && v.compaction === 'native', 'The CLI compacts');
+      // `native` is the default since console-token-usage C1: only a departure is a badge.
+      say(on('compaction') && v.compaction === 'auto', 'The CLI’s own window');
+      say(on('compaction') && v.compaction === 'console', 'The console compacts');
       say(on('compaction') && v.compaction === 'alternate', 'Compaction test');
       break;
     case 'safety':
@@ -298,6 +302,7 @@ export function tileBadges(id: CategoryId, input: TileInput): string[] {
         );
       say(on('attachDefaultSkills') && v.attachDefaultSkills, 'Default skills');
       say(on('mcpServers') && v.mcpServers.length > 0, `${v.mcpServers.length} MCP`);
+      say(on('claudeAiConnectors') && v.claudeAiConnectors, 'claude.ai connectors');
       say(on('messaging') && v.messaging === 'off', 'No messaging');
       break;
     case 'accounts': {

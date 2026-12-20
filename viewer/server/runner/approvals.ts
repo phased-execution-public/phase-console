@@ -4457,9 +4457,10 @@ export type SettingsOptions = {
   /**
    * The compaction hooks (measured-console phase 12, A10): `PreCompact` and
    * `PostCompact`, HTTP, to `/hooks/compact`, so `phase.compaction` can say
-   * when a session compacted and what it cost. On a run whose `compaction` is
-   * `native` or `alternate`; omitted on `console`, where the console's own
-   * checkpoint comes first.
+   * when a session compacted and what it cost. The runner sets it on every run
+   * since console-token-usage C1: a phase's arm is resolved per phase (its
+   * option, its plan's bullet and line, the run's word), and every arm can
+   * compact. Omitted, the settings register neither.
    */
   compactionHooks?: boolean;
   /**

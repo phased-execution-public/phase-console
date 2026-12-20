@@ -31,7 +31,7 @@ import {
   LIVE_LANE_LOCKED_FIELDS, QA_FIX_STRATEGIES, RELAY_MODES, type QaFixStrategy, type RelayMode,
   BASH_MAX_OUTPUT_MAX, BASH_MAX_OUTPUT_MIN, CACHE_TTL_AB_MODES, DEFAULT_CACHE_TTL_AB, KEEP_WARM_MAX_SEC, type CacheTtlAb,
   COMPACTION_MODES, COMPACTION_WINDOW_MAX, COMPACTION_WINDOW_MIN, DEFAULT_COMPACTION, DEFAULT_COMPACTION_WINDOW, HUMAN_STEP_MODES,
-  type CompactionMode, type HumanStepMode,
+  type CompactionMode, type CompactionSpec, type HumanStepMode,
 } from '../../shared/run-settings.js';
 import { RELAY_WINDOW_MS } from '../../shared/relay-model.js';
 import type { PollEpisode } from '../../shared/poll-loop.js';
@@ -356,6 +356,13 @@ export type RunnerDeps = {
     model?: string; effort?: string; permissionMode?: string;
     /** The plan's `**Model policy:**` for the phase — its bullet, else the plan's line (#91). */
     modelPolicy?: ModelPolicy;
+    /**
+     * The plan's `**Compaction:**` for the phase (console-token-usage C1), both
+     * levels as read: its own bullet and §Session budget's line.
+     * `resolveCompaction` ranks them — the bullet over the line, as `Model
+     * policy:` is — under the run's per-phase option and over the run's word.
+     */
+    compaction?: { phase?: CompactionSpec; plan?: CompactionSpec };
   } | undefined;
   /**
    * The MCP servers the PLAN says a phase needs — its §Session budget line
@@ -1305,6 +1312,8 @@ export type StartOptions = {
   humanStepMode?: HumanStepMode | null;
   compaction?: CompactionMode | null;
   compactionWindow?: number | null;
+  /** claude.ai connectors in the run's sessions (console-token-usage C2) — see `RunState`. */
+  claudeAiConnectors?: boolean;
   /** QA recovery's fix strategy and per-round stop — `shared/run-settings.js`. */
   qaFixStrategy?: QaFixStrategy;
   qaRoundBudgetUsd?: number | null;
@@ -2951,13 +2960,15 @@ export function contextWrapupNotice(
  * The 0.6 × line's words under native compaction (measured-console phase 12,
  * A10): a notice, not a hand-off — the CLI compacts this session at
  * `compactAt` tokens, so the session carries on, committing what is green as
- * it goes; the console's 0.8 checkpoint is off for this arm.
+ * it goes; the console's 0.8 checkpoint is off for this arm. Since
+ * console-token-usage C1 the line is 0.6 × `compactAt`, so the notice comes
+ * before the compaction, and the arm is the phase's own.
  */
 export function contextCompactionNotice(
   context: number, window: number, compactAt: number, where: { push?: WrapupPush } = {},
 ): string {
   return `Supervisor notice: your context is ${tokensLabel(context)} tokens of a ${tokensLabel(window)} window `
-    + `(${Math.round((context / window) * 100)} %). This run's compaction arm is native: the CLI compacts this session `
+    + `(${Math.round((context / window) * 100)} %). This phase's compaction arm is native: the CLI compacts this session `
     + `at ${tokensLabel(compactAt)} tokens and the console does not checkpoint it, so carry on with the phase. `
     + 'Keep what a summary would lose on disk: commit what is green as you go'
     + `${where.push?.allowed ? ` and push it (\`git push origin ${where.push.branch}\`)` : ''}, and keep the handoff's notes current.`;
@@ -3424,6 +3435,11 @@ export type RunSettingsPatch = {
   compaction?: CompactionMode | null;
   compactionWindow?: number | null;
   /**
+   * claude.ai connectors in the run's sessions (console-token-usage C2), both
+   * ways mid-run: `true` lets them in from the next spawn, `false` keeps them out.
+   */
+  claudeAiConnectors?: boolean;
+  /**
    * QA recovery's two, mid-run for the same reason: an operator watching a
    * recovery loop board fresh sessions it should be resuming, or spend more per
    * round than they meant, must be able to change THAT without stopping the
@@ -3568,7 +3584,7 @@ export const RUN_SETTING_KEYS = [
   'accountId', 'onLimit', 'modelPolicy', 'gitMode', 'openPr', 'isolation', 'settle', 'priority', 'startAfter',
   'reviewEachPhase', 'reviewerPolicy', 'ultracode', 'ultraReview', 'qaModel', 'qaEffort', 'qaMaxRounds',
   'approvalTimeoutMinutes', 'cacheTtlAb', 'keepWarmSec', 'subagentModel', 'bashMaxOutput',
-  'humanStepMode', 'compaction', 'compactionWindow',
+  'humanStepMode', 'compaction', 'compactionWindow', 'claudeAiConnectors',
   'ladderPerRunRungs', 'ladderPerPhaseRungs', 'baseBranch', 'maxConcurrentPerRepo', 'worktreeRetention',
   'landing', 'conflictPolicy', 'messaging', 'issuesMode', 'resumeOnRestart', 'relay', 'accounts',
 ] as const satisfies readonly (keyof RunState)[];
@@ -3723,8 +3739,9 @@ export function applySessionEnvSettings(
   patch: Pick<RunSettingsPatch, 'cacheTtlAb' | 'keepWarmSec' | 'subagentModel' | 'bashMaxOutput' | 'humanStepMode' | 'compaction' | 'compactionWindow'>,
 ): void {
   // The platform's pieces (measured-console phase 12): the same rule — a word
-  // off the list, `null` or `''` clears; `console` and the shipped window are
-  // stored as no key; `humanStepMode` has no default to drop (the CLI decides).
+  // off the list, `null` or `''` clears; `native` (the default since
+  // console-token-usage C1) and the shipped window are stored as no key;
+  // `humanStepMode` has no default to drop (the CLI decides).
   if (patch.humanStepMode !== undefined) {
     if (patch.humanStepMode && (HUMAN_STEP_MODES as readonly string[]).includes(patch.humanStepMode)) state.humanStepMode = patch.humanStepMode;
     else delete state.humanStepMode;
@@ -3847,6 +3864,12 @@ export function applySettings(state: RunState, patch: RunSettingsPatch, consoleI
   if (patch.ultraReview !== undefined) {
     if (patch.ultraReview && patch.ultraReview !== 'off') state.ultraReview = patch.ultraReview;
     else delete state.ultraReview;
+  }
+  // claude.ai connectors (console-token-usage C2): off is the absent state, the
+  // `ultracode` convention, so turning them off deletes the key.
+  if (patch.claudeAiConnectors !== undefined) {
+    if (patch.claudeAiConnectors) state.claudeAiConnectors = true;
+    else delete state.claudeAiConnectors;
   }
   if (patch.phaseBudgetUsd !== undefined) state.phaseBudgetUsd = patch.phaseBudgetUsd;
   if (patch.runBudgetUsd !== undefined) state.runBudgetUsd = patch.runBudgetUsd;

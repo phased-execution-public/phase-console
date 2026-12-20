@@ -32,7 +32,7 @@ import {
 import { reasonAllowed, type WhyPerson } from '../../shared/turn-model.js';
 import { parseDecisionsTable } from '../../shared/decisions-model.js';
 import { parseErrandsTable, type ErrandsTable } from './errands.ts';
-import { inPlanReviewers, PERMISSION_MODES, withWindowNote } from '../../shared/run-settings.js';
+import { compactionSpecOf, inPlanReviewers, PERMISSION_MODES, withWindowNote, type CompactionSpec } from '../../shared/run-settings.js';
 import { pluginEntriesFor, pluginKindsOf, pluginWordsOf, isSkillName } from '../../shared/plugin-sets.js';
 import { MODELS_ENV_FALLBACK, type ModelsEnv } from '../runner/models.ts';
 import { MODEL_POLICIES, type ModelPolicy } from '../../shared/run-lifecycle.js';
@@ -135,6 +135,15 @@ export type PhaseDetail = {
    * `model` is read. Absent: no bullet, or one naming nothing.
    */
   subagentModel?: string;
+  /**
+   * `- **Compaction:** native 300k` — who compacts this phase's sessions and
+   * at what window (console-token-usage C1): `native [<size>]`, `auto`,
+   * `console`, `alternate` or a bare size (`compactionSpecOf`), OVERRIDING the
+   * plan's `**Compaction:**` line — ranked by `resolveCompaction` under the
+   * run's per-phase option. Absent: no bullet, or one that is no spec. Only
+   * the runner reads it, so it has no engine twin.
+   */
+  compaction?: CompactionSpec;
   /**
    * `- **Fast gate:** on|off` — whether the run's Stop hook runs this phase's
    * fast gate lines (measured-console phase 6; `fastGateFor`, default `on`). A
@@ -421,6 +430,8 @@ export type SessionBudget = {
   modelPolicy?: ModelPolicy;
   /** `**Subagent model:**` — the model every phase's subagents run, for every phase with no bullet of its own (measured-console phase 6). */
   subagentModel?: string;
+  /** `**Compaction:**` — who compacts every phase's sessions, for every phase with no bullet of its own (console-token-usage C1). */
+  compaction?: CompactionSpec;
   /** `**Clash zones:**` — paths two concurrent phases must never both touch. Empty when none. */
   clashZones: string[];
 };
@@ -953,6 +964,12 @@ function parseSessionBudget(section?: Section): SessionBudget {
   const subagentModel = modelToken(
     new RegExp(`^[\\s>]*\\*{0,2}${SUBAGENT_MODEL_LABEL}\\*{0,2}[ \\t]*:(.*)$`, 'im').exec(flat)?.[1],
   );
+  // console-token-usage C1: `**Compaction:** <spec>`, the label at the start of
+  // a line as every plan-wide directive here reads it; a spec that is no spec
+  // is silence (`compactionSpecOf`).
+  const compaction = compactionSpecOf(
+    new RegExp(`^[\\s>]*\\*{0,2}${COMPACTION_LABEL}\\*{0,2}[ \\t]*:(.*)$`, 'im').exec(flat)?.[1],
+  );
   // The base branch is the one value that is not a vocabulary — two words are
   // special and everything else is a git ref, passed through whole — so it
   // takes the raw remainder rather than its first token.
@@ -982,6 +999,7 @@ function parseSessionBudget(section?: Section): SessionBudget {
     ...(permissionMode !== undefined ? { permissionMode } : {}),
     ...(modelPolicy !== undefined ? { modelPolicy } : {}),
     ...(subagentModel !== undefined ? { subagentModel } : {}),
+    ...(compaction !== undefined ? { compaction } : {}),
   };
 }
 
@@ -1008,6 +1026,8 @@ const MODEL_POLICY_LABEL = 'Model[ \\t]+policy';
 
 /** The measured-console phase 6 labels — `Subagent[[:space:]]+model` and its siblings in phase-graph.sh. */
 const SUBAGENT_MODEL_LABEL = 'Subagent[ \\t]+model';
+/** `Compaction` (console-token-usage C1) — a line and a bullet only the runner reads, so no engine twin. */
+const COMPACTION_LABEL = 'Compaction';
 const FAST_GATE_LABEL = 'Fast[ \\t]+gate';
 const MAY_DELETE_TESTS_LABEL = 'May[ \\t]+delete[ \\t]+tests';
 /** `FAST_GATE_WORDS` / `MAY_DELETE_TESTS_WORDS` in phase-graph.sh, and the default each falls to. */
@@ -2022,6 +2042,11 @@ export function parsePlan(text: string, slug: string, path: string): Plan {
       ),
       fastGate: phaseWord(block.raw, FAST_GATE_LABEL, FAST_GATE_WORDS),
       mayDeleteTests: phaseWord(block.raw, MAY_DELETE_TESTS_LABEL, MAY_DELETE_TESTS_WORDS),
+      // console-token-usage C1: `- **Compaction:** <spec>`, read as `phaseWord`
+      // reads a bullet — the marker required, the bold not.
+      compaction: compactionSpecOf(
+        new RegExp(`^[ \\t]*[-*][ \\t]*\\*{0,2}${COMPACTION_LABEL}\\*{0,2}[ \\t]*:(.*)$`, 'im').exec(block.raw)?.[1],
+      ),
       // What the phase waits on and its own parked-time allowance
       // (`waits_on_refs()` / `wait_budget_for_phase()`).
       waitsOn: waitsOnBullet(block.raw),

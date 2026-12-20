@@ -67,6 +67,12 @@ describe('the schema covers the server, and nothing more', () => {
     // by the node suite, and against the UI here.
     expect([...PHASE_OPTION_FIELDS].sort()).toEqual([
       'autoApprove',
+      // console-token-usage C1 and C2: who compacts this phase, at what
+      // window, and whether its sessions load the account's claude.ai
+      // connectors — `per-phase.tsx`'s More panel.
+      'claudeAiConnectors',
+      'compaction',
+      'compactionWindow',
       'effort',
       'mcpOff',
       'mcpPolicy',

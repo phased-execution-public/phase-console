@@ -1286,6 +1286,11 @@
  *   Tri-state: true/false override, absent inherits (plan → global → ON).
  *   Both values are stored — false is a choice, never silence.
  * @property {boolean} [ultracode] - Fan this phase out (or not), whatever the run says.
+ * @property {import('../run-settings.js').CompactionMode} [compaction] - Who compacts this phase's sessions — over the plan's bullet and line
+ *   and the run's word (console-token-usage C1, `resolveCompaction`).
+ * @property {number} [compactionWindow] - The window this phase's sessions compact at, in tokens; alone, `native` at it.
+ * @property {boolean} [claudeAiConnectors] - Load the account's claude.ai connectors in this phase (or keep them out),
+ *   whatever the run says (console-token-usage C2). Both values are stored.
  */
 
 /**
@@ -1510,10 +1515,12 @@
  * @property {number} [bashMaxOutput]
  * @property {import('../run-settings.js').HumanStepMode} [humanStepMode] - The platform's pieces (measured-console phase 12), each absent at its
  *   default: a person's step `defer`s on a CLI at `DEFER_CLI_FLOOR` or later
- *   and parks below it (`humanStepModeFor`), the console compacts, and
- *   `native` compacts at `DEFAULT_COMPACTION_WINDOW` tokens.
+ *   and parks below it (`humanStepModeFor`), the CLI compacts (`native`, the
+ *   default since console-token-usage C1), and at `DEFAULT_COMPACTION_WINDOW` tokens.
  * @property {import('../run-settings.js').CompactionMode} [compaction]
  * @property {number} [compactionWindow]
+ * @property {boolean} [claudeAiConnectors] - The run's sessions load the account's claude.ai connectors (console-token-usage C2).
+ *   Absent means off: every session is spawned with `ENABLE_CLAUDEAI_MCP_SERVERS=false`.
  * @property {QaFixStrategy} [qaFixStrategy] - How a QA recovery's fix session boards, and what one round may spend — absent is `resume` and no ceiling.
  * @property {number | null} [qaRoundBudgetUsd]
  * @property {AccountRequirement[]} [accounts]
@@ -2297,6 +2304,7 @@
  * @property {boolean} [reviewEachPhase] - Launch a fresh reviewer session at each phase-finish. Absent means off.
  * @property {import('../run-lifecycle.js').ReviewerPolicy} [reviewerPolicy] - Whether a reviewer's changes-requested may hold dependents. Absent = no.
  * @property {boolean} [ultracode] - The standing ultracode licence in every prompt this run composes.
+ * @property {boolean} [claudeAiConnectors] - Let the run's sessions load the account's claude.ai connectors (console-token-usage C2).
  * @property {import('../run-lifecycle.js').UltraReviewMode} [ultraReview] - When to run `claude ultrareview`. `off` is accepted on `settings`.
  * @property {boolean} [attachDefaultSkills] - Seed the machine's default skills into this run.
  * @property {boolean} [qa] - START only: turn the plan's QA gate on before the run begins.

@@ -402,9 +402,15 @@ cancelled. A CLI known to predate the flag runs without it (`run.permission-prom
 
 **The platform's pieces (measured-console phase 12), each at your next spawn.**
 - `humanStepMode` (`park` · `defer`): how a person's step meets you (`references/turn.md` §A deferred step).
-- `compaction` (`console` · `native` · `alternate`) and `compactionWindow`. Under `native` the CLI
-  compacts you at the window, the console's 0.8× checkpoint is off, and the 0.6× line is a notice to
-  carry on, so keep what a summary would lose on disk.
+- `compaction` (`native` · `auto` · `console` · `alternate`) and `compactionWindow`, per phase too (a
+  plan's `**Compaction:**` line and bullet, an operator's per-phase choice; `phase.compaction-arm` says
+  which). Under `native`, the default, the CLI compacts you at the window (350,000 unless said), the
+  console's 0.8× checkpoint is off, and the 0.6× line — 0.6 of that window — is a notice to carry on,
+  so keep what a summary would lose on disk. Under `auto` the CLI's own window decides; under `console`
+  the CLI is given your model's whole window and the console's wrap-up and checkpoint come first.
+- `claudeAiConnectors`: unless the run or your phase turns it on, you are spawned with
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so your account's claude.ai connectors are not loaded; an
+  operator's per-phase choice brings them back for one phase.
 - Under every arm, a wrap-up asks you to push what is green where the plan allows it, and the phase
   shows commits no push carried until one lands.
 - Every session that can declare also returns its outcome as `structured_output` (`--json-schema`).

@@ -146,3 +146,30 @@ describe('the run’s own rung caps', () => {
     expect(values.ladderPerPhaseRungs).toBe('');
   });
 });
+
+describe('claude.ai connectors (console-token-usage C2)', () => {
+  it('a fresh start opens with them off; a run that turned them on opens on, and says so', () => {
+    const [fresh] = seedFor('start', {
+      run: null,
+      ...prefsOf({}),
+      context: { slug: 'a' },
+      defaultSkills: [],
+    });
+    expect(fresh.claudeAiConnectors).toBe(false);
+    const run = {
+      id: 'r1',
+      slug: 'a',
+      status: 'running',
+      claudeAiConnectors: true,
+      phases: {},
+    } as unknown as RunState;
+    const [values, origins] = seedFor('live', {
+      run,
+      ...prefsOf({}),
+      context: { slug: 'a', run },
+      defaultSkills: [],
+    });
+    expect(values.claudeAiConnectors).toBe(true);
+    expect(origins.claudeAiConnectors).toBe('run');
+  });
+});

@@ -22,7 +22,7 @@ import type { CredentialClass, CredentialEvidenceSource } from '../../shared/ops
 import { MODELS_ENV_FALLBACK, modelFamily } from './models.ts';
 import { envCarrier } from '../trace.ts';
 import { withVettedShell } from '../vetted-bash.ts';
-import { DEFAULT_BASH_MAX_OUTPUT, cacheTtlOfEnv } from '../../shared/run-settings.js';
+import { DEFAULT_BASH_MAX_OUTPUT, cacheTtlOfEnv, type CompactionArm } from '../../shared/run-settings.js';
 import { redactSecrets } from '../../shared/human-step-model.js';
 
 export type Disposition =
@@ -992,14 +992,28 @@ export const CONSOLE_MAX_RETRIES = '15';
 export const BG_WAIT_CEILING_MS = 600_000;
 
 /**
- * The compaction arm's environment (measured-console phase 12, A10): under
- * `native` the CLI compacts the session itself at `window` tokens
- * (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); under `console` the variable is cleared
- * (`undefined` drops it from a spawn), so the console's own checkpoints are the
- * only ones and an inherited value never speaks for a run that did not choose it.
+ * The compaction arm's environment (measured-console phase 12, A10; four arms
+ * since console-token-usage C1): `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is the window
+ * `resolveCompaction` hands the arm — `native` its size capped at the model's
+ * window, `console` the model's OWN window, so the CLI cannot compact before
+ * the console's 0.6 × notice and 0.8 × checkpoint. Under `auto`, or with no
+ * window to name, the variable is cleared (`undefined` drops it from a spawn):
+ * the CLI's own tuned window decides, and an inherited value never speaks for
+ * a run that did not choose it.
  */
-export function compactionEnv(arm: 'console' | 'native', window: number): NodeJS.ProcessEnv {
-  return arm === 'native' ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) } : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: undefined };
+export function compactionEnv(arm: CompactionArm, window: number | null): NodeJS.ProcessEnv {
+  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: arm === 'auto' || window === null ? undefined : String(window) };
+}
+
+/**
+ * The claude.ai connectors' environment (console-token-usage C2, findings.md
+ * A3b): off, `ENABLE_CLAUDEAI_MCP_SERVERS=false` — the one thing that keeps a
+ * logged-in account's connectors out of a session, which an empty server list
+ * does not; on, the variable is the machine's to say, dropped from the spawn
+ * (`undefined`) so an inherited `false` cannot keep out what the run asked for.
+ */
+export function claudeAiConnectorsEnv(on: boolean): NodeJS.ProcessEnv {
+  return { ENABLE_CLAUDEAI_MCP_SERVERS: on ? undefined : 'false' };
 }
 
 /**

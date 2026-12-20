@@ -1134,6 +1134,8 @@ const RUN_FIELDS: readonly SurfaceRow[] = [
     'humanStepMode',
     'compaction',
     'compactionWindow',
+    // The account's claude.ai connectors (console-token-usage C2): the Tools tile.
+    'claudeAiConnectors',
     'onLimit',
     'modelPolicy',
     'baseBranch',

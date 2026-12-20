@@ -148,6 +148,8 @@ export const STAGE_OF: Readonly<Record<RunSetupField, ControlStage>> = Object.fr
   skills: 'how',
   mcpServers: 'how',
   mcpPolicy: 'how',
+  // What a session loads beside its servers (console-token-usage C2).
+  claudeAiConnectors: 'how',
   reviewEachPhase: 'how',
   reviewerPolicy: 'how',
   ultracode: 'how',
@@ -220,6 +222,7 @@ export const FIELD_LABELS: Readonly<Record<RunSetupField, string>> = Object.free
   skills: 'Skills',
   mcpServers: 'MCP servers',
   mcpPolicy: 'If an MCP server will not connect',
+  claudeAiConnectors: 'claude.ai connectors',
   autoRecover: 'Auto-recover halts',
   maxParallel: 'Max parallel',
   maxConsecutiveFailures: 'Stop after N failures',

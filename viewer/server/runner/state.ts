@@ -3442,6 +3442,21 @@ export type PhaseOptions = {
    * run that did, are both real choices; absent inherits the run's.
    */
   ultracode?: boolean;
+  /**
+   * Who compacts THIS phase's sessions and at what window (console-token-usage
+   * C1) — the most specific of `resolveCompaction`'s five levels, over the
+   * plan's bullet and line and the run's word. Each is stored only when valid;
+   * a window alone is `native` at it.
+   */
+  compaction?: CompactionMode;
+  compactionWindow?: number;
+  /**
+   * Whether THIS phase's sessions load the account's claude.ai connectors
+   * (console-token-usage C2). Both values are stored, like `ultracode`: "load
+   * them here" on a run that keeps them out, and "not here" on one that loads
+   * them, are both choices; absent inherits the run's (`claudeAiConnectorsOn`).
+   */
+  claudeAiConnectors?: boolean;
 };
 
 /**
@@ -3622,14 +3637,23 @@ export type RunState = {
    *  - `humanStepMode` — `park` or `defer` (a person's step deferred at its
    *    tool call and resumed in place); absent, `defer` on a CLI at
    *    `DEFER_CLI_FLOOR`, else `park` (`humanStepModeFor`);
-   *  - `compaction` — `native` or `alternate` (odd phases `native`); absent is
-   *    `console`, the 0.6 / 0.8 checkpoints;
+   *  - `compaction` — `auto`, `console` or `alternate` (odd phases `native`);
+   *    absent is `native` (console-token-usage C1), the CLI compacting at the
+   *    window below. Under the plan's line and bullet and a phase's own option
+   *    (`resolveCompaction`);
    *  - `compactionWindow` — the tokens `native` compacts at; absent is
    *    `DEFAULT_COMPACTION_WINDOW`.
    */
   humanStepMode?: HumanStepMode;
   compaction?: CompactionMode;
   compactionWindow?: number;
+  /**
+   * Whether this run's sessions load the account's claude.ai connectors
+   * (console-token-usage C2). Absent is off: every session the runner spawns
+   * for the run carries `ENABLE_CLAUDEAI_MCP_SERVERS=false`, unless a phase's
+   * own option says otherwise (`claudeAiConnectorsOn`). Stored only when true.
+   */
+  claudeAiConnectors?: boolean;
   /**
    * QA RECOVERY's two: how a fix session is boarded, and what ONE ROUND of the
    * loop may spend. `shared/run-settings.js` owns both vocabularies and the
@@ -4612,6 +4636,8 @@ export type NewRunOptions = {
   humanStepMode?: HumanStepMode;
   compaction?: CompactionMode;
   compactionWindow?: number;
+  /** claude.ai connectors in the run's sessions (console-token-usage C2) — see `RunState`. */
+  claudeAiConnectors?: boolean;
   /** QA recovery's fix strategy and per-round stop — see `RunState`. */
   qaFixStrategy?: QaFixStrategy;
   qaRoundBudgetUsd?: number | null;
@@ -4744,6 +4770,8 @@ export function newRun(opts: NewRunOptions): RunState {
     ...(opts.compaction && opts.compaction !== DEFAULT_COMPACTION ? { compaction: opts.compaction } : {}),
     ...(typeof opts.compactionWindow === 'number' && opts.compactionWindow !== DEFAULT_COMPACTION_WINDOW
       ? { compactionWindow: opts.compactionWindow } : {}),
+    // Off is the absent state (console-token-usage C2), so only an opt-in is written.
+    ...(opts.claudeAiConnectors ? { claudeAiConnectors: true as const } : {}),
     // QA recovery's two, conditional for the same reason: an absent strategy
     // means `resume` resolved at the point of use, and an absent round budget
     // means no per-round stop — neither is a number worth freezing into a file.
@@ -5504,7 +5532,7 @@ export const OPERATOR_EDIT_FIELDS = Object.freeze({
     'accountId', 'onLimit', 'modelPolicy', 'gitMode', 'openPr', 'isolation', 'settle', 'priority', 'startAfter',
     'reviewEachPhase', 'reviewerPolicy', 'ultracode', 'ultraReview', 'qaModel', 'qaEffort', 'qaMaxRounds',
     'approvalTimeoutMinutes', 'cacheTtlAb', 'keepWarmSec', 'subagentModel', 'bashMaxOutput',
-    'humanStepMode', 'compaction', 'compactionWindow',
+    'humanStepMode', 'compaction', 'compactionWindow', 'claudeAiConnectors',
     'ladderPerRunRungs', 'ladderPerPhaseRungs', 'baseBranch', 'maxConcurrentPerRepo', 'worktreeRetention',
     'landing', 'conflictPolicy', 'messaging', 'issuesMode', 'resumeOnRestart', 'relay', 'accounts',
     'autoRecover', 'qaFixStrategy', 'qaRoundBudgetUsd',

@@ -105,6 +105,10 @@ function choicesOf(options: PhaseOptions): string {
     options.plugins?.length && `plugins ${options.plugins.join(', ')}`,
     options.autoApprove != null &&
       (options.autoApprove ? 'the console answers its asks' : 'a person answers its asks'),
+    options.compaction && `compaction ${options.compaction}`,
+    options.compactionWindow && `compacts at ${options.compactionWindow.toLocaleString('en-US')} tokens`,
+    options.claudeAiConnectors != null &&
+      (options.claudeAiConnectors ? 'claude.ai connectors loaded' : 'claude.ai connectors kept out'),
   ]
     .filter(Boolean)
     .join(', ');
@@ -302,18 +306,22 @@ function context(run: RunState): KeyValueItem[] {
           ? 'the phase parks'
           : null,
     ),
+    // `native` is the default since console-token-usage C1, so only another word is the run's own.
     fact(
       'Who compacts',
-      run.compaction === 'native'
-        ? 'the CLI'
-        : run.compaction === 'alternate'
-          ? 'odd phases the CLI, even phases the console'
-          : null,
+      run.compaction === 'auto'
+        ? 'the CLI, at its own window'
+        : run.compaction === 'console'
+          ? 'the console’s checkpoints'
+          : run.compaction === 'alternate'
+            ? 'odd phases the CLI, even phases the console'
+            : null,
     ),
     fact(
       'The CLI compacts at',
       run.compactionWindow ? `${run.compactionWindow.toLocaleString('en-US')} tokens` : null,
     ),
+    fact('claude.ai connectors', run.claudeAiConnectors ? 'loaded in every session' : null),
     fact('Messaging', run.messaging),
     fact(
       'Pinned notes',

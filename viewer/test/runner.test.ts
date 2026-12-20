@@ -9848,7 +9848,9 @@ test('autopilot-token-drain P3: past 0.6 × its window a phase session is told o
     const requests: SpawnRequest[] = [];
     const spawn: SpawnFn = (request) => { requests.push(request); return s.spawn(request); };
     const { instance, events } = runner(r, spawn, '`true`', () => ({ model: 'opus' }));
-    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going' });
+    // These two lines are the `console` arm's since console-token-usage C1,
+    // when `native` became the default (its notice is `compaction-options.test.ts` CO-8).
+    await instance.start({ slug: 'demo', root: r.root, autonomy: 'keep-going', compaction: 'console' });
     await s.gates[0].entered;
 
     s.say(usageAt(599_000, 200));
@@ -9922,7 +9924,9 @@ test('autopilot-token-drain P3: only the phase\'s own sessions are wrapped up �
       return ok({ sessionId: 'sess-0001' });
     };
     const { instance, events } = runner(r, spawn, '`true`', () => ({ model: 'opus' }));
-    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1] });
+    // The `console` arm's lines (console-token-usage C1): under the `native`
+    // default the phase session's own 400k would earn the notice, at 0.6 × 350k.
+    await instance.start({ slug: 'demo', root: r.root, onlyPhases: [1], compaction: 'console' });
     await instance.wait();
 
     assert.equal(calls, 2, 'the closeout ran');

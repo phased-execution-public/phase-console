@@ -122,7 +122,6 @@ import { contextCheckpointInstruction, contextCompactionNotice, contextWrapupNot
 import { loadModelsEnv, sameModel } from './models.ts';
 import { resumeCostWords } from './session-record.ts';
 import { CONTEXT_CHECKPOINT_FRACTION, CONTEXT_WRAPUP_FRACTION, contextStageFor, contextWindowOf, tokensLabel } from './usage.ts';
-import { compactionArm, DEFAULT_COMPACTION_WINDOW } from '../../shared/run-settings.js';
 import { RunnerAttempt } from './runner-attempt.ts';
 import { KEEPER_STATUSES } from './runner-loop.ts';
 import type { HaltExtra } from './runner-base.ts';
@@ -4088,6 +4087,11 @@ export class Runner extends RunnerAttempt {
     if (!window) return;
     lane.signals.contextWindow = window;
     const context = event.totals.lastContext;
+    // The phase's own compaction (console-token-usage C1) — its option, its
+    // plan's bullet and line, the run's word — resolved as its spawn resolved
+    // it, so the session is judged against the window it was given.
+    const compaction = this.compactionOf(phase);
+    const arm = compaction.arm;
     // A compaction the hooks reported, measured on the first call after it (A10).
     const compacted = lane.signals.compaction;
     if (compacted?.done) {
@@ -4095,12 +4099,16 @@ export class Runner extends RunnerAttempt {
       this.record('phase.compaction', {
         trigger: compacted.trigger, before: compacted.before, after: context,
         recacheTokens: event.call.cacheWrite, at: compacted.at, sessionId: record.sessionId ?? null,
-        arm: compactionArm({ mode: state.compaction, phase }),
+        arm,
       }, phase);
     }
     lane.signals.lastContext = context;
-    const arm = compactionArm({ mode: state.compaction, phase });
-    const stage = contextStageFor(context, window, arm);
+    // Under `native` the CLI compacts at the phase's window, so the 0.6 notice
+    // is judged against THAT window and comes before the compaction; every
+    // other arm keeps the console's two lines on the model's window — `auto`'s
+    // behind the CLI's own tuned window, as every run's were before 9.2.
+    const compactsAt = arm === 'native' ? (compaction.window ?? window) : null;
+    const stage = compactsAt === null ? contextStageFor(context, window, 'console') : contextStageFor(context, compactsAt, 'native');
     // A lane the console is already ending has nothing left to be told.
     if (stage === 'ok' || lane.checkpointed || lane.stopped || this.stopRequested) return;
     const sessionId = record.sessionId ?? null;
@@ -4150,9 +4158,9 @@ export class Runner extends RunnerAttempt {
     const pushBranch = lane.branch ?? (state.gitMode === 'new-branch' ? `pe/${state.slug}` : null);
     const push = pushBranch ? { push: { branch: pushBranch, allowed: this.mayPushBranch(phase, pushBranch) } } : {};
     const told = this.steer(
-      arm === 'native'
+      compactsAt !== null
         // Native compaction (A10): the line is a notice — the CLI compacts, the session carries on.
-        ? contextCompactionNotice(context, window, state.compactionWindow ?? DEFAULT_COMPACTION_WINDOW, push)
+        ? contextCompactionNotice(context, window, compactsAt, push)
         // Which commit step applies (control-tower phase 89, #127): a lane of its
         // own, or the run's shared branch with the fast gate the boarding read.
         : contextWrapupNotice(context, window, `bash ${SCRIPTS_REF}/phase-outcome.sh ${state.slug} ${phase}`, {
@@ -4167,7 +4175,7 @@ export class Runner extends RunnerAttempt {
       record.contextWrapup = { sessionId, at, context, window, delivered: true, attempts: attempt };
       this.record('phase.context-wrapup', {
         stage, context, window, fraction: CONTEXT_WRAPUP_FRACTION, sessionId, delivered: true, attempt,
-        ...(arm === 'native' ? { arm, notice: true } : {}),
+        ...(compactsAt !== null ? { arm, notice: true, compactsAt } : {}),
       }, phase);
     } else {
       const reason = told.reason ?? 'the steer was refused';

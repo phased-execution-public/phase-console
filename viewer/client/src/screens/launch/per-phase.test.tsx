@@ -55,6 +55,58 @@ describe('the auto-grant tri-state', () => {
   });
 });
 
+/**
+ * A phase's compaction and its claude.ai connectors (console-token-usage C1,
+ * C2): the arm and the window over the plan's bullet and line and the run's
+ * word, and the connectors a tri-state — "keep them out of this phase" is a
+ * choice a run that turned them on must still hear.
+ */
+describe('a phase’s compaction and claude.ai connectors', () => {
+  it('offers every arm, stores the one chosen, and inherit takes it back out', () => {
+    const onChange = mount({});
+    const select = screen.getByLabelText('Compaction for phase 3') as HTMLSelectElement;
+    expect([...select.options].map((option) => option.value)).toEqual([
+      '',
+      'native',
+      'auto',
+      'console',
+      'alternate',
+    ]);
+    fireEvent.change(select, { target: { value: 'console' } });
+    expect(onChange).toHaveBeenLastCalledWith({ '3': { compaction: 'console' } });
+  });
+
+  it('a window is stored as a number of tokens beside the arm, and emptied it is gone', () => {
+    const onChange = mount({ '3': { compaction: 'native' } });
+    expect(screen.getByRole('button', { name: 'More for phase 3' })).toHaveTextContent('set');
+    const input = screen.getByLabelText('Compact at (tokens) for phase 3');
+    fireEvent.change(input, { target: { value: '300000' } });
+    expect(onChange).toHaveBeenLastCalledWith({ '3': { compaction: 'native', compactionWindow: 300000 } });
+  });
+
+  it('an emptied window leaves the arm alone', () => {
+    const onChange = mount({ '3': { compaction: 'native', compactionWindow: 300000 } });
+    fireEvent.change(screen.getByLabelText('Compact at (tokens) for phase 3'), { target: { value: '' } });
+    expect(onChange).toHaveBeenLastCalledWith({ '3': { compaction: 'native' } });
+  });
+
+  it('connectors kept out of a phase are stored as false, let in as true, and inherit removes the key', () => {
+    const onChange = mount({});
+    const select = screen.getByLabelText('claude.ai connectors for phase 3');
+    fireEvent.change(select, { target: { value: 'off' } });
+    expect(onChange).toHaveBeenLastCalledWith({ '3': { claudeAiConnectors: false } });
+    fireEvent.change(select, { target: { value: 'on' } });
+    expect(onChange).toHaveBeenLastCalledWith({ '3': { claudeAiConnectors: true } });
+  });
+
+  it('a phase that keeps them out reads as set, and inherit clears the row', () => {
+    const onChange = mount({ '3': { claudeAiConnectors: false } });
+    expect(screen.getByRole('button', { name: 'More for phase 3' })).toHaveTextContent('set');
+    fireEvent.change(screen.getByLabelText('claude.ai connectors for phase 3'), { target: { value: '' } });
+    expect(onChange).toHaveBeenLastCalledWith({});
+  });
+});
+
 
 /**
  * What each phase will really run at, and which level said so — shown BEFORE the

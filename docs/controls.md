@@ -65,13 +65,24 @@ plain language at plan time, or edit the file yourself afterwards.
 
 
 
-Three more of a run's settings decide how its sessions live, each on the launch form and under Settings
-▸ Automation's defaults:
+Four more settings decide how a run's sessions live — the first three the run's own, on the launch form
+and its settings sheet, the last a console preference:
 
-- **Who compacts a long session** (`compaction`): `console` — the default — wraps a session up at 0.6×
-  of its window and checkpoints it at 0.8×; `native` lets Claude Code compact it at
-  `compactionWindow` (350,000 tokens), journalled `phase.compaction` with the tokens before and after;
-  `alternate` gives odd phases `native`, so one run measures both.
+- **Who compacts a long session** (`compaction`, console-token-usage C1): `native` — the default — lets
+  Claude Code compact a session at `compactionWindow` (350,000 tokens, which the CLI, keeping about 33K
+  in reserve, reaches near 317K — the bottom of the measured cost curve; 100,000 is the CLI's floor),
+  capped at the model's own window, with the 0.6× notice judged against that window;
+  `auto` leaves the CLI its own tuned window (since CLI 2.1.334, 400K on a 1M model — what every run got
+  before); `console` tells the CLI the model's whole window, so the console wraps a session up at 0.6× of
+  it and checkpoints it at 0.8× before the CLI can compact; `alternate` gives odd phases `native`, so one
+  run measures both. An operator's per-phase choice, then a phase's `- **Compaction:**` bullet, then a
+  plan's `**Compaction:**` line outrank the run's word (`references/plan-format.md`); each phase spawn
+  journals what it got (`phase.compaction-arm`), and a compaction is journalled `phase.compaction` with
+  the tokens before and after.
+- **claude.ai connectors** (`claudeAiConnectors`, console-token-usage C2): off — the default — spawns
+  every session of the run with `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the account's claude.ai
+  connectors and their instructions stay out of a session that names no servers of its own; on leaves
+  the variable to the machine. A phase may turn them on or off for itself under *Per phase*.
 - **What a person's step does to the session** (`humanStepMode`): `defer` — the default on a CLI at
   2.1.306 or later — pauses the session at its `needs-human` call, and when your check passes the
   same session carries on from that call (`phase.deferred`, `phase.deferred-resumed`); `park` ends the

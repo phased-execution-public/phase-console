@@ -211,13 +211,18 @@ export function valueText(field: RunSetupField, values: RunSetupValues, names: N
       if (values.humanStepMode === 'park') return 'the phase parks until the step is done';
       return `automatic — the session waits on a CLI ${DEFER_CLI_FLOOR} or later, else the phase parks`;
     case 'compaction':
-      if (values.compaction === 'native') return 'the CLI compacts';
+      if (values.compaction === 'auto') return 'the CLI, at its own window';
+      if (values.compaction === 'console') return 'the console’s checkpoints';
       if (values.compaction === 'alternate') return 'odd phases the CLI, even phases the console';
-      return 'the console’s checkpoints';
+      return 'the CLI, at the window the console names';
     case 'compactionWindow':
       return values.compactionWindow.trim() === ''
         ? `the console’s ${DEFAULT_COMPACTION_WINDOW.toLocaleString('en-US')} tokens`
         : `${Number(values.compactionWindow).toLocaleString('en-US')} tokens`;
+    case 'claudeAiConnectors':
+      return values.claudeAiConnectors
+        ? 'loaded — the account’s connectors ride every session'
+        : 'kept out of every session';
     case 'onlyPhases': {
       const phases = parsePhases(values.onlyPhases);
       return phases ? `P${phases.join(', P')}` : 'the whole plan';

@@ -182,6 +182,9 @@ const RUN_FIELDS = [
   'humanStepMode',
   'compaction',
   'compactionWindow',
+  // Whether the sessions load the account's claude.ai connectors
+  // (console-token-usage C2) — on both doors, landing on the next spawn.
+  'claudeAiConnectors',
   'onlyPhases',
   'phaseOptions',
 ] as const;
@@ -593,14 +596,20 @@ export function buildRunPayload(
     payload.cacheTtlAb = values.cacheTtlAb;
   }
   // The platform's pieces (measured-console phase 12), the same rule: an
-  // empty step mode is "the console decides", `console` is the default
-  // compaction, and an empty window is the console's own.
+  // empty step mode is "the console decides", `native` is the default
+  // compaction (console-token-usage C1), and an empty window is the console's own.
   if (on('humanStepMode')) {
     if (values.humanStepMode) payload.humanStepMode = values.humanStepMode;
     else if (existing) payload.humanStepMode = null;
   }
   if (on('compaction') && (values.compaction !== DEFAULT_COMPACTION || existing)) {
     payload.compaction = values.compaction;
+  }
+  // claude.ai connectors (console-token-usage C2), the same rule: off is the
+  // absent state, so a fresh start says it only when ON, and a run that exists
+  // hears `false` too — omitted, a sheet could let them in and never take them out.
+  if (on('claudeAiConnectors') && (values.claudeAiConnectors || existing)) {
+    payload.claudeAiConnectors = values.claudeAiConnectors;
   }
   for (const field of ['keepWarmSec', 'bashMaxOutput', 'compactionWindow'] as const) {
     if (!on(field)) continue;

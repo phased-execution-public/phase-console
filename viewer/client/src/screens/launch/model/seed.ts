@@ -314,6 +314,8 @@ export function seedFor(mode: RunSetupMode, input: SeedInput): [RunSetupValues, 
   values.humanStepMode = run?.humanStepMode ?? '';
   values.compaction = run?.compaction ?? DEFAULT_COMPACTION;
   values.compactionWindow = typeof run?.compactionWindow === 'number' ? String(run.compactionWindow) : '';
+  // A run answers for itself; there is no preference (console-token-usage C2).
+  values.claudeAiConnectors = Boolean(run?.claudeAiConnectors);
   // CLEARED for a continue, not seeded from the run — client-11.
   //
   // The dialog's own description promises "the scope is cleared — a continue
@@ -432,6 +434,7 @@ export const RUN_SEEDED = [
   'humanStepMode',
   'compaction',
   'compactionWindow',
+  'claudeAiConnectors',
   'onlyPhases',
   'phaseOptions',
   'resumeOnRestart',

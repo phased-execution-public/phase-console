@@ -20,6 +20,28 @@ into a web form at the moment of release.
 
 ## [Unreleased]
 
+## [9.2.0] - 2026-12-20
+
+**A session compacts where the console says, and an account's connectors stay out of phase
+sessions.** Two findings of a token audit of the console's own spend, fixed in the console.
+
+- **A session compacts at the window the console names — 350,000 tokens.** Since CLI 2.1.334 a
+  native-1M model's own auto-compact window is 400K, and the `console` arm cleared
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, so every run was left to the CLI and the console's 0.6× notice and
+  0.8× checkpoint never fired. `compaction` has four arms now: `native` (the default — the CLI compacts
+  at `compactionWindow`, 350,000, capped at the model's window), `auto` (the CLI's own window, what every
+  run got until now), `console` (the CLI is told the model's whole window, so the console's lines come
+  first again) and `alternate`. The window's floor is 100,000, the CLI's own, and every phase spawn
+  journals `phase.compaction-arm {arm, mode, window, source}`.
+- **Compaction per plan and per phase.** A plan's `**Compaction:**` line and a phase's
+  `- **Compaction:**` bullet take `native [<size>]`, `auto`, `console`, `alternate` or a bare size
+  (`350000`, `350k`, `1m`), and the launch form's *Per phase* sets one phase's arm and window. Most
+  specific first: the per-phase choice, the bullet, the line, the run's word, then `native` at 350,000.
+- **claude.ai connectors stay out of phase sessions unless asked.** Every session the runner spawns for
+  a phase carries `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so a logged-in account's connectors and their
+  instructions no longer ride a session that names no MCP servers. The run's `claudeAiConnectors` (the
+  launch form's *claude.ai connectors*) or a phase's own choice lets them in.
+
 ## [9.1.0] - 2026-12-17
 
 **The engine says what it read, the scripts say what they do, and the free tree says only what it

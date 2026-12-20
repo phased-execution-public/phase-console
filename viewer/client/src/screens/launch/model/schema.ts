@@ -212,12 +212,19 @@ export interface RunSetupValues {
    * The platform's pieces (measured-console phase 12). `humanStepMode` is
    * `''` for "the console decides" — `defer` on a CLI that supports it, else
    * `park` — so it is the one word here whose empty is an answer the server
-   * owns. `compaction` is a word, `console` the default; `compactionWindow`
-   * is optional-by-emptiness like the three above, `''` the console's window.
+   * owns. `compaction` is a word, `native` the default since
+   * console-token-usage C1; `compactionWindow` is optional-by-emptiness like
+   * the three above, `''` the console's window.
    */
   humanStepMode: '' | HumanStepMode;
   compaction: CompactionMode;
   compactionWindow: string;
+  /**
+   * Whether the run's sessions load the account's claude.ai connectors
+   * (console-token-usage C2). Off unless turned on, and no preference: a
+   * session that carries them pays for their instructions on every call.
+   */
+  claudeAiConnectors: boolean;
   /** `"1,3,5-7"` — parsed at the payload boundary, so a half-typed range is not an error yet. */
   onlyPhases: string;
   phaseOptions: Record<string, PhaseOptions>;
@@ -309,6 +316,7 @@ export const WIRE: Readonly<Record<RunSetupField, string | null>> = Object.freez
   humanStepMode: 'humanStepMode',
   compaction: 'compaction',
   compactionWindow: 'compactionWindow',
+  claudeAiConnectors: 'claudeAiConnectors',
   onlyPhases: 'onlyPhases',
   phaseOptions: 'phaseOptions',
   prompt: null,
@@ -420,6 +428,7 @@ export const runSetupSchema = z.object({
   humanStepMode: z.enum(['', ...HUMAN_STEP_MODES] as ['', ...HumanStepMode[]]),
   compaction: z.enum(COMPACTION_MODES as unknown as [CompactionMode, ...CompactionMode[]]),
   compactionWindow: whole('Compact at', COMPACTION_WINDOW_MIN, COMPACTION_WINDOW_MAX),
+  claudeAiConnectors: z.boolean(),
   onlyPhases: z.string().check(
     z.refine(
       (text) => text.trim() === '' || /^\s*\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*\s*$/.test(text),
@@ -543,11 +552,14 @@ export const EMPTY: Readonly<RunSetupValues> = Object.freeze({
   keepWarmSec: '',
   subagentModel: '',
   bashMaxOutput: '',
-  // The platform's pieces: the console decides a person's step, the console
-  // compacts, and the CLI's window is the console's own.
+  // The platform's pieces: the console decides a person's step, the CLI
+  // compacts at the window the console names, and that window is the console's own.
   humanStepMode: '',
   compaction: DEFAULT_COMPACTION,
   compactionWindow: '',
+  // Off, and never a preference: an account's claude.ai connectors ride every
+  // call of every session that loads them (console-token-usage C2).
+  claudeAiConnectors: false,
   onlyPhases: '',
   phaseOptions: {},
   prompt: '',

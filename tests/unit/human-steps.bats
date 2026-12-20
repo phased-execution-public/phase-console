@@ -389,8 +389,11 @@ guided_docs() {
   run pg guided --lint
   [ "$status" -eq 0 ]
   assert_contains "$output" "F43 errand-row-unbound — the ## Operator errands row E-5 has no Human step bullet"
-  [[ "$output" != *"row E-1 "* ]]
-  [[ "$output" != *"row E-4 "* ]]
+  # F43's own words for the bound rows, not any lint's: F54 (steady-console
+  # phase 23) names E-1 and E-4 too, as rows with no due:/unblocks:. `|| false`
+  # because bats on /bin/bash 3.2 lets a mid-test `[[ ]]` fail silently.
+  [[ "$output" != *"F43 errand-row-unbound — the ## Operator errands row E-1 "* ]] || false
+  [[ "$output" != *"F43 errand-row-unbound — the ## Operator errands row E-4 "* ]] || false
   [[ "$output" != *"F41"* ]]
 }
 

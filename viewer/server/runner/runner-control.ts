@@ -24,10 +24,12 @@ import {
   classify, fallbackChain, limitBucket, nextModel, resetWaitUntil, MODEL_FALLBACK, type Disposition, lostResume,
   WATCHDOG_MAX_WAIT_MS,
 } from './errors.ts';
-import { compactionEnv, usageLimitWaitMs } from './errors.ts';
+import { claudeAiConnectorsEnv, compactionEnv, usageLimitWaitMs } from './errors.ts';
 import {
-  cacheArmTtl, cacheTtlEnv, cacheTtlOfEnv, compactionArm, DEFAULT_CACHE_TTL_AB, DEFAULT_COMPACTION, DEFAULT_COMPACTION_WINDOW,
+  cacheArmTtl, cacheTtlEnv, cacheTtlOfEnv, claudeAiConnectorsOn, DEFAULT_CACHE_TTL_AB, resolveCompaction,
+  type CompactionArm, type CompactionMode, type CompactionSource, type CompactionSpec,
 } from '../../shared/run-settings.js';
+import { loadModelsEnv } from './models.ts';
 
 /**
  * `resumeWithInstruction`'s third answer: the session it was asked to resume is
@@ -66,7 +68,7 @@ import {
 import { checkouts, ensureErrandTree, mountsFromRepos, readMirror } from './worktree.ts';
 import { closeQueueEpisode, foldRunBlocked, noteQueueHead, openQueueEpisode, seniorityOf } from './queue-episodes.ts';
 import { branchHoldNow, readHolds, TREE_POLL_MS, type BranchHoldView, type TreeHold } from './tree-state.ts';
-import { resumePolicy, type ResumePolicy } from './usage.ts';
+import { contextWindowOf, resumePolicy, type ResumePolicy } from './usage.ts';
 import {
   clockOf, ENGINE_BUSY_BACKOFF_MS, inputCloseWords, LOCK_MIRROR_ENV, reboardResumeBrief, resumePolicyInstruction, resumePolicyWhy, sessionLostInstruction,
 } from './runner-core.ts';
@@ -214,6 +216,8 @@ export abstract class RunnerControl extends RunnerBase {
       humanStepMode: options.humanStepMode ?? undefined,
       compaction: options.compaction ?? undefined,
       compactionWindow: options.compactionWindow ?? undefined,
+      // claude.ai connectors (console-token-usage C2) — by hand, for the reason above.
+      claudeAiConnectors: options.claudeAiConnectors,
       // The run's own ladder rung caps (control-tower phase 5, #14) — by
       // hand, for the reason above.
       ladderPerRunRungs: options.ladderPerRunRungs,
@@ -543,6 +547,7 @@ export abstract class RunnerControl extends RunnerBase {
         ...(options.humanStepMode !== undefined ? { humanStepMode: options.humanStepMode } : {}),
         ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
         ...(options.compactionWindow !== undefined ? { compactionWindow: options.compactionWindow } : {}),
+        ...(options.claudeAiConnectors !== undefined ? { claudeAiConnectors: options.claudeAiConnectors } : {}),
         ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
         ...(options.maxConcurrentPerRepo !== undefined ? { maxConcurrentPerRepo: options.maxConcurrentPerRepo } : {}),
         ...(options.worktreeRetention !== undefined ? { worktreeRetention: options.worktreeRetention } : {}),
@@ -2385,13 +2390,25 @@ export abstract class RunnerControl extends RunnerBase {
         env.CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS = String(budget.budgetMs);
       }
     }
-    // Who compacts this phase's sessions (measured-console phase 12, A10):
-    // the arm, its window, and — for phase 33 — the arm journalled per spawn.
-    const arm = compactionArm({ mode: state.compaction, phase });
-    const compactAt = state.compactionWindow ?? DEFAULT_COMPACTION_WINDOW;
-    Object.assign(env, compactionEnv(arm, compactAt));
-    if (phase !== null && (state.compaction ?? DEFAULT_COMPACTION) !== DEFAULT_COMPACTION) {
-      this.record('phase.compaction-arm', { arm, mode: state.compaction, ...(arm === 'native' ? { window: compactAt } : {}) }, phase);
+    // Who compacts this phase's sessions, and at what window (measured-console
+    // phase 12, A10; console-token-usage C1): the phase's own resolution over
+    // the run's option, the plan's bullet and line and the run's word
+    // (`compactionOf`) — the one the lane's context stages read.
+    const compaction = this.compactionOf(phase);
+    Object.assign(env, compactionEnv(compaction.arm, compaction.window));
+    // claude.ai connectors (console-token-usage C2, findings.md A3b): a phase
+    // that names no MCP servers keeps the machine's own configuration
+    // (`runner-attempt.ts`), and with it a logged-in account's connectors — the
+    // Claude Docs connector's 32 KB of server instructions sat in 58 % of phase
+    // sessions' boots. Out unless the run, or this phase, asks for them.
+    const connectors = claudeAiConnectorsOn(state, phase === null ? null : state.phaseOptions?.[String(phase)]);
+    Object.assign(env, claudeAiConnectorsEnv(connectors));
+    // Journalled on EVERY phase spawn — the default included — so a session's
+    // compaction is read off its own line, never inferred from a missing one;
+    // with the connectors' answer beside it, the other half of what this spawn
+    // decided about the session's context.
+    if (phase !== null) {
+      this.record('phase.compaction-arm', { ...compaction, claudeAiConnectors: connectors }, phase);
     }
     const own = cacheTtlOfEnv(account);
     if (own) {
@@ -2405,6 +2422,37 @@ export abstract class RunnerControl extends RunnerBase {
       }
     }
     return env;
+  }
+
+  /**
+   * Phase N's compaction (console-token-usage C1, `resolveCompaction`): the
+   * run's per-phase option, the plan's bullet, the plan's line, the run's
+   * word, then `native` at 350,000 — against the window of the model the phase
+   * runs, read by the console's own reader (`contextWindowOf`, the one the
+   * lane's context stages use), so the window a session is given and the line
+   * it is judged against are one number. A session with no phase (a reviewer,
+   * the evaluator) takes the run's word: no plan level speaks for it. A QA
+   * round on its own model is capped by the builder's window here and by its
+   * own in the CLI, which caps the variable at the model's window anyway.
+   */
+  protected compactionOf(phase: number | null): {
+    arm: CompactionArm; mode: CompactionMode; window: number | null; source: CompactionSource;
+  } {
+    const state = this.state!;
+    const record = phase === null ? undefined : state.phases[String(phase)];
+    const model = record?.model ?? state.model ?? null;
+    // A plan that cannot be read says nothing, and the levels under it answer.
+    let plan: { phase?: CompactionSpec; plan?: CompactionSpec } | undefined;
+    try { plan = phase === null ? undefined : this.deps.phaseDefaults?.(state.slug, phase)?.compaction; } catch { plan = undefined; }
+    return resolveCompaction({
+      phase,
+      option: phase === null ? null : state.phaseOptions?.[String(phase)],
+      planPhase: plan?.phase,
+      planLine: plan?.plan,
+      run: state,
+      model,
+      modelWindow: contextWindowOf([model, record?.actualModel], loadModelsEnv(this.deps.scriptsDir)),
+    });
   }
 
   /**
@@ -4362,8 +4410,12 @@ export abstract class RunnerControl extends RunnerBase {
       // The local guard hook (measured-console phase 6, C4): the console's own
       // scripts, so the classifier it asks is this console's.
       guardHook: join(this.deps.scriptsDir, 'guard-hook.sh'),
-      // The compaction hooks ride a run whose arm can be native (A10).
-      compactionHooks: (this.state?.compaction ?? DEFAULT_COMPACTION) !== DEFAULT_COMPACTION,
+      // The compaction hooks ride every run (A10; console-token-usage C1): any
+      // phase may compact — `native` is the default, a plan's line, its bullet
+      // or a phase's option can say so under a run that said `console`, and a
+      // `console` session's CLI still compacts at its model's window when no
+      // checkpoint came first. A hook that never fires costs nothing.
+      compactionHooks: true,
     }));
   }
 

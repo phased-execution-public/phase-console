@@ -11,7 +11,7 @@ allowed-tools:
   - Glob
   - Agent
 metadata:
-  version: 9.1.0
+  version: 9.2.0
 ---
 
 # Phased Execution

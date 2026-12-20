@@ -291,6 +291,10 @@ export const RUN_START_FIELDS = Object.freeze([
   'humanStepMode',
   'compaction',
   'compactionWindow',
+  // Whether the run's sessions load the account's claude.ai connectors
+  // (console-token-usage C2): off unless turned on. On BOTH lists — it reaches
+  // only the next spawn's environment.
+  'claudeAiConnectors',
 ]);
 
 /* ------------------------------------------------------------------ *
@@ -326,34 +330,234 @@ export function humanStepModeFor(mode, cliVersion) {
 }
 
 /**
- * Who compacts a long session (`compaction`, A10): `console` — today's
- * checkpoints, the 0.6 × wrap-up notice and the 0.8 × checkpoint; `native` —
- * the CLI compacts at `compactionWindow` tokens (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`),
- * the console's `PreCompact`/`PostCompact` hooks journal it, the 0.8 checkpoint
- * is off and the 0.6 steer stays as a notice; `alternate` — ODD phases
- * `native`, even ones `console`, so phase 33 reads both arms from one run.
- * @typedef {'console'|'native'|'alternate'} CompactionMode
+ * Who compacts a long session (`compaction`, A10), and at what window
+ * (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`) — four arms since console-token-usage C1
+ * (findings.md A1):
+ *  - `native` — the CLI compacts at `compactionWindow` tokens, capped at the
+ *    model's own window; the console's `PreCompact`/`PostCompact` hooks journal
+ *    it, the 0.8 checkpoint is off and the 0.6 line, judged against that
+ *    window, is a notice;
+ *  - `auto` — the variable is CLEARED and the CLI's own tuned window decides
+ *    (2.1.334+: 400K on a native-1M model, compacting ≈ 368K) — what every run
+ *    got before 9.2; the console's two lines stand behind it;
+ *  - `console` — the variable is the model's OWN window, so the CLI cannot
+ *    compact before the console's 0.6 × wrap-up and 0.8 × checkpoint;
+ *  - `alternate` — ODD phases `native`, even ones `console`, so one run reads both arms.
+ * @typedef {'native'|'auto'|'console'|'alternate'} CompactionMode
  * @type {readonly CompactionMode[]}
  */
-export const COMPACTION_MODES = Object.freeze(/** @type {const} */ (['console', 'native', 'alternate']));
-// Kept `console` by measured-console phase 33 (reports/p33-after.json
-// `compaction_by_arm`): native ran 2 phases, console 4, neither arm wrapped or
-// broke, and the dollars follow the phases' content, not the arm — too few to move it.
-export const DEFAULT_COMPACTION = /** @type {const} */ ('console');
-/** The window `native` compacts at: 350 K on a 1M model — inside the 0.6 × wrap-up line. */
+export const COMPACTION_MODES = Object.freeze(
+  /** @type {const} */ (['native', 'auto', 'console', 'alternate']),
+);
+// `native` since console-token-usage C1 (findings.md A1). `console` was kept by
+// measured-console phase 33, but it CLEARED the variable: from CLI 2.1.334 every
+// run compacted at the CLI's ≈ 368K and the console's lines, judged against a
+// 1M window, never fired. A window the console names cannot move under a run
+// when the CLI's own default does.
+export const DEFAULT_COMPACTION = /** @type {const} */ ('native');
+/**
+ * The window `native` names: 350 K. The CLI keeps ≈ 33K of it in reserve, so
+ * it compacts near 317K (measured-console's native phases 31, 33 and 39 did,
+ * at 315–323K) — the bottom of the measured cost curve (findings.md A1,
+ * `f1-ledger.mjs --mode compactmodel`: ≈ −0.35 % a call against the CLI's own
+ * ≈ 367K; +3.4 % at a 450K point, +13 % at 600K, +28 % at 800K).
+ */
 export const DEFAULT_COMPACTION_WINDOW = 350_000;
-export const COMPACTION_WINDOW_MIN = 50_000;
+/** The CLI's own floor for `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (this was 50,000, under what it honours). */
+export const COMPACTION_WINDOW_MIN = 100_000;
 export const COMPACTION_WINDOW_MAX = 1_000_000;
 
 /**
- * The arm one phase's sessions run: `native` or `console`.
+ * The arm a phase's sessions actually run — `alternate` resolved by phase.
+ * @typedef {'native'|'auto'|'console'} CompactionArm
+ */
+
+/**
+ * The arm one phase's sessions run: `alternate` by the phase's parity, any
+ * other word as itself, and silence the default's.
  * @param {{ mode?: string | null, phase?: number | null }} [arm]
- * @returns {'console'|'native'}
+ * @returns {CompactionArm}
  */
 export function compactionArm({ mode, phase } = {}) {
-  if (mode === 'native') return 'native';
-  if (mode === 'alternate' && Number.isInteger(phase) && Number(phase) % 2 === 1) return 'native';
-  return 'console';
+  if (mode === 'alternate') return Number.isInteger(phase) && Number(phase) % 2 === 1 ? 'native' : 'console';
+  if (mode === 'native' || mode === 'auto' || mode === 'console') return mode;
+  return DEFAULT_COMPACTION;
+}
+
+/**
+ * A window as a plan or a door says it (console-token-usage C1): a whole
+ * number of tokens (`350000`, or a door's number), or `<n>k` / `<n>m` in
+ * either case (`350k`, `1m`), inside `COMPACTION_WINDOW_MIN`..`MAX`. Anything
+ * else is undefined: "you did not say".
+ * @param {unknown} text
+ * @returns {number | undefined}
+ */
+export function compactionSizeOf(text) {
+  let tokens = Number.NaN;
+  if (typeof text === 'number') tokens = text;
+  else if (typeof text === 'string') {
+    const match = /^(\d+)([km]?)$/i.exec(text.trim());
+    const unit = match?.[2]?.toLowerCase();
+    if (match) tokens = Number(match[1]) * (unit === 'k' ? 1_000 : unit === 'm' ? 1_000_000 : 1);
+  }
+  return Number.isSafeInteger(tokens) && tokens >= COMPACTION_WINDOW_MIN && tokens <= COMPACTION_WINDOW_MAX
+    ? tokens
+    : undefined;
+}
+
+/**
+ * What one level says about a phase's compaction — the arm's word, the window,
+ * or both — in the run's own field names, so a plan's spec, a run's settings
+ * and a phase's options are one shape.
+ * @typedef {{ compaction?: CompactionMode, compactionWindow?: number }} CompactionSpec
+ */
+
+/**
+ * A plan's `**Compaction:**` line or `- **Compaction:**` bullet, read
+ * (console-token-usage C1): `native [<size>]`, `auto`, `console`, `alternate`,
+ * or a bare `<size>` — `native` at that size. The first word decides, in any
+ * case, backticks and bold aside, and prose after the spec is a note. A size
+ * that is not one (`native 50k`, `native 9x`), or a size after a word that
+ * takes none (`auto 300k`), makes the whole spec silence, as a word off the
+ * list does: the level falls through.
+ * @param {string | null | undefined} text
+ * @returns {CompactionSpec | undefined}
+ */
+export function compactionSpecOf(text) {
+  const words = String(text ?? '')
+    .replace(/[*`]/g, '')
+    .trim()
+    .split(/\s+/)
+    .map((word) => word.replace(/[.,;:!?)]+$/, ''));
+  const [first = '', second = ''] = words;
+  const word = first.toLowerCase();
+  const sized = (/** @type {string} */ token) => /^\d/.test(token);
+  if (word === 'native') {
+    if (!sized(second)) return { compaction: 'native' };
+    const window = compactionSizeOf(second);
+    return window === undefined ? undefined : { compaction: 'native', compactionWindow: window };
+  }
+  if (word === 'auto' || word === 'console' || word === 'alternate') {
+    return sized(second) ? undefined : { compaction: word };
+  }
+  if (!sized(first)) return undefined;
+  const window = compactionSizeOf(first);
+  return window === undefined ? undefined : { compaction: 'native', compactionWindow: window };
+}
+
+/**
+ * Which level answered a phase's compaction, most specific first: the run's
+ * per-phase option (`phaseOptions[N]`), the plan's phase bullet, the plan's
+ * §Session budget line, the run's own word, the default.
+ * @typedef {'phase-option'|'phase'|'plan'|'run'|'default'} CompactionSource
+ */
+
+/**
+ * The window an arm hands the CLI, or null when the variable is cleared:
+ * `native` its size, capped at the model's window; `console` the model's own
+ * window — 1M for a `[1m]` model whose window cannot be read, else cleared
+ * rather than guessed; `auto` cleared, the CLI's own.
+ * @param {CompactionArm} arm
+ * @param {number} size
+ * @param {number | null | undefined} modelWindow
+ * @param {string | null | undefined} [model]
+ * @returns {number | null}
+ */
+export function compactionWindowFor(arm, size, modelWindow, model) {
+  const known = typeof modelWindow === 'number' && modelWindow > 0 ? modelWindow : null;
+  if (arm === 'native') return known === null ? size : Math.min(size, known);
+  if (arm === 'console') return known ?? (/\[1m\]/i.test(model ?? '') ? COMPACTION_WINDOW_MAX : null);
+  return null;
+}
+
+/**
+ * One phase's compaction, from the five places that may say it
+ * (console-token-usage C1) — the ONE resolution the spawn (its env and
+ * `phase.compaction-arm`) and the lane's context stages both ask, so a session
+ * is never judged against a window it was not given.
+ *
+ * Most specific first: the run's per-phase option, the plan's bullet, the
+ * plan's line, the run's word, then `native` at `DEFAULT_COMPACTION_WINDOW`.
+ * The first level that says anything decides the arm — a size alone is
+ * `native` at that size, as a plan's bare size is — and the window is the
+ * first size any level names, so a level that names no size takes the one the
+ * levels under it name. A word off the vocabulary, or a size out of bounds,
+ * is silence. `window` is what `CLAUDE_CODE_AUTO_COMPACT_WINDOW` becomes
+ * (`compactionWindowFor`), null when it is cleared.
+ * @param {{
+ *   phase?: number | null,
+ *   option?: { compaction?: string | null, compactionWindow?: number | null } | null,
+ *   planPhase?: string | CompactionSpec | null,
+ *   planLine?: string | CompactionSpec | null,
+ *   run?: { compaction?: string | null, compactionWindow?: number | null } | null,
+ *   model?: string | null,
+ *   modelWindow?: number | null,
+ * }} [levels]
+ * @returns {{ arm: CompactionArm, mode: CompactionMode, window: number | null, source: CompactionSource }}
+ */
+export function resolveCompaction({ phase, option, planPhase, planLine, run, model, modelWindow } = {}) {
+  /** @type {[CompactionSource, CompactionSpec | undefined][]} */
+  const levels = [
+    ['phase-option', levelSpec(option)],
+    ['phase', levelSpec(planPhase)],
+    ['plan', levelSpec(planLine)],
+    ['run', levelSpec(run)],
+  ];
+  const decided = levels.find(([, spec]) => spec);
+  const mode = decided ? (decided[1]?.compaction ?? 'native') : DEFAULT_COMPACTION;
+  const size = levels.find(([, spec]) => spec?.compactionWindow !== undefined)?.[1]?.compactionWindow;
+  const arm = compactionArm({ mode, phase });
+  return {
+    arm,
+    mode,
+    window: compactionWindowFor(arm, size ?? DEFAULT_COMPACTION_WINDOW, modelWindow, model),
+    source: decided ? decided[0] : 'default',
+  };
+}
+
+/**
+ * One level as a spec, or undefined when it says nothing valid — a plan's
+ * text read by `compactionSpecOf`, an object's two fields each held to its
+ * vocabulary or its bounds.
+ * @param {unknown} level
+ * @returns {CompactionSpec | undefined}
+ */
+function levelSpec(level) {
+  if (typeof level === 'string') return compactionSpecOf(level);
+  if (!level || typeof level !== 'object') return undefined;
+  const { compaction, compactionWindow } =
+    /** @type {{ compaction?: unknown, compactionWindow?: unknown }} */ (level);
+  const mode = COMPACTION_MODES.find((word) => word === compaction);
+  const window = typeof compactionWindow === 'number' ? compactionSizeOf(compactionWindow) : undefined;
+  if (!mode && window === undefined) return undefined;
+  return {
+    ...(mode ? { compaction: mode } : {}),
+    ...(window !== undefined ? { compactionWindow: window } : {}),
+  };
+}
+
+/**
+ * claude.ai connectors in a phase's sessions (console-token-usage C2,
+ * findings.md A3b) — the run's `claudeAiConnectors`, absent off. A phase that
+ * names no MCP servers keeps the machine's own configuration, so a logged-in
+ * account's connectors loaded with every session: the Claude Docs connector's
+ * 32 KB of server instructions sat in 58 % of phase sessions' boots. Off, a
+ * session is spawned with `ENABLE_CLAUDEAI_MCP_SERVERS=false`; an empty
+ * `mcpServers` does not keep them out.
+ */
+export const DEFAULT_CLAUDE_AI_CONNECTORS = false;
+
+/**
+ * Does this phase's session load the account's claude.ai connectors? The
+ * phase's own answer beats the run's in either direction (`ultracodeOn`'s
+ * rule): "load them here" on a run that keeps them out and "not here" on one
+ * that loads them are both choices; silence at both is off.
+ * @param {{ claudeAiConnectors?: boolean } | null | undefined} run
+ * @param {{ claudeAiConnectors?: boolean } | null | undefined} phaseOptions
+ * @returns {boolean}
+ */
+export function claudeAiConnectorsOn(run, phaseOptions) {
+  return phaseOptions?.claudeAiConnectors ?? run?.claudeAiConnectors ?? DEFAULT_CLAUDE_AI_CONNECTORS;
 }
 
 
@@ -635,6 +839,8 @@ export const RUN_SETTINGS_FIELDS = Object.freeze([
   'humanStepMode',
   'compaction',
   'compactionWindow',
+  // claude.ai connectors (console-token-usage C2) — see the start list.
+  'claudeAiConnectors',
 ]);
 
 /** Accepted on `start` and refused on `settings` — asserted, not assumed. */
@@ -754,6 +960,8 @@ export const SETTING_EFFECTS = Object.freeze({
   humanStepMode: 'next-phase',
   compaction: 'next-phase',
   compactionWindow: 'next-phase',
+  // Read at a session's spawn — its env (console-token-usage C2).
+  claudeAiConnectors: 'next-phase',
 });
 
 /**
@@ -794,6 +1002,13 @@ export const PHASE_OPTION_FIELDS = Object.freeze([
   // `autoApprove` and unlike `skillsOff`: "fan out here" and "not here" are
   // both choices about one phase's work, and silence is what inherits the run's.
   'ultracode',
+  // Who compacts this phase's sessions and at what window — the most specific
+  // of `resolveCompaction`'s five levels (console-token-usage C1) — and whether
+  // they load the account's claude.ai connectors, both values kept like
+  // `ultracode` (C2): "not in this phase" is a choice.
+  'compaction',
+  'compactionWindow',
+  'claudeAiConnectors',
 ]);
 
 /**
